@@ -1,10 +1,7 @@
-import pino from 'pino';
-
 import { config } from './config/index.js';
+import { loggerFor } from './logging/logger.js';
 
-const logger = pino({
-  level: config.logLevel,
-});
+const logger = loggerFor('bootstrap');
 
 logger.info(
   {
