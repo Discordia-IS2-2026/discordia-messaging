@@ -1,0 +1,300 @@
+import { types } from 'cassandra-driver';
+
+import { config } from '../config/index.js';
+import { getCassandraClient } from '../infra/cassandra.js';
+import { loggerFor } from '../logging/logger.js';
+
+const logger = loggerFor('messages');
+const { TimeUuid } = types;
+const KEYSPACE = config.cassandra.keyspace;
+
+/** Wire-format Message entity (docs/contracts/mensajeria.contract.md). */
+export interface Message {
+  messageId: string;
+  channelId: string;
+  authorId: string;
+  content: string;
+  edited: boolean;
+  deleted: boolean;
+  createdAt: string;
+  reactionsCount: number;
+  /**
+   * Solo lo completa sendMessage(). messages_by_channel no guarda
+   * client_msg_id (ver db/schema.cql), así que editMessage() no puede
+   * reconstruirlo y lo deja undefined.
+   */
+  clientMsgId?: string;
+}
+
+/** authorId no coincide con el autor real del mensaje (la capa HTTP lo mapea a 403). */
+export class ForbiddenMessageActionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ForbiddenMessageActionError';
+  }
+}
+
+/** Forma del JSON guardado en idempotency_store.context (ver ADR-0002). */
+interface IdempotencyContext {
+  type: 'message.send';
+  channelId: string;
+  bucket: number;
+  messageId: string;
+  status: 'persisted';
+}
+
+const parseIdempotencyContext = (raw: string): IdempotencyContext =>
+  JSON.parse(raw) as IdempotencyContext;
+
+// año*100 + mes, en UTC (createdAt del contrato se expresa en UTC con "Z").
+const bucketFor = (date: Date): number => date.getUTCFullYear() * 100 + (date.getUTCMonth() + 1);
+
+const INSERT_IDEMPOTENCY_CQL = `
+  INSERT INTO ${KEYSPACE}.idempotency_store (operation_key, context, created_at)
+  VALUES (?, ?, ?)
+  IF NOT EXISTS
+`;
+
+const INSERT_MESSAGE_BY_CHANNEL_CQL = `
+  INSERT INTO ${KEYSPACE}.messages_by_channel
+    (channel_id, bucket, message_id, author_id, content, edited, deleted)
+  VALUES (?, ?, ?, ?, ?, false, false)
+`;
+
+const INSERT_MESSAGE_BY_ID_CQL = `
+  INSERT INTO ${KEYSPACE}.messages_by_id (message_id, channel_id, bucket, author_id)
+  VALUES (?, ?, ?, ?)
+`;
+
+const SELECT_MESSAGE_BY_CHANNEL_CQL = `
+  SELECT author_id, content, edited, deleted
+  FROM ${KEYSPACE}.messages_by_channel
+  WHERE channel_id = ? AND bucket = ? AND message_id = ?
+`;
+
+const SELECT_MESSAGE_INDEX_CQL = `
+  SELECT channel_id, bucket, author_id
+  FROM ${KEYSPACE}.messages_by_id
+  WHERE message_id = ?
+`;
+
+const UPDATE_MESSAGE_CONTENT_CQL = `
+  UPDATE ${KEYSPACE}.messages_by_channel
+  SET content = ?, edited = true
+  WHERE channel_id = ? AND bucket = ? AND message_id = ?
+`;
+
+const UPDATE_MESSAGE_DELETED_CQL = `
+  UPDATE ${KEYSPACE}.messages_by_channel
+  SET deleted = true
+  WHERE channel_id = ? AND bucket = ? AND message_id = ?
+`;
+
+const COUNT_REACTIONS_CQL = `
+  SELECT COUNT(*) AS count FROM ${KEYSPACE}.reactions_by_message WHERE message_id = ?
+`;
+
+export interface SendMessageInput {
+  channelId: string;
+  authorId: string;
+  content: string;
+  clientMsgId: string;
+}
+
+export const sendMessage = async ({
+  channelId,
+  authorId,
+  content,
+  clientMsgId,
+}: SendMessageInput): Promise<Message> => {
+  const client = getCassandraClient();
+  const now = new Date();
+  // Misma fecha para el timeuuid y el bucket: evita que un mensaje generado
+  // justo en el límite de un mes quede con message_id y bucket desalineados.
+  const messageId = TimeUuid.fromDate(now);
+  const bucket = bucketFor(now);
+
+  const context: IdempotencyContext = {
+    type: 'message.send',
+    channelId,
+    bucket,
+    messageId: messageId.toString(),
+    status: 'persisted',
+  };
+
+  const idempotencyResult = await client.execute(
+    INSERT_IDEMPOTENCY_CQL,
+    [clientMsgId, JSON.stringify(context), now],
+    {
+      prepare: true,
+      // ADR-0002 "Idempotencia": LWT con consistency LOCAL_QUORUM + serial
+      // consistency LOCAL_SERIAL para la ronda Paxos del IF NOT EXISTS.
+      consistency: types.consistencies.localQuorum,
+      serialConsistency: types.consistencies.localSerial,
+    },
+  );
+
+  if (!idempotencyResult.wasApplied()) {
+    const existingRaw = idempotencyResult.first()?.get('context') as string | undefined;
+    if (!existingRaw) {
+      throw new Error(
+        `idempotency_store row for clientMsgId=${clientMsgId} has no context; data may be corrupt`,
+      );
+    }
+    const existing = parseIdempotencyContext(existingRaw);
+
+    logger.info({ clientMsgId, messageId: existing.messageId }, 'sendMessage: idempotent replay');
+
+    const row = (
+      await client.execute(
+        SELECT_MESSAGE_BY_CHANNEL_CQL,
+        [existing.channelId, existing.bucket, existing.messageId],
+        { prepare: true },
+      )
+    ).first();
+
+    if (!row) {
+      throw new Error(
+        `messages_by_channel row missing for previously persisted messageId=${existing.messageId}`,
+      );
+    }
+
+    return {
+      messageId: existing.messageId,
+      channelId: existing.channelId,
+      authorId: (row.get('author_id') as types.Uuid).toString(),
+      content: row.get('content') as string,
+      edited: row.get('edited') as boolean,
+      deleted: row.get('deleted') as boolean,
+      createdAt: TimeUuid.fromString(existing.messageId).getDate().toISOString(),
+      reactionsCount: 0,
+      clientMsgId,
+    };
+  }
+
+  // Escrituras en paralelo: ambas se completan antes del ack, sin batch
+  // atómico entre particiones (ADR-0002: tablas no transaccionales entre sí).
+  await Promise.all([
+    client.execute(
+      INSERT_MESSAGE_BY_CHANNEL_CQL,
+      [channelId, bucket, messageId, authorId, content],
+      { prepare: true },
+    ),
+    client.execute(INSERT_MESSAGE_BY_ID_CQL, [messageId, channelId, bucket, authorId], {
+      prepare: true,
+    }),
+  ]);
+
+  logger.info({ clientMsgId, messageId: messageId.toString(), channelId }, 'message sent');
+
+  return {
+    messageId: messageId.toString(),
+    channelId,
+    authorId,
+    content,
+    edited: false,
+    deleted: false,
+    createdAt: messageId.getDate().toISOString(),
+    reactionsCount: 0,
+    clientMsgId,
+  };
+};
+
+export interface EditMessageInput {
+  messageId: string;
+  authorId: string;
+  newContent: string;
+}
+
+export const editMessage = async ({
+  messageId,
+  authorId,
+  newContent,
+}: EditMessageInput): Promise<Message | null> => {
+  const client = getCassandraClient();
+
+  const indexRow = (
+    await client.execute(SELECT_MESSAGE_INDEX_CQL, [messageId], { prepare: true })
+  ).first();
+
+  if (!indexRow) {
+    return null;
+  }
+
+  const channelId = (indexRow.get('channel_id') as types.Uuid).toString();
+  const bucket = indexRow.get('bucket') as number;
+  const realAuthorId = (indexRow.get('author_id') as types.Uuid).toString();
+
+  if (realAuthorId !== authorId) {
+    throw new ForbiddenMessageActionError(
+      `authorId ${authorId} is not the author of message ${messageId}`,
+    );
+  }
+
+  const currentRow = (
+    await client.execute(SELECT_MESSAGE_BY_CHANNEL_CQL, [channelId, bucket, messageId], {
+      prepare: true,
+    })
+  ).first();
+  const deleted = currentRow ? (currentRow.get('deleted') as boolean) : false;
+
+  await client.execute(UPDATE_MESSAGE_CONTENT_CQL, [newContent, channelId, bucket, messageId], {
+    prepare: true,
+  });
+
+  const reactionsCountRow = (
+    await client.execute(COUNT_REACTIONS_CQL, [messageId], { prepare: true })
+  ).first();
+  const reactionsCount = reactionsCountRow
+    ? (reactionsCountRow.get('count') as types.Long).toNumber()
+    : 0;
+
+  logger.info({ messageId, channelId, authorId }, 'message edited');
+
+  return {
+    messageId,
+    channelId,
+    authorId: realAuthorId,
+    content: newContent,
+    edited: true,
+    deleted,
+    createdAt: TimeUuid.fromString(messageId).getDate().toISOString(),
+    reactionsCount,
+  };
+};
+
+export interface DeleteMessageInput {
+  messageId: string;
+  authorId: string;
+}
+
+export const deleteMessage = async ({
+  messageId,
+  authorId,
+}: DeleteMessageInput): Promise<void | null> => {
+  const client = getCassandraClient();
+
+  const indexRow = (
+    await client.execute(SELECT_MESSAGE_INDEX_CQL, [messageId], { prepare: true })
+  ).first();
+
+  if (!indexRow) {
+    return null;
+  }
+
+  const channelId = (indexRow.get('channel_id') as types.Uuid).toString();
+  const bucket = indexRow.get('bucket') as number;
+  const realAuthorId = (indexRow.get('author_id') as types.Uuid).toString();
+
+  if (realAuthorId !== authorId) {
+    throw new ForbiddenMessageActionError(
+      `authorId ${authorId} is not the author of message ${messageId}`,
+    );
+  }
+
+  await client.execute(UPDATE_MESSAGE_DELETED_CQL, [channelId, bucket, messageId], {
+    prepare: true,
+  });
+
+  logger.info({ messageId, channelId, authorId }, 'message deleted (soft)');
+};
