@@ -15,6 +15,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "cassandra-driver": "^4.9.0",
     "dotenv": "^16.4.7",
     "pino": "^9.6.0"
   },
