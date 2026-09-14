@@ -101,12 +101,18 @@ export interface SendMessageInput {
   clientMsgId: string;
 }
 
+export interface SendMessageResult {
+  message: Message;
+  /** true si clientMsgId ya había sido procesado (dedupe vía idempotency_store). */
+  wasReplayed: boolean;
+}
+
 export const sendMessage = async ({
   channelId,
   authorId,
   content,
   clientMsgId,
-}: SendMessageInput): Promise<Message> => {
+}: SendMessageInput): Promise<SendMessageResult> => {
   const client = getCassandraClient();
   const now = new Date();
   // Misma fecha para el timeuuid y el bucket: evita que un mensaje generado
@@ -160,15 +166,18 @@ export const sendMessage = async ({
     }
 
     return {
-      messageId: existing.messageId,
-      channelId: existing.channelId,
-      authorId: (row.get('author_id') as types.Uuid).toString(),
-      content: row.get('content') as string,
-      edited: row.get('edited') as boolean,
-      deleted: row.get('deleted') as boolean,
-      createdAt: TimeUuid.fromString(existing.messageId).getDate().toISOString(),
-      reactionsCount: 0,
-      clientMsgId,
+      message: {
+        messageId: existing.messageId,
+        channelId: existing.channelId,
+        authorId: (row.get('author_id') as types.Uuid).toString(),
+        content: row.get('content') as string,
+        edited: row.get('edited') as boolean,
+        deleted: row.get('deleted') as boolean,
+        createdAt: TimeUuid.fromString(existing.messageId).getDate().toISOString(),
+        reactionsCount: 0,
+        clientMsgId,
+      },
+      wasReplayed: true,
     };
   }
 
@@ -188,15 +197,18 @@ export const sendMessage = async ({
   logger.info({ clientMsgId, messageId: messageId.toString(), channelId }, 'message sent');
 
   return {
-    messageId: messageId.toString(),
-    channelId,
-    authorId,
-    content,
-    edited: false,
-    deleted: false,
-    createdAt: messageId.getDate().toISOString(),
-    reactionsCount: 0,
-    clientMsgId,
+    message: {
+      messageId: messageId.toString(),
+      channelId,
+      authorId,
+      content,
+      edited: false,
+      deleted: false,
+      createdAt: messageId.getDate().toISOString(),
+      reactionsCount: 0,
+      clientMsgId,
+    },
+    wasReplayed: false,
   };
 };
 
@@ -268,10 +280,14 @@ export interface DeleteMessageInput {
   authorId: string;
 }
 
+export interface DeleteMessageResult {
+  channelId: string;
+}
+
 export const deleteMessage = async ({
   messageId,
   authorId,
-}: DeleteMessageInput): Promise<void | null> => {
+}: DeleteMessageInput): Promise<DeleteMessageResult | null> => {
   const client = getCassandraClient();
 
   const indexRow = (
@@ -297,4 +313,6 @@ export const deleteMessage = async ({
   });
 
   logger.info({ messageId, channelId, authorId }, 'message deleted (soft)');
+
+  return { channelId };
 };

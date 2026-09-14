@@ -1,31 +1,36 @@
-import http from 'node:http';
-
 import { config } from './config/index.js';
+import { createHealthServer } from './http/health.js';
+import { createApp } from './http/server.js';
+import { initCassandraClient } from './infra/cassandra.js';
 import { loggerFor } from './logging/logger.js';
 
 const logger = loggerFor('bootstrap');
 
-const bootstrapServer = http.createServer((_req, res) => {
-  res.writeHead(200, { 'content-type': 'text/plain' });
-  res.end('ok');
-});
+const main = async (): Promise<void> => {
+  await initCassandraClient();
 
-bootstrapServer.listen(config.port, () => {
-  logger.info(
-    {
-      nodeEnv: config.nodeEnv,
-      port: config.port,
-      healthPort: config.healthPort,
-      keepalive: 'temporary placeholder until api skeleton',
-    },
-    'discordia-messaging listening',
-  );
-});
+  const app = createApp();
+  const server = app.listen(config.port, () => {
+    logger.info({ nodeEnv: config.nodeEnv, port: config.port }, 'HTTP API listening');
+  });
 
-const shutdown = (signal: NodeJS.Signals): void => {
-  logger.info({ signal }, 'shutting down');
-  bootstrapServer.close(() => process.exit(0));
+  const healthServer = createHealthServer();
+  healthServer.listen(config.healthPort, () => {
+    logger.info({ healthPort: config.healthPort }, 'health server listening');
+  });
+
+  const shutdown = (signal: NodeJS.Signals): void => {
+    logger.info({ signal }, 'shutting down');
+    server.close(() => {
+      healthServer.close(() => process.exit(0));
+    });
+  };
+
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
 };
 
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+main().catch((error: unknown) => {
+  logger.error({ err: error }, 'fatal error during bootstrap');
+  process.exit(1);
+});
