@@ -12,7 +12,8 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/index.js",
     "lint": "eslint .",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "db:migrate": "docker compose exec -T cassandra cqlsh -f /db/schema.cql"
   },
   "dependencies": {
     "cassandra-driver": "^4.9.0",
