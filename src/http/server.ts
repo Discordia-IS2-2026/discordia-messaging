@@ -1,0 +1,169 @@
+import express from 'express';
+import type { Express, NextFunction, Request, Response } from 'express';
+
+import {
+  deleteMessage,
+  editMessage,
+  ForbiddenMessageActionError,
+  sendMessage,
+} from '../data/messages.js';
+import { loggerFor } from '../logging/logger.js';
+
+const logger = loggerFor('http');
+
+// TODO(duo-1/JWT): placeholder de autenticación. Reemplazar por el authorId
+// derivado de un JWT verificado (gateway / discordia-users) cuando esa
+// integración esté lista. Hoy confía en que quien llama manda este header.
+const AUTHOR_ID_HEADER = 'x-user-id';
+
+interface ErrorBody {
+  error: { message: string; code: string };
+}
+
+const sendError = (res: Response, status: number, code: string, message: string): void => {
+  const body: ErrorBody = { error: { message, code } };
+  res.status(status).json(body);
+};
+
+const extractAuthorId = (req: Request): string | undefined => {
+  const header = req.header(AUTHOR_ID_HEADER);
+  return typeof header === 'string' && header.length > 0 ? header : undefined;
+};
+
+const isValidContent = (content: unknown): content is string =>
+  typeof content === 'string' && content.length >= 1 && content.length <= 2000;
+
+const requestLogger = (req: Request, res: Response, next: NextFunction): void => {
+  const start = process.hrtime.bigint();
+  res.on('finish', () => {
+    const durationMs = Number(process.hrtime.bigint() - start) / 1e6;
+    logger.info(
+      { method: req.method, path: req.path, statusCode: res.statusCode, durationMs },
+      'request completed',
+    );
+  });
+  next();
+};
+
+type ChannelParams = { channelId: string };
+type MessageParams = { channelId: string; messageId: string };
+
+export const createApp = (): Express => {
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(express.json());
+  app.use(requestLogger);
+
+  app.post('/channels/:channelId/messages', async (req: Request<ChannelParams>, res: Response) => {
+    const { channelId } = req.params;
+    const authorId = extractAuthorId(req);
+    if (!authorId) {
+      sendError(res, 400, 'missing_author', `missing ${AUTHOR_ID_HEADER} header`);
+      return;
+    }
+
+    const { clientMsgId, content } = req.body as { clientMsgId?: unknown; content?: unknown };
+    if (typeof clientMsgId !== 'string' || clientMsgId.length === 0) {
+      sendError(res, 400, 'invalid_client_msg_id', 'clientMsgId is required');
+      return;
+    }
+    if (!isValidContent(content)) {
+      sendError(res, 400, 'invalid_content', 'content must be between 1 and 2000 characters');
+      return;
+    }
+
+    try {
+      const { message, wasReplayed } = await sendMessage({
+        channelId,
+        authorId,
+        content,
+        clientMsgId,
+      });
+      res.status(wasReplayed ? 200 : 201).json(message);
+    } catch (error) {
+      logger.error({ err: error, channelId, authorId }, 'sendMessage failed');
+      sendError(res, 500, 'internal_error', 'unexpected error sending message');
+    }
+  });
+
+  app.patch(
+    '/channels/:channelId/messages/:messageId',
+    async (req: Request<MessageParams>, res: Response) => {
+      const { channelId, messageId } = req.params;
+      const authorId = extractAuthorId(req);
+      if (!authorId) {
+        sendError(res, 400, 'missing_author', `missing ${AUTHOR_ID_HEADER} header`);
+        return;
+      }
+
+      const { content } = req.body as { content?: unknown };
+      if (!isValidContent(content)) {
+        sendError(res, 400, 'invalid_content', 'content must be between 1 and 2000 characters');
+        return;
+      }
+
+      try {
+        const updated = await editMessage({ messageId, authorId, newContent: content });
+        if (!updated || updated.channelId !== channelId) {
+          sendError(res, 404, 'not_found', 'message not found');
+          return;
+        }
+        res.status(200).json(updated);
+      } catch (error) {
+        if (error instanceof ForbiddenMessageActionError) {
+          sendError(res, 403, 'forbidden', error.message);
+          return;
+        }
+        logger.error({ err: error, channelId, messageId, authorId }, 'editMessage failed');
+        sendError(res, 500, 'internal_error', 'unexpected error editing message');
+      }
+    },
+  );
+
+  app.delete(
+    '/channels/:channelId/messages/:messageId',
+    async (req: Request<MessageParams>, res: Response) => {
+      const { channelId, messageId } = req.params;
+      const authorId = extractAuthorId(req);
+      if (!authorId) {
+        sendError(res, 400, 'missing_author', `missing ${AUTHOR_ID_HEADER} header`);
+        return;
+      }
+
+      try {
+        const result = await deleteMessage({ messageId, authorId });
+        if (!result || result.channelId !== channelId) {
+          sendError(res, 404, 'not_found', 'message not found');
+          return;
+        }
+        res.status(204).send();
+      } catch (error) {
+        if (error instanceof ForbiddenMessageActionError) {
+          sendError(res, 403, 'forbidden', error.message);
+          return;
+        }
+        logger.error({ err: error, channelId, messageId, authorId }, 'deleteMessage failed');
+        sendError(res, 500, 'internal_error', 'unexpected error deleting message');
+      }
+    },
+  );
+
+  app.use((req: Request, res: Response) => {
+    sendError(res, 404, 'not_found', 'route not found');
+  });
+
+  // Express identifica el error handler por su aridad (4 parámetros): _next
+  // debe seguir declarado aunque no se use.
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    const isBodyParseError = err instanceof SyntaxError && 'body' in err;
+    if (isBodyParseError) {
+      sendError(res, 400, 'invalid_json', 'malformed JSON body');
+      return;
+    }
+    logger.error({ err, method: req.method, path: req.path }, 'unhandled error');
+    sendError(res, 500, 'internal_error', 'unexpected error');
+  });
+
+  return app;
+};
