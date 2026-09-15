@@ -3,11 +3,19 @@ import type { Express, NextFunction, Request, Response } from 'express';
 
 import { InvalidCursorError, getMessages, type HistoryDirection } from '../data/history.js';
 import {
+  bucketForMessageId,
+  createdAtForMessageId,
   deleteMessage,
   editMessage,
   ForbiddenMessageActionError,
   sendMessage,
 } from '../data/messages.js';
+import { publishEvent } from '../infra/rabbitmq.js';
+import type {
+  MessageCreatedEventPayload,
+  MessageDeletedEventPayload,
+  MessageUpdatedEventPayload,
+} from '../infra/rabbitmq.js';
 import { loggerFor } from '../logging/logger.js';
 
 const logger = loggerFor('http');
@@ -83,6 +91,31 @@ export const createApp = (): Express => {
         content,
         clientMsgId,
       });
+
+      if (!wasReplayed) {
+        try {
+          const payload: MessageCreatedEventPayload = {
+            channelId: message.channelId,
+            bucket: bucketForMessageId(message.messageId),
+            messageId: message.messageId,
+            authorId: message.authorId,
+            content: message.content,
+            edited: message.edited,
+            deleted: message.deleted,
+            createdAt: message.createdAt,
+            clientMsgId,
+          };
+          await publishEvent('message.created', payload);
+        } catch (publishError) {
+          // Cassandra ya persistió el mensaje (fuente de verdad); un fallo al
+          // publicar (ej. RabbitMQ caído) NO debe tumbar la respuesta HTTP.
+          logger.error(
+            { err: publishError, channelId, messageId: message.messageId },
+            'failed to publish message.created event',
+          );
+        }
+      }
+
       res.status(wasReplayed ? 200 : 201).json(message);
     } catch (error) {
       logger.error({ err: error, channelId, authorId }, 'sendMessage failed');
@@ -112,6 +145,27 @@ export const createApp = (): Express => {
           sendError(res, 404, 'not_found', 'message not found');
           return;
         }
+
+        try {
+          const payload: MessageUpdatedEventPayload = {
+            channelId: updated.channelId,
+            bucket: bucketForMessageId(updated.messageId),
+            messageId: updated.messageId,
+            authorId: updated.authorId,
+            content: updated.content,
+            edited: updated.edited,
+            deleted: updated.deleted,
+            createdAt: updated.createdAt,
+          };
+          await publishEvent('message.updated', payload);
+        } catch (publishError) {
+          // Ídem sendMessage: el edit ya está en Cassandra, no rompemos el 200.
+          logger.error(
+            { err: publishError, channelId, messageId },
+            'failed to publish message.updated event',
+          );
+        }
+
         res.status(200).json(updated);
       } catch (error) {
         if (error instanceof ForbiddenMessageActionError) {
@@ -140,6 +194,27 @@ export const createApp = (): Express => {
           sendError(res, 404, 'not_found', 'message not found');
           return;
         }
+
+        try {
+          const payload: MessageDeletedEventPayload = {
+            channelId: result.channelId,
+            bucket: bucketForMessageId(messageId),
+            messageId,
+            authorId,
+            content: result.content,
+            edited: result.edited,
+            deleted: true,
+            createdAt: createdAtForMessageId(messageId),
+          };
+          await publishEvent('message.deleted', payload);
+        } catch (publishError) {
+          // Ídem: el soft delete ya está en Cassandra, no rompemos el 204.
+          logger.error(
+            { err: publishError, channelId, messageId },
+            'failed to publish message.deleted event',
+          );
+        }
+
         res.status(204).send();
       } catch (error) {
         if (error instanceof ForbiddenMessageActionError) {

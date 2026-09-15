@@ -1,13 +1,12 @@
-import { types } from 'cassandra-driver';
+import type { types } from 'cassandra-driver';
 
 import { config } from '../config/index.js';
 import { getCassandraClient } from '../infra/cassandra.js';
 import { loggerFor } from '../logging/logger.js';
-import { bucketFor, currentBucket } from './bucket.js';
-import type { Message } from './messages.js';
+import { currentBucket } from './bucket.js';
+import { bucketForMessageId, createdAtForMessageId, type Message } from './messages.js';
 
 const logger = loggerFor('history');
-const { TimeUuid } = types;
 const KEYSPACE = config.cassandra.keyspace;
 
 const MAX_BUCKETS_TRAVERSED = 2;
@@ -54,7 +53,7 @@ export const decodeMessageCursor = (raw: string): DecodedCursor => {
   if (!TIMEUUID_RE.test(raw)) {
     throw new InvalidCursorError(`invalid cursor: "${raw}"`);
   }
-  return { bucket: bucketFor(TimeUuid.fromString(raw).getDate()), messageId: raw };
+  return { bucket: bucketForMessageId(raw), messageId: raw };
 };
 
 interface RawMessage {
@@ -130,7 +129,7 @@ const reactionCountsByIds = async (messageIds: string[]): Promise<Map<string, nu
 
 const toWireMessage = (raw: RawMessage, channelId: string, reactionsCount: number): Message => {
   const messageId = raw.messageId.toString();
-  const createdAt = TimeUuid.fromString(messageId).getDate().toISOString();
+  const createdAt = createdAtForMessageId(messageId);
   if (raw.deleted) {
     return {
       messageId,

@@ -47,6 +47,14 @@ interface IdempotencyContext {
 const parseIdempotencyContext = (raw: string): IdempotencyContext =>
   JSON.parse(raw) as IdempotencyContext;
 
+/** bucket derivado del timeuuid, sin query — lo usa src/http/server.ts para los eventos de RabbitMQ. */
+export const bucketForMessageId = (messageId: string): number =>
+  bucketFor(TimeUuid.fromString(messageId).getDate());
+
+/** createdAt (ISO) derivado del timeuuid — mismo uso que bucketForMessageId. */
+export const createdAtForMessageId = (messageId: string): string =>
+  TimeUuid.fromString(messageId).getDate().toISOString();
+
 const INSERT_IDEMPOTENCY_CQL = `
   INSERT INTO ${KEYSPACE}.idempotency_store (operation_key, context, created_at)
   VALUES (?, ?, ?)
@@ -280,6 +288,8 @@ export interface DeleteMessageInput {
 
 export interface DeleteMessageResult {
   channelId: string;
+  content: string;
+  edited: boolean;
 }
 
 export const deleteMessage = async ({
@@ -306,11 +316,19 @@ export const deleteMessage = async ({
     );
   }
 
+  const currentRow = (
+    await client.execute(SELECT_MESSAGE_BY_CHANNEL_CQL, [channelId, bucket, messageId], {
+      prepare: true,
+    })
+  ).first();
+  const content = currentRow ? (currentRow.get('content') as string) : '';
+  const edited = currentRow ? (currentRow.get('edited') as boolean) : false;
+
   await client.execute(UPDATE_MESSAGE_DELETED_CQL, [channelId, bucket, messageId], {
     prepare: true,
   });
 
   logger.info({ messageId, channelId, authorId }, 'message deleted (soft)');
 
-  return { channelId };
+  return { channelId, content, edited };
 };
