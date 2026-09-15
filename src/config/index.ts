@@ -19,6 +19,9 @@ export interface AppConfig {
     url: string;
     serversExchange: string;
   };
+  redis: {
+    url: string;
+  };
 }
 
 const intFromEnv = (name: string, fallback: number): number => {
@@ -52,5 +55,8 @@ export const config: AppConfig = {
   rabbitmq: {
     url: process.env.RABBITMQ_URL ?? 'amqp://guest:guest@localhost:5672',
     serversExchange: process.env.RABBITMQ_SERVERS_EXCHANGE ?? 'discordia.servers',
+  },
+  redis: {
+    url: process.env.REDIS_URL ?? 'redis://localhost:6379',
   },
 };
