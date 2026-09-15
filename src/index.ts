@@ -2,12 +2,14 @@ import { config } from './config/index.js';
 import { createHealthServer } from './http/health.js';
 import { createApp } from './http/server.js';
 import { initCassandraClient } from './infra/cassandra.js';
+import { closeRabbitMQ, initRabbitMQ } from './infra/rabbitmq.js';
 import { loggerFor } from './logging/logger.js';
 
 const logger = loggerFor('bootstrap');
 
 const main = async (): Promise<void> => {
   await initCassandraClient();
+  await initRabbitMQ();
 
   const app = createApp();
   const server = app.listen(config.port, () => {
@@ -22,7 +24,13 @@ const main = async (): Promise<void> => {
   const shutdown = (signal: NodeJS.Signals): void => {
     logger.info({ signal }, 'shutting down');
     server.close(() => {
-      healthServer.close(() => process.exit(0));
+      healthServer.close(() => {
+        closeRabbitMQ()
+          .catch((error: unknown) => {
+            logger.error({ err: error }, 'error closing RabbitMQ during shutdown');
+          })
+          .finally(() => process.exit(0));
+      });
     });
   };
 
