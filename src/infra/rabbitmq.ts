@@ -10,7 +10,7 @@ import { getCassandraClient } from './cassandra.js';
 
 const logger = loggerFor('rabbitmq');
 
-const EXCHANGE = 'discordia.messaging';
+export const MESSAGING_EXCHANGE = 'discordia.messaging';
 const MEMBERSHIP_REVOKED_QUEUE = 'discordia-messaging.membership-revoked';
 const MEMBERSHIP_REVOKED_ROUTING_KEY = 'membership.revoked';
 
@@ -27,7 +27,7 @@ const INSERT_IDEMPOTENCY_CQL = `
  * Reclama un eventId en idempotency_store (mismo patrón LWT que
  * src/data/messages.ts). true si es la primera vez que se ve este eventId.
  */
-const tryClaimEventId = async (eventId: string): Promise<boolean> => {
+export const tryClaimEventId = async (eventId: string): Promise<boolean> => {
   const client = getCassandraClient();
   const context = JSON.stringify({ type: 'rabbitmq.consumer', status: 'processed' });
   const result = await client.execute(INSERT_IDEMPOTENCY_CQL, [eventId, context, new Date()], {
@@ -38,22 +38,34 @@ const tryClaimEventId = async (eventId: string): Promise<boolean> => {
   return result.wasApplied();
 };
 
-const handleMembershipRevoked = async (ch: Channel, msg: ConsumeMessage): Promise<void> => {
+export interface ParsedEvent {
+  eventId: string;
+  event: Record<string, unknown>;
+}
+
+/** Parsea el body de un mensaje AMQP y valida que tenga eventId (string). */
+export const parseEventMessage = (msg: ConsumeMessage): ParsedEvent | undefined => {
   let event: Record<string, unknown>;
   try {
     event = JSON.parse(msg.content.toString('utf8')) as Record<string, unknown>;
-  } catch (error) {
-    logger.error({ err: error }, 'membership.revoked: malformed JSON, discarding');
-    ch.nack(msg, false, false);
-    return;
+  } catch {
+    return undefined;
   }
-
   const eventId = typeof event.eventId === 'string' ? event.eventId : undefined;
   if (!eventId) {
-    logger.error({ event }, 'membership.revoked: missing eventId, discarding');
+    return undefined;
+  }
+  return { eventId, event };
+};
+
+const handleMembershipRevoked = async (ch: Channel, msg: ConsumeMessage): Promise<void> => {
+  const parsed = parseEventMessage(msg);
+  if (!parsed) {
+    logger.error('membership.revoked: malformed message or missing eventId, discarding');
     ch.nack(msg, false, false);
     return;
   }
+  const { eventId, event } = parsed;
 
   try {
     const isNew = await tryClaimEventId(eventId);
@@ -96,7 +108,7 @@ export const initRabbitMQ = async (): Promise<void> => {
   const ch = await model.createChannel();
   ch.on('error', (err) => logger.error({ err }, 'RabbitMQ channel error'));
 
-  await ch.assertExchange(EXCHANGE, 'topic', { durable: true });
+  await ch.assertExchange(MESSAGING_EXCHANGE, 'topic', { durable: true });
 
   // TODO: confirmar el nombre real del exchange de discordia-servers (no está
   // documentado todavía) y actualizar RABBITMQ_SERVERS_EXCHANGE si difiere.
@@ -126,7 +138,7 @@ export const initRabbitMQ = async (): Promise<void> => {
   channel = ch;
 
   logger.info(
-    { exchange: EXCHANGE, serversExchange: config.rabbitmq.serversExchange },
+    { exchange: MESSAGING_EXCHANGE, serversExchange: config.rabbitmq.serversExchange },
     'connected to RabbitMQ',
   );
 };
@@ -190,7 +202,7 @@ export const publishEvent = async <T extends object>(type: string, payload: T): 
   const ch = getRabbitMQChannel();
   const event = { eventId: randomUUID(), type, ...payload };
 
-  const ok = ch.publish(EXCHANGE, type, Buffer.from(JSON.stringify(event)), {
+  const ok = ch.publish(MESSAGING_EXCHANGE, type, Buffer.from(JSON.stringify(event)), {
     contentType: 'application/json',
     persistent: true,
   });

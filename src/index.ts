@@ -5,6 +5,7 @@ import { initCassandraClient } from './infra/cassandra.js';
 import { closeRabbitMQ, initRabbitMQ } from './infra/rabbitmq.js';
 import { closeRedisClients, initRedisClients } from './infra/redis.js';
 import { loggerFor } from './logging/logger.js';
+import { initWsFanoutConsumer } from './ws/rabbitmq-consumer.js';
 import { createSocketServer } from './ws/server.js';
 
 const logger = loggerFor('bootstrap');
@@ -20,6 +21,7 @@ const main = async (): Promise<void> => {
   });
 
   const io = createSocketServer(server);
+  await initWsFanoutConsumer(io);
 
   const healthServer = createHealthServer();
   healthServer.listen(config.healthPort, () => {
