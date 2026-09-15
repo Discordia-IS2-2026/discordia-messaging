@@ -16,6 +16,7 @@
     "db:migrate": "docker compose exec -T cassandra cqlsh -f /db/schema.cql"
   },
   "dependencies": {
+    "amqplib": "^2.0.1",
     "cassandra-driver": "^4.9.0",
     "dotenv": "^16.4.7",
     "express": "^5.2.1",
