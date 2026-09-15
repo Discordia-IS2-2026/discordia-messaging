@@ -1,6 +1,7 @@
 import express from 'express';
 import type { Express, NextFunction, Request, Response } from 'express';
 
+import { InvalidCursorError, getMessages, type HistoryDirection } from '../data/history.js';
 import {
   deleteMessage,
   editMessage,
@@ -33,6 +34,8 @@ const extractAuthorId = (req: Request): string | undefined => {
 const isValidContent = (content: unknown): content is string =>
   typeof content === 'string' && content.length >= 1 && content.length <= 2000;
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 const requestLogger = (req: Request, res: Response, next: NextFunction): void => {
   const start = process.hrtime.bigint();
   res.on('finish', () => {
@@ -47,6 +50,7 @@ const requestLogger = (req: Request, res: Response, next: NextFunction): void =>
 
 type ChannelParams = { channelId: string };
 type MessageParams = { channelId: string; messageId: string };
+type HistoryQuery = Record<string, string | undefined>;
 
 export const createApp = (): Express => {
   const app = express();
@@ -144,6 +148,59 @@ export const createApp = (): Express => {
         }
         logger.error({ err: error, channelId, messageId, authorId }, 'deleteMessage failed');
         sendError(res, 500, 'internal_error', 'unexpected error deleting message');
+      }
+    },
+  );
+
+  app.get(
+    '/channels/:channelId/messages',
+    async (req: Request<ChannelParams, unknown, unknown, HistoryQuery>, res: Response) => {
+      const { channelId } = req.params;
+      const authorId = extractAuthorId(req);
+      if (!authorId) {
+        sendError(res, 400, 'missing_author', `missing ${AUTHOR_ID_HEADER} header`);
+        return;
+      }
+      if (!UUID_RE.test(channelId)) {
+        sendError(res, 400, 'invalid_channel_id', 'channelId must be a uuid');
+        return;
+      }
+
+      let limit = 50;
+      const rawLimit = req.query.limit;
+      if (rawLimit !== undefined) {
+        limit = Number.parseInt(rawLimit, 10);
+        if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+          sendError(res, 400, 'invalid_limit', 'limit must be an integer between 1 and 100');
+          return;
+        }
+      }
+
+      let direction: HistoryDirection = 'before';
+      const rawDirection = req.query.direction;
+      if (rawDirection !== undefined) {
+        if (rawDirection !== 'before' && rawDirection !== 'after') {
+          sendError(res, 400, 'invalid_direction', "direction must be 'before' or 'after'");
+          return;
+        }
+        direction = rawDirection;
+      }
+
+      try {
+        const page = await getMessages({
+          channelId,
+          cursor: req.query.cursor ?? null,
+          direction,
+          limit,
+        });
+        res.status(200).json(page);
+      } catch (error) {
+        if (error instanceof InvalidCursorError) {
+          sendError(res, 400, 'invalid_cursor', error.message);
+          return;
+        }
+        logger.error({ err: error, channelId, authorId }, 'getMessages failed');
+        sendError(res, 500, 'internal_error', 'unexpected error fetching messages');
       }
     },
   );

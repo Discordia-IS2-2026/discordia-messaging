@@ -32,7 +32,7 @@
 ```
 
 Reglas:
-- Un mensaje con `deleted=true` se entrega parchado (solo `messageId`, `channelId`, `deleted` y `edited`), el resto de campos vacíos. Es soft delete: preserva orden y paginación.
+- Un mensaje con `deleted=true` se entrega delgado: `authorId`, `edited`, `deleted=true`, `content=''`, `reactionsCount=0` y su `createdAt`. Es soft delete: preserva orden y paginación.
 - No se retornan campos internos (nunca `bucket` en la respuesta del body a los clientes, solo dentro del cursor).
 - `content` válido: 1 a 2000 caracteres; vacío solo si el mensaje viene marcado `deleted` (los adjuntos son historia optativa de otro checkpoint).
 
