@@ -23,6 +23,16 @@ services:
       timeout: 5s
       retries: 6
 
+  redis:
+    image: redis:8.10-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
   service:
     build: .
     environment:
@@ -30,11 +40,14 @@ services:
       CASSANDRA_CONTACT_POINTS: cassandra
       CASSANDRA_PORT: 9042
       RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
+      REDIS_URL: redis://redis:6379
     ports:
       - "4030:4030"
     depends_on:
       cassandra:
         condition: service_healthy
       rabbitmq:
+        condition: service_healthy
+      redis:
         condition: service_healthy
     restart: unless-stopped
