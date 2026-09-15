@@ -71,7 +71,7 @@ export const createSocketServer = (httpServer: HttpServer): Server => {
       return;
     }
 
-    requireMembership(userId, channelId)
+requireMembership(userId, channelId)
       .then((allowed) => {
         if (!allowed) {
           next(new Error(`user ${userId} does not have access to channel ${channelId}`));
