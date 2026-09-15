@@ -33,5 +33,11 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Tests
+        run: npm test
+
+      - name: Test coverage (gate ≥ 70%)
+        run: npm run test:coverage
+
       - name: Build
         run: npm run build
