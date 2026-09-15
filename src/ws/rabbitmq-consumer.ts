@@ -12,7 +12,13 @@ import { loggerFor } from '../logging/logger.js';
 const logger = loggerFor('ws-fanout');
 
 const QUEUE = 'discordia-messaging.ws-fanout';
-const ROUTING_KEYS = ['message.created', 'message.updated', 'message.deleted'];
+const ROUTING_KEYS = [
+  'message.created',
+  'message.updated',
+  'message.deleted',
+  'reaction.added',
+  'reaction.removed',
+];
 
 const handleFanoutMessage = async (
   io: SocketIOServer,
