@@ -10,6 +10,7 @@ import {
   ForbiddenMessageActionError,
   sendMessage,
 } from '../data/messages.js';
+import { requireMembership } from '../infra/membership.js';
 import { publishEvent } from '../infra/rabbitmq.js';
 import type {
   MessageCreatedEventPayload,
@@ -262,6 +263,12 @@ export const createApp = (): Express => {
       }
 
       try {
+        const isMember = await requireMembership(authorId, channelId);
+        if (!isMember) {
+          sendError(res, 403, 'forbidden', `user ${authorId} is not a member of channel ${channelId}`);
+          return;
+        }
+
         const page = await getMessages({
           channelId,
           cursor: req.query.cursor ?? null,
