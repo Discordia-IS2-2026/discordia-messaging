@@ -3,18 +3,25 @@ import { createHealthServer } from './http/health.js';
 import { createApp } from './http/server.js';
 import { initCassandraClient } from './infra/cassandra.js';
 import { closeRabbitMQ, initRabbitMQ } from './infra/rabbitmq.js';
+import { closeRedisClients, initRedisClients } from './infra/redis.js';
 import { loggerFor } from './logging/logger.js';
+import { initWsFanoutConsumer } from './ws/rabbitmq-consumer.js';
+import { createSocketServer } from './ws/server.js';
 
 const logger = loggerFor('bootstrap');
 
 const main = async (): Promise<void> => {
   await initCassandraClient();
   await initRabbitMQ();
+  await initRedisClients();
 
   const app = createApp();
   const server = app.listen(config.port, () => {
     logger.info({ nodeEnv: config.nodeEnv, port: config.port }, 'HTTP API listening');
   });
+
+  const io = createSocketServer(server);
+  await initWsFanoutConsumer(io);
 
   const healthServer = createHealthServer();
   healthServer.listen(config.healthPort, () => {
@@ -23,11 +30,17 @@ const main = async (): Promise<void> => {
 
   const shutdown = (signal: NodeJS.Signals): void => {
     logger.info({ signal }, 'shutting down');
-    server.close(() => {
+    // io.close() también cierra el http.Server subyacente (el mismo que
+    // devolvió app.listen()): no llamamos server.close() aparte, cerraría
+    // el mismo server dos veces.
+    void io.close(() => {
       healthServer.close(() => {
-        closeRabbitMQ()
+        // Redis se cierra después de io.close(): el adapter de socket.io
+        // todavía usa los clientes pub/sub mientras desconecta los sockets
+        // activos, así que cerrarlos antes rompería ese apagado.
+        Promise.all([closeRabbitMQ(), closeRedisClients()])
           .catch((error: unknown) => {
-            logger.error({ err: error }, 'error closing RabbitMQ during shutdown');
+            logger.error({ err: error }, 'error closing RabbitMQ/Redis during shutdown');
           })
           .finally(() => process.exit(0));
       });

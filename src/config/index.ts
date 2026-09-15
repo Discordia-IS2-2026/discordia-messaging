@@ -19,6 +19,12 @@ export interface AppConfig {
     url: string;
     serversExchange: string;
   };
+  redis: {
+    url: string;
+  };
+  /** URL base de discordia-servers para check-membership. undefined si no está seteada. */
+  serversServiceUrl: string | undefined;
+  skipMembershipCheck: boolean;
 }
 
 const intFromEnv = (name: string, fallback: number): number => {
@@ -31,6 +37,14 @@ const intFromEnv = (name: string, fallback: number): number => {
     throw new Error(`Invalid value for ${name}: expected an integer, got "${raw}"`);
   }
   return value;
+};
+
+const boolFromEnv = (name: string, fallback: boolean): boolean => {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') {
+    return fallback;
+  }
+  return raw === 'true' || raw === '1';
 };
 
 const contactPoints = (process.env.CASSANDRA_CONTACT_POINTS ?? '127.0.0.1')
@@ -53,4 +67,9 @@ export const config: AppConfig = {
     url: process.env.RABBITMQ_URL ?? 'amqp://guest:guest@localhost:5672',
     serversExchange: process.env.RABBITMQ_SERVERS_EXCHANGE ?? 'discordia.servers',
   },
+  redis: {
+    url: process.env.REDIS_URL ?? 'redis://localhost:6379',
+  },
+  serversServiceUrl: process.env.SERVERS_SERVICE_URL,
+  skipMembershipCheck: boolFromEnv('SKIP_MEMBERSHIP_CHECK', false),
 };
