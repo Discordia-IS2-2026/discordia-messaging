@@ -5,6 +5,7 @@ import { Server } from 'socket.io';
 import type { Socket } from 'socket.io';
 
 import { config } from '../config/index.js';
+import { requireMembership } from '../infra/membership.js';
 import { getRedisPubClient, getRedisSubClient } from '../infra/redis.js';
 import { loggerFor } from '../logging/logger.js';
 
@@ -22,34 +23,6 @@ const extractChannelId = (socket: Socket): string | undefined => {
   const raw = socket.handshake.query.channelId;
   const value = Array.isArray(raw) ? raw[0] : raw;
   return typeof value === 'string' && value.length > 0 ? value : undefined;
-};
-
-/**
- * GET /internal/channels/{channelId}/membership?userId={userId} en
- * discordia-servers (docs/contracts/mensajeria.contract.md). 200 {allowed:true}
- * → true; 403 → false; cualquier otra respuesta/timeout/error de red → throw
- * (fail-closed: la conexión se rechaza).
- */
-const checkMembership = async (userId: string, channelId: string): Promise<boolean> => {
-  if (!config.serversServiceUrl) {
-    throw new Error('SERVERS_SERVICE_URL is not configured');
-  }
-
-  const url =
-    `${config.serversServiceUrl}/internal/channels/${encodeURIComponent(channelId)}` +
-    `/membership?userId=${encodeURIComponent(userId)}`;
-
-  const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
-
-  if (response.status === 403) {
-    return false;
-  }
-  if (response.status !== 200) {
-    throw new Error(`unexpected check-membership response: ${response.status}`);
-  }
-
-  const body = (await response.json()) as { allowed?: unknown };
-  return body.allowed === true;
 };
 
 /**
@@ -98,7 +71,7 @@ export const createSocketServer = (httpServer: HttpServer): Server => {
       return;
     }
 
-    checkMembership(userId, channelId)
+requireMembership(userId, channelId)
       .then((allowed) => {
         if (!allowed) {
           next(new Error(`user ${userId} does not have access to channel ${channelId}`));

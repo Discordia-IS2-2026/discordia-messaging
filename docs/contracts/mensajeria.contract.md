@@ -32,7 +32,7 @@
 ```
 
 Reglas:
-- Un mensaje con `deleted=true` se entrega parchado (solo `messageId`, `channelId`, `deleted` y `edited`), el resto de campos vacíos. Es soft delete: preserva orden y paginación.
+- Un mensaje con `deleted=true` se entrega delgado: `authorId`, `edited`, `deleted=true`, `content=''`, `reactionsCount=0` y su `createdAt`. Es soft delete: preserva orden y paginación.
 - No se retornan campos internos (nunca `bucket` en la respuesta del body a los clientes, solo dentro del cursor).
 - `content` válido: 1 a 2000 caracteres; vacío solo si el mensaje viene marcado `deleted` (los adjuntos son historia optativa de otro checkpoint).
 
@@ -54,12 +54,26 @@ GET /channels/{channelId}/messages?limit=50&cursor={cursor}&direction=before|aft
 ```jsonc
 {
   "items": [ /* Message */ ],
-  "nextCursor": "202609:<timeuuid>",   // null si no hay más atrás
-  "prevCursor": "202609:<timeuuid>"    // null si no hay más adelante
+  "nextCursor": "timeuuid",   // message_id del item más antiguo (scroll hacia atrás)
+  "prevCursor": null          // siempre null (paginación hacia adelante no se soporta)
 }
 ```
 
-- Errores: `401` sin sesión (gateway), `404` si el canal no existe o el usuario no tiene acceso (validado contra `check-membership` de `discordia-servers`).
+- `403` forbidden: el usuario no es miembro del canal (check contra `discordia-servers`).
+- `400` si el `limit` o el `cursor` o la `direction` no son válidos.
+
+#### Flujo de reconexión (CA2 US16)
+
+Este es el recipe que el cliente (frontend) debe implementar para no perder mensajes durante una desconexión breve:
+
+1. **Al abrir el canal**: el cliente almacena el `messageId` del último mensaje recibido vía WebSocket o vía la carga inicial.
+2. **Al reconectar**: tras reabrir la conexión Socket.IO y unirse a la room del canal, el cliente llama a:
+   ```
+   GET /channels/{channelId}/messages?direction=after&cursor={lastMessageId}
+   ```
+3. **Merge**: los `items` del response (orden ascendente) son los mensajes que el usuario se perdió. El cliente los agrega a su timeline, descartando cualquier duplicado por `messageId` (puede haber overlap con los primeros eventos del WebSocket tras reconectar).
+4. **Actualizar cursor**: el cliente fija `lastMessageId` al `messageId` del último elemento de la respuesta.
+5. **Continuar en tiempo real**: el WebSocket ahora entrega los eventos nuevos en vivo; no hay más huecos.
 
 ### Enviar mensaje (US 15 — E)
 

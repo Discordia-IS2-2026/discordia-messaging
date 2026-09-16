@@ -3,6 +3,7 @@ import { types } from 'cassandra-driver';
 import { config } from '../config/index.js';
 import { getCassandraClient } from '../infra/cassandra.js';
 import { loggerFor } from '../logging/logger.js';
+import { bucketFor } from './bucket.js';
 
 const logger = loggerFor('messages');
 const { TimeUuid } = types;
@@ -45,9 +46,6 @@ interface IdempotencyContext {
 
 const parseIdempotencyContext = (raw: string): IdempotencyContext =>
   JSON.parse(raw) as IdempotencyContext;
-
-// año*100 + mes, en UTC (createdAt del contrato se expresa en UTC con "Z").
-const bucketFor = (date: Date): number => date.getUTCFullYear() * 100 + (date.getUTCMonth() + 1);
 
 /** bucket derivado del timeuuid, sin query — lo usa src/http/server.ts para los eventos de RabbitMQ. */
 export const bucketForMessageId = (messageId: string): number =>

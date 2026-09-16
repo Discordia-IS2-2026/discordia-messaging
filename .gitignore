@@ -7,6 +7,9 @@ node_modules/
 dist/
 *.tsbuildinfo
 
+# Cobertura de tests
+coverage/
+
 # Entorno y secretos
 .env
 .env.*
