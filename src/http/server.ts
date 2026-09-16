@@ -1,6 +1,11 @@
 import express from 'express';
 import type { Express, NextFunction, Request, Response } from 'express';
 
+import {
+  addReaction,
+  getReactions,
+  removeReaction,
+} from '../data/reactions.js';
 import { InvalidCursorError, getMessages, type HistoryDirection } from '../data/history.js';
 import {
   bucketForMessageId,
@@ -16,6 +21,7 @@ import type {
   MessageCreatedEventPayload,
   MessageDeletedEventPayload,
   MessageUpdatedEventPayload,
+  ReactionEventPayload,
 } from '../infra/rabbitmq.js';
 import { loggerFor } from '../logging/logger.js';
 
@@ -42,6 +48,9 @@ const extractAuthorId = (req: Request): string | undefined => {
 
 const isValidContent = (content: unknown): content is string =>
   typeof content === 'string' && content.length >= 1 && content.length <= 2000;
+
+const isValidEmoji = (emoji: unknown): emoji is string =>
+  typeof emoji === 'string' && emoji.length >= 1 && emoji.length <= 64;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -283,6 +292,130 @@ export const createApp = (): Express => {
         }
         logger.error({ err: error, channelId, authorId }, 'getMessages failed');
         sendError(res, 500, 'internal_error', 'unexpected error fetching messages');
+      }
+    },
+  );
+
+  app.put(
+    '/channels/:channelId/messages/:messageId/reactions/:emoji',
+    async (req: Request<MessageParams & { emoji: string }>, res: Response) => {
+      const { channelId, messageId, emoji } = req.params;
+      const userId = extractAuthorId(req);
+      if (!userId) {
+        sendError(res, 400, 'missing_author', `missing ${AUTHOR_ID_HEADER} header`);
+        return;
+      }
+      if (!isValidEmoji(emoji)) {
+        sendError(res, 400, 'invalid_emoji', 'emoji must be a non-empty emoji string');
+        return;
+      }
+
+      try {
+        const isMember = await requireMembership(userId, channelId);
+        if (!isMember) {
+          sendError(res, 403, 'forbidden', `user ${userId} is not a member of channel ${channelId}`);
+          return;
+        }
+
+        const result = await addReaction({ channelId, messageId, userId, emoji });
+        if (!result) {
+          sendError(res, 404, 'not_found', 'message not found or deleted');
+          return;
+        }
+
+        if (result.added) {
+          try {
+            const payload: ReactionEventPayload = { channelId, messageId, userId, emoji };
+            await publishEvent('reaction.added', payload);
+          } catch (publishError) {
+            logger.error({ err: publishError, channelId, messageId }, 'failed to publish reaction.added');
+          }
+        }
+
+        res.status(result.added ? 201 : 200).send();
+      } catch (error) {
+        logger.error({ err: error, channelId, messageId }, 'addReaction failed');
+        sendError(res, 500, 'internal_error', 'unexpected error adding reaction');
+      }
+    },
+  );
+
+  app.delete(
+    '/channels/:channelId/messages/:messageId/reactions/:emoji',
+    async (req: Request<MessageParams & { emoji: string }>, res: Response) => {
+      const { channelId, messageId, emoji } = req.params;
+      const userId = extractAuthorId(req);
+      if (!userId) {
+        sendError(res, 400, 'missing_author', `missing ${AUTHOR_ID_HEADER} header`);
+        return;
+      }
+      if (!isValidEmoji(emoji)) {
+        sendError(res, 400, 'invalid_emoji', 'emoji must be a non-empty emoji string');
+        return;
+      }
+
+      try {
+        const isMember = await requireMembership(userId, channelId);
+        if (!isMember) {
+          sendError(res, 403, 'forbidden', `user ${userId} is not a member of channel ${channelId}`);
+          return;
+        }
+
+        const result = await removeReaction({ channelId, messageId, userId, emoji });
+        if (!result) {
+          sendError(res, 404, 'not_found', 'message not found or deleted');
+          return;
+        }
+
+        if (result.removed) {
+          try {
+            const payload: ReactionEventPayload = { channelId, messageId, userId, emoji };
+            await publishEvent('reaction.removed', payload);
+          } catch (publishError) {
+            logger.error({ err: publishError, channelId, messageId }, 'failed to publish reaction.removed');
+          }
+        }
+
+        res.status(204).send();
+      } catch (error) {
+        logger.error({ err: error, channelId, messageId }, 'removeReaction failed');
+        sendError(res, 500, 'internal_error', 'unexpected error removing reaction');
+      }
+    },
+  );
+
+  app.get(
+    '/messages/:messageId/reactions',
+    async (req: Request<{ messageId: string }>, res: Response) => {
+      const { messageId } = req.params;
+      const userId = extractAuthorId(req);
+      if (!userId) {
+        sendError(res, 400, 'missing_author', `missing ${AUTHOR_ID_HEADER} header`);
+        return;
+      }
+
+      try {
+        const reactionSummary = await getReactions(messageId);
+        if (!reactionSummary) {
+          sendError(res, 404, 'not_found', 'message not found or deleted');
+          return;
+        }
+
+        const isMember = await requireMembership(userId, reactionSummary.channelId);
+        if (!isMember) {
+          sendError(
+            res,
+            403,
+            'forbidden',
+            `user ${userId} is not a member of channel ${reactionSummary.channelId}`,
+          );
+          return;
+        }
+
+        res.status(200).json({ channelId: reactionSummary.channelId, reactions: reactionSummary.reactions });
+      } catch (error) {
+        logger.error({ err: error, messageId }, 'getReactions failed');
+        sendError(res, 500, 'internal_error', 'unexpected error fetching reactions');
       }
     },
   );

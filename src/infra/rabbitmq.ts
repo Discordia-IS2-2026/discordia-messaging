@@ -197,6 +197,13 @@ export interface MessageDeletedEventPayload {
   createdAt: string;
 }
 
+export interface ReactionEventPayload {
+  channelId: string;
+  messageId: string;
+  userId: string;
+  emoji: string;
+}
+
 /** Publica al exchange discordia.messaging; agrega eventId. routingKey = type. */
 export const publishEvent = async <T extends object>(type: string, payload: T): Promise<void> => {
   const ch = getRabbitMQChannel();
