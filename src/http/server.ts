@@ -1,6 +1,7 @@
 import express from 'express';
 import type { Express, NextFunction, Request, Response } from 'express';
 
+import { isChannelDeleted } from '../data/channels.js';
 import {
   addReaction,
   getReactions,
@@ -95,6 +96,12 @@ export const createApp = (): Express => {
     }
 
     try {
+      const isDeleted = await isChannelDeleted(channelId);
+      if (isDeleted) {
+        sendError(res, 404, 'channel_deleted', 'channel has been deleted');
+        return;
+      }
+
       const isMember = await requireMembership(authorId, channelId);
       if (!isMember) {
         sendError(res, 403, 'forbidden', `user ${authorId} is not a member of channel ${channelId}`);
@@ -156,6 +163,12 @@ export const createApp = (): Express => {
       }
 
       try {
+        const isDeleted = await isChannelDeleted(channelId);
+        if (isDeleted) {
+          sendError(res, 404, 'channel_deleted', 'channel has been deleted');
+          return;
+        }
+
         const isMember = await requireMembership(authorId, channelId);
         if (!isMember) {
           sendError(res, 403, 'forbidden', `user ${authorId} is not a member of channel ${channelId}`);
@@ -217,6 +230,12 @@ export const createApp = (): Express => {
         // ninguna fuente de esa info en el repo todavía. Limitación conocida:
         // hoy este chequeo solo cubre membresía básica; el override de
         // moderador queda pendiente de que discordia-servers exponga rol.
+        const isDeleted = await isChannelDeleted(channelId);
+        if (isDeleted) {
+          sendError(res, 404, 'channel_deleted', 'channel has been deleted');
+          return;
+        }
+
         const isMember = await requireMembership(authorId, channelId);
         if (!isMember) {
           sendError(res, 403, 'forbidden', `user ${authorId} is not a member of channel ${channelId}`);
