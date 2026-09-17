@@ -49,3 +49,16 @@ CREATE TABLE IF NOT EXISTS idempotency_store (
     created_at     timestamp,
     PRIMARY KEY (operation_key)
 ) WITH default_time_to_live = 86400;  -- 24 hs de retención
+
+-- Marca canales borrados (evento channel.deleted). No itera particiones
+-- físicamente — usa la alternativa de "marca el canal como eliminado" que
+-- el ADR-0002 ("Borrado de canal/servidor") deja abierta. El historial
+-- existente en messages_by_channel queda intacto; lo que cambia es que
+-- los 3 endpoints de mensajes y la conexión WS rechazan channelIds marcados
+-- acá. Sin TTL: a diferencia de idempotency_store, esto debe persistir
+-- indefinidamente (igual que messages_by_channel).
+CREATE TABLE IF NOT EXISTS deleted_channels (
+    channel_id   uuid,
+    deleted_at   timestamp,
+    PRIMARY KEY (channel_id)
+);

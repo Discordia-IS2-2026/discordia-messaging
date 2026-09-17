@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ForbiddenMessageActionError } from '../data/messages.js';
 import { InvalidCursorError } from '../data/history.js';
 import { MembershipCheckError } from '../infra/membership.js';
+import type * as ChannelsModule from '../data/channels.js';
 import type * as HistoryModule from '../data/history.js';
 import type * as MembershipModule from '../infra/membership.js';
 import type * as MessagesModule from '../data/messages.js';
@@ -12,6 +13,7 @@ import type * as ReactionsModule from '../data/reactions.js';
 const MESSAGE_ID = '22222222-3333-4444-5555-666666666666';
 
 const mocks = vi.hoisted(() => ({
+  isChannelDeleted: vi.fn(),
   requireMembership: vi.fn(),
   getMessages: vi.fn(),
   sendMessage: vi.fn(),
@@ -22,6 +24,11 @@ const mocks = vi.hoisted(() => ({
   removeReaction: vi.fn(),
   publishEvent: vi.fn(),
 }));
+
+vi.mock('../data/channels.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof ChannelsModule>();
+  return { ...actual, isChannelDeleted: mocks.isChannelDeleted };
+});
 
 vi.mock('../data/history.js', async (importOriginal) => {
   const actual = await importOriginal<typeof HistoryModule>();
@@ -191,6 +198,8 @@ describe('POST /channels/:channelId/messages', () => {
   beforeEach(() => {
     mocks.sendMessage.mockReset();
     mocks.publishEvent.mockReset();
+    mocks.isChannelDeleted.mockReset();
+    mocks.isChannelDeleted.mockResolvedValue(false);
     mocks.requireMembership.mockReset();
     mocks.requireMembership.mockResolvedValue(true);
   });
@@ -258,6 +267,20 @@ describe('POST /channels/:channelId/messages', () => {
     expect(mocks.sendMessage).not.toHaveBeenCalled();
   });
 
+  it('devuelve 404 channel_deleted si el canal está borrado', async () => {
+    mocks.isChannelDeleted.mockResolvedValue(true);
+
+    const res = await request(app)
+      .post(`/channels/${CHANNEL}/messages`)
+      .set('x-user-id', AUTHOR)
+      .send({ clientMsgId: 'client-1', content: 'hola' });
+
+    expect(res.status).toBe(404);
+    expect(res.body.error.code).toBe('channel_deleted');
+    expect(mocks.requireMembership).not.toHaveBeenCalled();
+    expect(mocks.sendMessage).not.toHaveBeenCalled();
+  });
+
   it('rechaza con 403 si el usuario no es miembro del canal', async () => {
     mocks.requireMembership.mockResolvedValue(false);
 
@@ -288,6 +311,8 @@ describe('PATCH /channels/:channelId/messages/:messageId', () => {
   beforeEach(() => {
     mocks.editMessage.mockReset();
     mocks.publishEvent.mockReset();
+    mocks.isChannelDeleted.mockReset();
+    mocks.isChannelDeleted.mockResolvedValue(false);
     mocks.requireMembership.mockReset();
     mocks.requireMembership.mockResolvedValue(true);
   });
@@ -337,6 +362,20 @@ describe('PATCH /channels/:channelId/messages/:messageId', () => {
     expect(mocks.publishEvent).not.toHaveBeenCalled();
   });
 
+  it('devuelve 404 channel_deleted si el canal está borrado', async () => {
+    mocks.isChannelDeleted.mockResolvedValue(true);
+
+    const res = await request(app)
+      .patch(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`)
+      .set('x-user-id', AUTHOR)
+      .send({ content: 'nuevo' });
+
+    expect(res.status).toBe(404);
+    expect(res.body.error.code).toBe('channel_deleted');
+    expect(mocks.requireMembership).not.toHaveBeenCalled();
+    expect(mocks.editMessage).not.toHaveBeenCalled();
+  });
+
   it('rechaza con 403 si el usuario no es miembro del canal', async () => {
     mocks.requireMembership.mockResolvedValue(false);
 
@@ -381,6 +420,8 @@ describe('DELETE /channels/:channelId/messages/:messageId', () => {
   beforeEach(() => {
     mocks.deleteMessage.mockReset();
     mocks.publishEvent.mockReset();
+    mocks.isChannelDeleted.mockReset();
+    mocks.isChannelDeleted.mockResolvedValue(false);
     mocks.requireMembership.mockReset();
     mocks.requireMembership.mockResolvedValue(true);
   });
@@ -414,6 +455,19 @@ describe('DELETE /channels/:channelId/messages/:messageId', () => {
 
     expect(res.status).toBe(404);
     expect(mocks.publishEvent).not.toHaveBeenCalled();
+  });
+
+  it('devuelve 404 channel_deleted si el canal está borrado', async () => {
+    mocks.isChannelDeleted.mockResolvedValue(true);
+
+    const res = await request(app)
+      .delete(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`)
+      .set('x-user-id', AUTHOR);
+
+    expect(res.status).toBe(404);
+    expect(res.body.error.code).toBe('channel_deleted');
+    expect(mocks.requireMembership).not.toHaveBeenCalled();
+    expect(mocks.deleteMessage).not.toHaveBeenCalled();
   });
 
   it('rechaza con 403 si el usuario no es miembro del canal', async () => {

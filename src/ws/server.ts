@@ -5,6 +5,7 @@ import { Server } from 'socket.io';
 import type { Socket } from 'socket.io';
 
 import { config } from '../config/index.js';
+import { isChannelDeleted } from '../data/channels.js';
 import { requireMembership } from '../infra/membership.js';
 import { getRedisPubClient, getRedisSubClient } from '../infra/redis.js';
 import { loggerFor } from '../logging/logger.js';
@@ -61,30 +62,42 @@ export const createSocketServer = (httpServer: HttpServer): Server => {
       return;
     }
 
-    if (config.skipMembershipCheck) {
-      logger.warn(
-        { userId, channelId, socketId: socket.id },
-        'membership check skipped — dev mode',
-      );
-      socket.data.userId = userId;
-      socket.data.channelId = channelId;
-      next();
-      return;
-    }
-
-requireMembership(userId, channelId)
-      .then((allowed) => {
-        if (!allowed) {
-          next(new Error(`user ${userId} does not have access to channel ${channelId}`));
+    isChannelDeleted(channelId)
+      .then((deleted) => {
+        if (deleted) {
+          next(new Error('channel has been deleted'));
           return;
         }
-        socket.data.userId = userId;
-        socket.data.channelId = channelId;
-        next();
+
+        if (config.skipMembershipCheck) {
+          logger.warn(
+            { userId, channelId, socketId: socket.id },
+            'membership check skipped — dev mode',
+          );
+          socket.data.userId = userId;
+          socket.data.channelId = channelId;
+          next();
+          return;
+        }
+
+        requireMembership(userId, channelId)
+          .then((allowed) => {
+            if (!allowed) {
+              next(new Error(`user ${userId} does not have access to channel ${channelId}`));
+              return;
+            }
+            socket.data.userId = userId;
+            socket.data.channelId = channelId;
+            next();
+          })
+          .catch((error: unknown) => {
+            logger.error({ err: error, userId, channelId }, 'membership check failed');
+            next(new Error('membership check failed'));
+          });
       })
       .catch((error: unknown) => {
-        logger.error({ err: error, userId, channelId }, 'membership check failed');
-        next(new Error('membership check failed'));
+        logger.error({ err: error, userId, channelId }, 'channel deletion check failed');
+        next(new Error('channel deletion check failed'));
       });
   });
 
