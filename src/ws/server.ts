@@ -9,6 +9,7 @@ import { isChannelDeleted } from '../data/channels.js';
 import { requireMembership } from '../infra/membership.js';
 import { getRedisPubClient, getRedisSubClient } from '../infra/redis.js';
 import { loggerFor } from '../logging/logger.js';
+import { userRoom } from './rooms.js';
 
 const logger = loggerFor('ws');
 
@@ -105,6 +106,7 @@ export const createSocketServer = (httpServer: HttpServer): Server => {
     const channelId = socket.data.channelId as string;
 
     socket.join(channelId);
+    socket.join(userRoom(userId));
     logger.info({ socketId: socket.id, userId, channelId }, 'socket connected');
 
     socket.on('disconnect', (reason) => {
