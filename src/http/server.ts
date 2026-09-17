@@ -315,6 +315,12 @@ export const createApp = (): Express => {
       }
 
       try {
+        const isDeleted = await isChannelDeleted(channelId);
+        if (isDeleted) {
+          sendError(res, 404, 'channel_deleted', 'channel has been deleted');
+          return;
+        }
+
         const isMember = await requireMembership(authorId, channelId);
         if (!isMember) {
           sendError(res, 403, 'forbidden', `user ${authorId} is not a member of channel ${channelId}`);
@@ -354,6 +360,12 @@ export const createApp = (): Express => {
       }
 
       try {
+        const isDeleted = await isChannelDeleted(channelId);
+        if (isDeleted) {
+          sendError(res, 404, 'channel_deleted', 'channel has been deleted');
+          return;
+        }
+
         const isMember = await requireMembership(userId, channelId);
         if (!isMember) {
           sendError(res, 403, 'forbidden', `user ${userId} is not a member of channel ${channelId}`);
@@ -398,6 +410,12 @@ export const createApp = (): Express => {
       }
 
       try {
+        const isDeleted = await isChannelDeleted(channelId);
+        if (isDeleted) {
+          sendError(res, 404, 'channel_deleted', 'channel has been deleted');
+          return;
+        }
+
         const isMember = await requireMembership(userId, channelId);
         if (!isMember) {
           sendError(res, 403, 'forbidden', `user ${userId} is not a member of channel ${channelId}`);
@@ -441,6 +459,12 @@ export const createApp = (): Express => {
         const reactionSummary = await getReactions(messageId);
         if (!reactionSummary) {
           sendError(res, 404, 'not_found', 'message not found or deleted');
+          return;
+        }
+
+        const isDeleted = await isChannelDeleted(reactionSummary.channelId);
+        if (isDeleted) {
+          sendError(res, 404, 'channel_deleted', 'channel has been deleted');
           return;
         }
 
