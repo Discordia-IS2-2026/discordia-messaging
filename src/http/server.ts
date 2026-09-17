@@ -95,6 +95,12 @@ export const createApp = (): Express => {
     }
 
     try {
+      const isMember = await requireMembership(authorId, channelId);
+      if (!isMember) {
+        sendError(res, 403, 'forbidden', `user ${authorId} is not a member of channel ${channelId}`);
+        return;
+      }
+
       const { message, wasReplayed } = await sendMessage({
         channelId,
         authorId,
@@ -150,6 +156,12 @@ export const createApp = (): Express => {
       }
 
       try {
+        const isMember = await requireMembership(authorId, channelId);
+        if (!isMember) {
+          sendError(res, 403, 'forbidden', `user ${authorId} is not a member of channel ${channelId}`);
+          return;
+        }
+
         const updated = await editMessage({ messageId, authorId, newContent: content });
         if (!updated || updated.channelId !== channelId) {
           sendError(res, 404, 'not_found', 'message not found');
@@ -199,6 +211,18 @@ export const createApp = (): Express => {
       }
 
       try {
+        // El contrato permite "autor o moderador con permiso de gestión de
+        // mensajes validado en discordia-servers", pero requireMembership()
+        // solo devuelve membresía (boolean), sin rol/permiso — no hay
+        // ninguna fuente de esa info en el repo todavía. Limitación conocida:
+        // hoy este chequeo solo cubre membresía básica; el override de
+        // moderador queda pendiente de que discordia-servers exponga rol.
+        const isMember = await requireMembership(authorId, channelId);
+        if (!isMember) {
+          sendError(res, 403, 'forbidden', `user ${authorId} is not a member of channel ${channelId}`);
+          return;
+        }
+
         const result = await deleteMessage({ messageId, authorId });
         if (!result || result.channelId !== channelId) {
           sendError(res, 404, 'not_found', 'message not found');

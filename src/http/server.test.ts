@@ -191,6 +191,8 @@ describe('POST /channels/:channelId/messages', () => {
   beforeEach(() => {
     mocks.sendMessage.mockReset();
     mocks.publishEvent.mockReset();
+    mocks.requireMembership.mockReset();
+    mocks.requireMembership.mockResolvedValue(true);
   });
 
   it('crea el mensaje y publica message.created', async () => {
@@ -256,6 +258,19 @@ describe('POST /channels/:channelId/messages', () => {
     expect(mocks.sendMessage).not.toHaveBeenCalled();
   });
 
+  it('rechaza con 403 si el usuario no es miembro del canal', async () => {
+    mocks.requireMembership.mockResolvedValue(false);
+
+    const res = await request(app)
+      .post(`/channels/${CHANNEL}/messages`)
+      .set('x-user-id', AUTHOR)
+      .send({ clientMsgId: 'client-1', content: 'hola' });
+
+    expect(res.status).toBe(403);
+    expect(res.body.error.code).toBe('forbidden');
+    expect(mocks.sendMessage).not.toHaveBeenCalled();
+  });
+
   it('falla con 500 ante un error inesperado de sendMessage', async () => {
     mocks.sendMessage.mockRejectedValue(new Error('boom'));
 
@@ -273,6 +288,8 @@ describe('PATCH /channels/:channelId/messages/:messageId', () => {
   beforeEach(() => {
     mocks.editMessage.mockReset();
     mocks.publishEvent.mockReset();
+    mocks.requireMembership.mockReset();
+    mocks.requireMembership.mockResolvedValue(true);
   });
 
   it('edita y publica message.updated', async () => {
@@ -320,6 +337,19 @@ describe('PATCH /channels/:channelId/messages/:messageId', () => {
     expect(mocks.publishEvent).not.toHaveBeenCalled();
   });
 
+  it('rechaza con 403 si el usuario no es miembro del canal', async () => {
+    mocks.requireMembership.mockResolvedValue(false);
+
+    const res = await request(app)
+      .patch(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`)
+      .set('x-user-id', AUTHOR)
+      .send({ content: 'nuevo' });
+
+    expect(res.status).toBe(403);
+    expect(res.body.error.code).toBe('forbidden');
+    expect(mocks.editMessage).not.toHaveBeenCalled();
+  });
+
   it('mapea el autor incorrecto a 403', async () => {
     mocks.editMessage.mockRejectedValue(
       new ForbiddenMessageActionError(`authorId ${AUTHOR} is not the author`),
@@ -351,6 +381,8 @@ describe('DELETE /channels/:channelId/messages/:messageId', () => {
   beforeEach(() => {
     mocks.deleteMessage.mockReset();
     mocks.publishEvent.mockReset();
+    mocks.requireMembership.mockReset();
+    mocks.requireMembership.mockResolvedValue(true);
   });
 
   it('hace soft delete y publica message.deleted', async () => {
@@ -382,6 +414,18 @@ describe('DELETE /channels/:channelId/messages/:messageId', () => {
 
     expect(res.status).toBe(404);
     expect(mocks.publishEvent).not.toHaveBeenCalled();
+  });
+
+  it('rechaza con 403 si el usuario no es miembro del canal', async () => {
+    mocks.requireMembership.mockResolvedValue(false);
+
+    const res = await request(app)
+      .delete(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`)
+      .set('x-user-id', AUTHOR);
+
+    expect(res.status).toBe(403);
+    expect(res.body.error.code).toBe('forbidden');
+    expect(mocks.deleteMessage).not.toHaveBeenCalled();
   });
 
   it('mapea el autor incorrecto a 403', async () => {
