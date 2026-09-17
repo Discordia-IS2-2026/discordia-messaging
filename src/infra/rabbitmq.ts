@@ -11,8 +11,6 @@ import { getCassandraClient } from './cassandra.js';
 const logger = loggerFor('rabbitmq');
 
 export const MESSAGING_EXCHANGE = 'discordia.messaging';
-const MEMBERSHIP_REVOKED_QUEUE = 'discordia-messaging.membership-revoked';
-const MEMBERSHIP_REVOKED_ROUTING_KEY = 'membership.revoked';
 
 let channelModel: ChannelModel | undefined;
 let channel: Channel | undefined;
@@ -58,37 +56,6 @@ export const parseEventMessage = (msg: ConsumeMessage): ParsedEvent | undefined 
   return { eventId, event };
 };
 
-const handleMembershipRevoked = async (ch: Channel, msg: ConsumeMessage): Promise<void> => {
-  const parsed = parseEventMessage(msg);
-  if (!parsed) {
-    logger.error('membership.revoked: malformed message or missing eventId, discarding');
-    ch.nack(msg, false, false);
-    return;
-  }
-  const { eventId, event } = parsed;
-
-  try {
-    const isNew = await tryClaimEventId(eventId);
-    if (!isNew) {
-      logger.info({ eventId }, 'membership.revoked: duplicate eventId, ack without reprocessing');
-      ch.ack(msg);
-      return;
-    }
-
-    // TODO: cuando exista el WebSocket, acá se invalidan/cierran las
-    // conexiones activas del userId (en el server/canal que indique el
-    // payload). Por ahora solo se loguea para validar el consumo end-to-end.
-    logger.info({ event }, 'membership.revoked received');
-
-    ch.ack(msg);
-  } catch (error) {
-    // Fallo transitorio (ej: Cassandra caída durante el chequeo de idempotencia):
-    // reencolar para reintentar, no perder el evento.
-    logger.error({ err: error, eventId }, 'membership.revoked: processing failed, requeueing');
-    ch.nack(msg, false, true);
-  }
-};
-
 export const initRabbitMQ = async (): Promise<void> => {
   if (channel) {
     return;
@@ -116,23 +83,7 @@ export const initRabbitMQ = async (): Promise<void> => {
   // lo crea acá sin romper; si ya existe con el mismo tipo/durability, no-op.
   await ch.assertExchange(config.rabbitmq.serversExchange, 'topic', { durable: true });
 
-  await ch.assertQueue(MEMBERSHIP_REVOKED_QUEUE, { durable: true });
-  await ch.bindQueue(
-    MEMBERSHIP_REVOKED_QUEUE,
-    config.rabbitmq.serversExchange,
-    MEMBERSHIP_REVOKED_ROUTING_KEY,
-  );
   await ch.prefetch(10);
-  await ch.consume(
-    MEMBERSHIP_REVOKED_QUEUE,
-    (msg) => {
-      if (!msg) {
-        return;
-      }
-      void handleMembershipRevoked(ch, msg);
-    },
-    { noAck: false },
-  );
 
   channelModel = model;
   channel = ch;
