@@ -15,8 +15,6 @@ export default defineConfig({
         'src/infra/rabbitmq.ts',
         'src/infra/redis.ts',
         'src/http/health.ts',
-        'src/ws/server.ts',
-        'src/ws/rabbitmq-consumer.ts',
       ],
       thresholds: {
         lines: 70,
