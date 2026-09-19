@@ -78,6 +78,8 @@ describe('GET /channels/:channelId/messages', () => {
     mocks.editMessage.mockReset();
     mocks.deleteMessage.mockReset();
     mocks.publishEvent.mockReset();
+    mocks.isChannelDeleted.mockReset();
+    mocks.isChannelDeleted.mockResolvedValue(false);
     mocks.requireMembership.mockReset();
     mocks.requireMembership.mockResolvedValue(true);
   });
@@ -134,6 +136,19 @@ describe('GET /channels/:channelId/messages', () => {
     const res = await request(app).get(`/channels/${CHANNEL}/messages`);
     expect(res.status).toBe(400);
     expect(res.body.error.code).toBe('missing_author');
+  });
+
+  it('devuelve 404 channel_deleted si el canal está borrado', async () => {
+    mocks.isChannelDeleted.mockResolvedValue(true);
+
+    const res = await request(app)
+      .get(`/channels/${CHANNEL}/messages`)
+      .set('x-user-id', AUTHOR);
+
+    expect(res.status).toBe(404);
+    expect(res.body.error.code).toBe('channel_deleted');
+    expect(mocks.requireMembership).not.toHaveBeenCalled();
+    expect(mocks.getMessages).not.toHaveBeenCalled();
   });
 
   it('devuelve 403 si el usuario no es miembro', async () => {
@@ -587,6 +602,8 @@ describe('PUT /channels/:channelId/messages/:messageId/reactions/:emoji', () => 
   beforeEach(() => {
     mocks.addReaction.mockReset();
     mocks.publishEvent.mockReset();
+    mocks.isChannelDeleted.mockReset();
+    mocks.isChannelDeleted.mockResolvedValue(false);
     mocks.requireMembership.mockReset();
     mocks.requireMembership.mockResolvedValue(true);
   });
@@ -648,6 +665,19 @@ describe('PUT /channels/:channelId/messages/:messageId/reactions/:emoji', () => 
     expect(mocks.publishEvent).not.toHaveBeenCalled();
   });
 
+  it('devuelve 404 channel_deleted si el canal está borrado', async () => {
+    mocks.isChannelDeleted.mockResolvedValue(true);
+
+    const res = await request(app)
+      .put(`/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(EMOJI)}`)
+      .set('x-user-id', AUTHOR);
+
+    expect(res.status).toBe(404);
+    expect(res.body.error.code).toBe('channel_deleted');
+    expect(mocks.requireMembership).not.toHaveBeenCalled();
+    expect(mocks.addReaction).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['sin header de autor', 'missing_author', '', EMOJI],
     ['emoji inválido', 'invalid_emoji', AUTHOR, 'x'.repeat(65)],
@@ -691,6 +721,8 @@ describe('DELETE /channels/:channelId/messages/:messageId/reactions/:emoji', () 
   beforeEach(() => {
     mocks.removeReaction.mockReset();
     mocks.publishEvent.mockReset();
+    mocks.isChannelDeleted.mockReset();
+    mocks.isChannelDeleted.mockResolvedValue(false);
     mocks.requireMembership.mockReset();
     mocks.requireMembership.mockResolvedValue(true);
   });
@@ -752,6 +784,19 @@ describe('DELETE /channels/:channelId/messages/:messageId/reactions/:emoji', () 
     expect(mocks.publishEvent).not.toHaveBeenCalled();
   });
 
+  it('devuelve 404 channel_deleted si el canal está borrado', async () => {
+    mocks.isChannelDeleted.mockResolvedValue(true);
+
+    const res = await request(app)
+      .delete(`/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(EMOJI)}`)
+      .set('x-user-id', AUTHOR);
+
+    expect(res.status).toBe(404);
+    expect(res.body.error.code).toBe('channel_deleted');
+    expect(mocks.requireMembership).not.toHaveBeenCalled();
+    expect(mocks.removeReaction).not.toHaveBeenCalled();
+  });
+
   it('rechaza con 403 si el usuario no es miembro del canal', async () => {
     mocks.requireMembership.mockResolvedValue(false);
 
@@ -779,6 +824,8 @@ describe('DELETE /channels/:channelId/messages/:messageId/reactions/:emoji', () 
 describe('GET /messages/:messageId/reactions', () => {
   beforeEach(() => {
     mocks.getReactions.mockReset();
+    mocks.isChannelDeleted.mockReset();
+    mocks.isChannelDeleted.mockResolvedValue(false);
     mocks.requireMembership.mockReset();
     mocks.requireMembership.mockResolvedValue(true);
   });
@@ -839,6 +886,19 @@ describe('GET /messages/:messageId/reactions', () => {
 
     expect(res.status).toBe(404);
     expect(res.body.error.code).toBe('not_found');
+  });
+
+  it('devuelve 404 channel_deleted si el canal del mensaje está borrado', async () => {
+    mocks.getReactions.mockResolvedValue({ channelId: CHANNEL, reactions: [] });
+    mocks.isChannelDeleted.mockResolvedValue(true);
+
+    const res = await request(app)
+      .get(`/messages/${MESSAGE_ID}/reactions`)
+      .set('x-user-id', AUTHOR);
+
+    expect(res.status).toBe(404);
+    expect(res.body.error.code).toBe('channel_deleted');
+    expect(mocks.requireMembership).not.toHaveBeenCalled();
   });
 
   it('rechaza con 400 si falta el header de autor', async () => {
