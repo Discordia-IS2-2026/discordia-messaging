@@ -25,6 +25,7 @@ import type {
   ReactionEventPayload,
 } from '../infra/rabbitmq.js';
 import { loggerFor } from '../logging/logger.js';
+import { UUID_RE } from '../validation.js';
 
 const logger = loggerFor('http');
 
@@ -52,8 +53,6 @@ const isValidContent = (content: unknown): content is string =>
 
 const isValidEmoji = (emoji: unknown): emoji is string =>
   typeof emoji === 'string' && emoji.length >= 1 && emoji.length <= 64;
-
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const requestLogger = (req: Request, res: Response, next: NextFunction): void => {
   const start = process.hrtime.bigint();
