@@ -129,6 +129,38 @@ describe('sendMessage', () => {
     });
   });
 
+  it('redacta el replay si el mensaje persistido tiene deleted=true', async () => {
+    state.idempotencyApplied = false;
+    const context = JSON.stringify({
+      type: 'message.send',
+      channelId: CHANNEL,
+      bucket: 202609,
+      messageId: MESSAGE_ID.toString(),
+      status: 'persisted',
+    });
+    state.storedContextRaw = context;
+    state.byChannelRow = {
+      author_id: uuidRow(AUTHOR),
+      content: 'contenido real que no debería salir',
+      edited: true,
+      deleted: true,
+    };
+
+    const result = await sendMessage({
+      channelId: 'cualquier-canal',
+      authorId: AUTHOR,
+      content: 'ignored',
+      clientMsgId: 'client-1',
+    });
+
+    expect(result.wasReplayed).toBe(true);
+    expect(result.message).toMatchObject({
+      content: '',
+      reactionsCount: 0,
+      deleted: true,
+    });
+  });
+
   it('falla si el idempotency row no tiene context (corrupción)', async () => {
     state.idempotencyApplied = false;
     state.storedContextRaw = undefined;
@@ -197,6 +229,30 @@ describe('editMessage', () => {
       edited: true,
       deleted: false,
       reactionsCount: 5,
+    });
+    expect(state.executed.some((cql) => cql.includes('UPDATE') && cql.includes('content'))).toBe(true);
+  });
+
+  it('redacta la respuesta si el mensaje ya estaba deleted=true (permite editar igual)', async () => {
+    state.indexRow = {
+      channel_id: uuidRow(CHANNEL),
+      bucket: 202609,
+      author_id: uuidRow(AUTHOR),
+    };
+    state.currentRow = { deleted: true };
+    state.countRow = { count: types.Long.fromNumber(3) };
+
+    const result = await editMessage({
+      messageId: MESSAGE_ID.toString(),
+      authorId: AUTHOR,
+      newContent: 'nuevo texto',
+    });
+
+    expect(result).toMatchObject({
+      content: '',
+      reactionsCount: 0,
+      deleted: true,
+      edited: true,
     });
     expect(state.executed.some((cql) => cql.includes('UPDATE') && cql.includes('content'))).toBe(true);
   });

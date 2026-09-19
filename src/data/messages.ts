@@ -47,6 +47,14 @@ interface IdempotencyContext {
 const parseIdempotencyContext = (raw: string): IdempotencyContext =>
   JSON.parse(raw) as IdempotencyContext;
 
+/**
+ * Mismo criterio de redacción que src/data/history.ts (toWireMessage): un
+ * mensaje deleted:true se entrega sin content real y con reactionsCount=0
+ * (docs/contracts/mensajeria.contract.md, regla de "entrega delgada").
+ */
+const redactIfDeleted = (message: Message): Message =>
+  message.deleted ? { ...message, content: '', reactionsCount: 0 } : message;
+
 /** bucket derivado del timeuuid, sin query — lo usa src/http/server.ts para los eventos de RabbitMQ. */
 export const bucketForMessageId = (messageId: string): number =>
   bucketFor(TimeUuid.fromString(messageId).getDate());
@@ -172,7 +180,7 @@ export const sendMessage = async ({
     }
 
     return {
-      message: {
+      message: redactIfDeleted({
         messageId: existing.messageId,
         channelId: existing.channelId,
         authorId: (row.get('author_id') as types.Uuid).toString(),
@@ -182,7 +190,7 @@ export const sendMessage = async ({
         createdAt: TimeUuid.fromString(existing.messageId).getDate().toISOString(),
         reactionsCount: 0,
         clientMsgId,
-      },
+      }),
       wasReplayed: true,
     };
   }
@@ -269,7 +277,10 @@ export const editMessage = async ({
 
   logger.info({ messageId, channelId, authorId }, 'message edited');
 
-  return {
+  // Decisión: no se bloquea editar un mensaje ya borrado (el contrato no lo
+  // menciona) — se permite la escritura y se redacta la respuesta con el
+  // mismo criterio que el resto de los casos deleted:true.
+  return redactIfDeleted({
     messageId,
     channelId,
     authorId: realAuthorId,
@@ -278,7 +289,7 @@ export const editMessage = async ({
     deleted,
     createdAt: TimeUuid.fromString(messageId).getDate().toISOString(),
     reactionsCount,
-  };
+  });
 };
 
 export interface DeleteMessageInput {
