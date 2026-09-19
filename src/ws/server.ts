@@ -9,6 +9,7 @@ import { isChannelDeleted } from '../data/channels.js';
 import { requireMembership } from '../infra/membership.js';
 import { getRedisPubClient, getRedisSubClient } from '../infra/redis.js';
 import { loggerFor } from '../logging/logger.js';
+import { UUID_RE } from '../validation.js';
 import { userRoom } from './rooms.js';
 
 const logger = loggerFor('ws');
@@ -59,6 +60,10 @@ export const createSocketServer = (httpServer: HttpServer): Server => {
     const channelId = extractChannelId(socket);
     if (!channelId) {
       next(new Error('missing channelId in handshake query'));
+      return;
+    }
+    if (!UUID_RE.test(channelId)) {
+      next(new Error('invalid channelId format'));
       return;
     }
 

@@ -21,4 +21,5 @@ npm-debug.log*
 
 # IDE
 .vscode/
-.idea/
+.idea/.vitest/
+.vitest/

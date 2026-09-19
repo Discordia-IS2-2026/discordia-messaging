@@ -25,6 +25,7 @@ import type {
   ReactionEventPayload,
 } from '../infra/rabbitmq.js';
 import { loggerFor } from '../logging/logger.js';
+import { UUID_RE } from '../validation.js';
 
 const logger = loggerFor('http');
 
@@ -53,8 +54,6 @@ const isValidContent = (content: unknown): content is string =>
 const isValidEmoji = (emoji: unknown): emoji is string =>
   typeof emoji === 'string' && emoji.length >= 1 && emoji.length <= 64;
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
 const requestLogger = (req: Request, res: Response, next: NextFunction): void => {
   const start = process.hrtime.bigint();
   res.on('finish', () => {
@@ -82,6 +81,10 @@ export const createApp = (): Express => {
     const authorId = extractAuthorId(req);
     if (!authorId) {
       sendError(res, 400, 'missing_author', `missing ${AUTHOR_ID_HEADER} header`);
+      return;
+    }
+    if (!UUID_RE.test(channelId)) {
+      sendError(res, 400, 'invalid_channel_id', 'channelId must be a uuid');
       return;
     }
 
@@ -155,6 +158,14 @@ export const createApp = (): Express => {
         sendError(res, 400, 'missing_author', `missing ${AUTHOR_ID_HEADER} header`);
         return;
       }
+      if (!UUID_RE.test(channelId)) {
+        sendError(res, 400, 'invalid_channel_id', 'channelId must be a uuid');
+        return;
+      }
+      if (!UUID_RE.test(messageId)) {
+        sendError(res, 400, 'invalid_message_id', 'messageId must be a uuid');
+        return;
+      }
 
       const { content } = req.body as { content?: unknown };
       if (!isValidContent(content)) {
@@ -220,6 +231,14 @@ export const createApp = (): Express => {
       const authorId = extractAuthorId(req);
       if (!authorId) {
         sendError(res, 400, 'missing_author', `missing ${AUTHOR_ID_HEADER} header`);
+        return;
+      }
+      if (!UUID_RE.test(channelId)) {
+        sendError(res, 400, 'invalid_channel_id', 'channelId must be a uuid');
+        return;
+      }
+      if (!UUID_RE.test(messageId)) {
+        sendError(res, 400, 'invalid_message_id', 'messageId must be a uuid');
         return;
       }
 

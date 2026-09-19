@@ -104,6 +104,11 @@ describe('createSocketServer', () => {
     await expect(waitConnect(client)).rejects.toThrow('missing channelId in handshake query');
   });
 
+  it('rechaza la conexión si channelId no es un uuid', async () => {
+    const client = connectClient({ auth: { userId: USER_ID }, query: { channelId: 'not-a-uuid' } });
+    await expect(waitConnect(client)).rejects.toThrow('invalid channelId format');
+  });
+
   it('rechaza la conexión si el canal está borrado', async () => {
     mocks.isChannelDeleted.mockResolvedValue(true);
 
