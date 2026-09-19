@@ -267,6 +267,20 @@ describe('POST /channels/:channelId/messages', () => {
     expect(mocks.sendMessage).not.toHaveBeenCalled();
   });
 
+  it.each([['channelId que no es uuid', 'not-a-uuid']])(
+    'rechaza con 400: %s',
+    async (_name, channelId) => {
+      const res = await request(app)
+        .post(`/channels/${channelId}/messages`)
+        .set('x-user-id', AUTHOR)
+        .send({ clientMsgId: 'client-1', content: 'hola' });
+
+      expect(res.status).toBe(400);
+      expect(res.body.error.code).toBe('invalid_channel_id');
+      expect(mocks.sendMessage).not.toHaveBeenCalled();
+    },
+  );
+
   it('devuelve 404 channel_deleted si el canal está borrado', async () => {
     mocks.isChannelDeleted.mockResolvedValue(true);
 
@@ -347,6 +361,20 @@ describe('PATCH /channels/:channelId/messages/:messageId', () => {
       deleted: false,
       createdAt: updated.createdAt,
     });
+  });
+
+  it.each([
+    ['channelId que no es uuid', 'not-a-uuid', MESSAGE_ID, 'invalid_channel_id'],
+    ['messageId que no es uuid', CHANNEL, 'not-a-uuid', 'invalid_message_id'],
+  ])('rechaza con 400: %s', async (_name, channelId, messageId, code) => {
+    const res = await request(app)
+      .patch(`/channels/${channelId}/messages/${messageId}`)
+      .set('x-user-id', AUTHOR)
+      .send({ content: 'nuevo' });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe(code);
+    expect(mocks.editMessage).not.toHaveBeenCalled();
   });
 
   it('devuelve 404 si el mensaje no existe o pertenece a otro canal', async () => {
@@ -444,6 +472,19 @@ describe('DELETE /channels/:channelId/messages/:messageId', () => {
       deleted: true,
       createdAt: expect.any(String),
     });
+  });
+
+  it.each([
+    ['channelId que no es uuid', 'not-a-uuid', MESSAGE_ID, 'invalid_channel_id'],
+    ['messageId que no es uuid', CHANNEL, 'not-a-uuid', 'invalid_message_id'],
+  ])('rechaza con 400: %s', async (_name, channelId, messageId, code) => {
+    const res = await request(app)
+      .delete(`/channels/${channelId}/messages/${messageId}`)
+      .set('x-user-id', AUTHOR);
+
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe(code);
+    expect(mocks.deleteMessage).not.toHaveBeenCalled();
   });
 
   it('devuelve 404 si el mensaje no existe', async () => {

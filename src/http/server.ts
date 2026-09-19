@@ -84,6 +84,10 @@ export const createApp = (): Express => {
       sendError(res, 400, 'missing_author', `missing ${AUTHOR_ID_HEADER} header`);
       return;
     }
+    if (!UUID_RE.test(channelId)) {
+      sendError(res, 400, 'invalid_channel_id', 'channelId must be a uuid');
+      return;
+    }
 
     const { clientMsgId, content } = req.body as { clientMsgId?: unknown; content?: unknown };
     if (typeof clientMsgId !== 'string' || clientMsgId.length === 0) {
@@ -155,6 +159,14 @@ export const createApp = (): Express => {
         sendError(res, 400, 'missing_author', `missing ${AUTHOR_ID_HEADER} header`);
         return;
       }
+      if (!UUID_RE.test(channelId)) {
+        sendError(res, 400, 'invalid_channel_id', 'channelId must be a uuid');
+        return;
+      }
+      if (!UUID_RE.test(messageId)) {
+        sendError(res, 400, 'invalid_message_id', 'messageId must be a uuid');
+        return;
+      }
 
       const { content } = req.body as { content?: unknown };
       if (!isValidContent(content)) {
@@ -220,6 +232,14 @@ export const createApp = (): Express => {
       const authorId = extractAuthorId(req);
       if (!authorId) {
         sendError(res, 400, 'missing_author', `missing ${AUTHOR_ID_HEADER} header`);
+        return;
+      }
+      if (!UUID_RE.test(channelId)) {
+        sendError(res, 400, 'invalid_channel_id', 'channelId must be a uuid');
+        return;
+      }
+      if (!UUID_RE.test(messageId)) {
+        sendError(res, 400, 'invalid_message_id', 'messageId must be a uuid');
         return;
       }
 
