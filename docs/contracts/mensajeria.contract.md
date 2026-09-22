@@ -1,0 +1,158 @@
+# Contrato de Mensajería
+
+- Fuente de verdad: este documento se pinnea en `discordia-docs`. Los consumidores no inventan campos.
+- Repos que lo consumen: `discordia-web`, `discordia-mobile` (UI), `discordia-servers` (integración de borrado).
+- Dueño: F; contrato de canales (fuente de verdad del `channel_id`) lo define D.
+- Decisión de almacenamiento y justificación: ver [ADR 0002](../adr/ADR-0002-mensajeria-cassandra.md).
+
+## Identificadores y formato
+
+| Campo | Tipo | Notas |
+| --- | --- | --- |
+| `message_id`, `channel_id`, `author_id`, `user_id` | `uuid` | en JSON se serializan como string |
+| `message_id` | `timeuuid` | ordena cronológicamente; `toTimestamp(message_id)` para display |
+| `client_msg_id` | `uuid` | genera el cliente; clave de idempotencia en envío |
+| `bucket` | `int` | `año*100+mes`; lo calcula el server, nunca el cliente |
+| `cursor` | `string` | opaco, formato `"{bucket}:{messageId}"` |
+
+## Entidad Message (wire format)
+
+```jsonc
+{
+  "messageId": "9f0f...-uuid-v4",
+  "channelId": "uuid",
+  "authorId": "uuid",
+  "content": "texto hasta 2000 chars",
+  "edited": false,
+  "deleted": false,
+  "createdAt": "2026-09-12T15:04:05Z",
+  "reactionsCount": 0,          // agregado para UI; se calcula server-side
+  "clientMsgId": "uuid"         // se devuelve para dedupe del reintento
+}
+```
+
+Reglas:
+- Un mensaje con `deleted=true` se entrega delgado: `authorId`, `edited`, `deleted=true`, `content=''`, `reactionsCount=0` y su `createdAt`. Es soft delete: preserva orden y paginación.
+- No se retornan campos internos (nunca `bucket` en la respuesta del body a los clientes, solo dentro del cursor).
+- `content` válido: 1 a 2000 caracteres; vacío solo si el mensaje viene marcado `deleted` (los adjuntos son historia optativa de otro checkpoint).
+
+## Endpoints REST
+
+Base: `/` dentro de `discordia-messaging` (enrutado por el gateway).
+
+### Historial (US 16 — F)
+
+```
+GET /channels/{channelId}/messages?limit=50&cursor={cursor}&direction=before|after
+```
+
+- `direction=before` (default): página hacia atrás desde `cursor`. Sin `cursor` se abre en el **bucket actual** (más recientes).
+- `direction=after`: resume tras reconexión; se pide con el cursor = último `message_id` recibido.
+- `limit`: 1–100, default 50.
+- Respuesta `200`:
+
+```jsonc
+{
+  "items": [ /* Message */ ],
+  "nextCursor": "timeuuid",   // message_id del item más antiguo (scroll hacia atrás)
+  "prevCursor": null          // siempre null (paginación hacia adelante no se soporta)
+}
+```
+
+- `403` forbidden: el usuario no es miembro del canal (check contra `discordia-servers`).
+- `400` si el `limit` o el `cursor` o la `direction` no son válidos.
+
+#### Flujo de reconexión (CA2 US16)
+
+Este es el recipe que el cliente (frontend) debe implementar para no perder mensajes durante una desconexión breve:
+
+1. **Al abrir el canal**: el cliente almacena el `messageId` del último mensaje recibido vía WebSocket o vía la carga inicial.
+2. **Al reconectar**: tras reabrir la conexión Socket.IO y unirse a la room del canal, el cliente llama a:
+   ```
+   GET /channels/{channelId}/messages?direction=after&cursor={lastMessageId}
+   ```
+3. **Merge**: los `items` del response (orden ascendente) son los mensajes que el usuario se perdió. El cliente los agrega a su timeline, descartando cualquier duplicado por `messageId` (puede haber overlap con los primeros eventos del WebSocket tras reconectar).
+4. **Actualizar cursor**: el cliente fija `lastMessageId` al `messageId` del último elemento de la respuesta.
+5. **Continuar en tiempo real**: el WebSocket ahora entrega los eventos nuevos en vivo; no hay más huecos.
+
+### Enviar mensaje (US 15 — E)
+
+```
+POST /channels/{channelId}/messages
+```
+
+```jsonc
+{ "clientMsgId": "uuid", "content": "texto" }
+```
+
+- `201` → Message completo. Si el `client_msg_id` ya fue procesado → `200` con el Message original (idempotente, sin duplicar).
+- `400` content inválido (vacío, > 2000 chars). `403` sin permiso de enviar en el canal.
+
+### Editar mensaje (US 44 — E)
+
+```
+PATCH /channels/{channelId}/messages/{messageId}
+```
+
+```jsonc
+{ "content": "nuevo texto" }
+```
+
+- `200` → Message con `edited=true`. Solo el autor. `404` si no existe, `403` si no es el autor.
+
+### Eliminar mensaje (US 45 — E)
+
+```
+DELETE /channels/{channelId}/messages/{messageId}
+```
+
+- `204` → soft delete, se propaga `message.deleted`. Autor o moderador (permiso de gestión de mensajes validado en `discordia-servers`).
+
+### Reacciones (US 48 — F)
+
+```
+PUT    /channels/{channelId}/messages/{messageId}/reactions/{emoji}
+DELETE /channels/{channelId}/messages/{messageId}/reactions/{emoji}
+```
+
+- Toggle idempotente para el usuario autenticado: `PUT` agrega (no-op si ya existe), `DELETE` retira (no-op si no existe).
+- Los conteos por mensaje se entregan en el `Message.reactionsCount` del historial; la UI pide "quién reaccionó" con:
+  `GET /messages/{messageId}/reactions`.
+- `403` sin permiso de reaccionar en el canal; `404` si el mensaje o canal no existen.
+
+## Eventos de RabbitMQ
+
+Exchange `discordia.messaging` (topic), mensajes en JSON con `eventId` para idempotencia en los consumidores.
+
+```jsonc
+// message.created (fanout WS + notificaciones)
+{
+  "eventId": "uuid",
+  "type": "message.created",
+  "channelId": "uuid", "bucket": 202609, "messageId": "timeuuid",
+  "authorId": "uuid", "content": "texto", "edited": false, "deleted": false,
+  "createdAt": "...", "clientMsgId": "uuid"
+}
+```
+
+- `message.created` — nuevo mensaje persistido.
+- `message.updated` — edit (`content`, `edited=true`).
+- `message.deleted` — soft delete (`deleted=true`).
+- `reaction.added` / `reaction.removed` — `{ eventId, type, channelId, messageId, emoji, userId }`.
+
+### Consumidos (entrada)
+
+Este servicio consume del exchange de `discordia-servers`:
+
+- `channel.deleted` / `server.deleted` → borrado/limpieza de las particiones del canal (ver ADR, iteración por buckets) o marcado como eliminado.
+- `membership.revoked` / `membership.role_changed` → invalidación de conexiones y permisos en vivo.
+
+Los consumidores son idempotentes: mismos `eventId` → no-op (via `idempotency_store`).
+
+## Integración con `check-membership` (ticket transversal D–F)
+
+Al conectar el WebSocket, el server primero valida contra el endpoint de `discordia-servers`:
+`GET /internal/channels/{channelId}/membership?userId={userId}` → `200 { allowed: true }` / `403`.
+
+- Esta validación aplica a la conexión (read de canales + envío). La autorización de mensajes con duplicidades (reenvío por reintento) se resuelve por `client_msg_id` en el server, no en el contrato WS.
+- El contrato exacto del endpoint lo pinnea D en `discordia-docs`; acá solo se referencia su uso.
