@@ -1,0 +1,75 @@
+import 'dotenv/config';
+
+export type NodeEnv = 'development' | 'test' | 'production';
+
+const NODE_ENV = (process.env.NODE_ENV ?? 'development') as NodeEnv;
+
+export interface AppConfig {
+  nodeEnv: NodeEnv;
+  logLevel: string;
+  port: number;
+  healthPort: number;
+  cassandra: {
+    contactPoints: ReadonlyArray<string>;
+    port: number;
+    keyspace: string;
+    localDatacenter: string;
+  };
+  rabbitmq: {
+    url: string;
+    serversExchange: string;
+  };
+  redis: {
+    url: string;
+  };
+  /** URL base de discordia-servers para check-membership. undefined si no está seteada. */
+  serversServiceUrl: string | undefined;
+  skipMembershipCheck: boolean;
+}
+
+const intFromEnv = (name: string, fallback: number): number => {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') {
+    return fallback;
+  }
+  const value = Number.parseInt(raw, 10);
+  if (Number.isNaN(value)) {
+    throw new Error(`Invalid value for ${name}: expected an integer, got "${raw}"`);
+  }
+  return value;
+};
+
+const boolFromEnv = (name: string, fallback: boolean): boolean => {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') {
+    return fallback;
+  }
+  return raw === 'true' || raw === '1';
+};
+
+const contactPoints = (process.env.CASSANDRA_CONTACT_POINTS ?? '127.0.0.1')
+  .split(',')
+  .map((point) => point.trim())
+  .filter((point) => point.length > 0);
+
+export const config: AppConfig = {
+  nodeEnv: NODE_ENV,
+  logLevel: process.env.LOG_LEVEL ?? 'info',
+  port: intFromEnv('PORT', 4030),
+  healthPort: intFromEnv('HEALTH_PORT', 4031),
+  cassandra: {
+    contactPoints,
+    port: intFromEnv('CASSANDRA_PORT', 9042),
+    keyspace: process.env.CASSANDRA_KEYSPACE ?? 'discordia_messaging',
+    localDatacenter: process.env.CASSANDRA_LOCAL_DATACENTER ?? 'datacenter1',
+  },
+  rabbitmq: {
+    url: process.env.RABBITMQ_URL ?? 'amqp://guest:guest@localhost:5672',
+    serversExchange: process.env.RABBITMQ_SERVERS_EXCHANGE ?? 'discordia.servers',
+  },
+  redis: {
+    url: process.env.REDIS_URL ?? 'redis://localhost:6379',
+  },
+  serversServiceUrl: process.env.SERVERS_SERVICE_URL,
+  skipMembershipCheck: boolFromEnv('SKIP_MEMBERSHIP_CHECK', false),
+};

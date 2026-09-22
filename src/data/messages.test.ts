@@ -1,0 +1,297 @@
+import { types } from 'cassandra-driver';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const state = vi.hoisted(() => ({
+  idempotencyApplied: true as boolean,
+  storedContextRaw: undefined as string | undefined,
+  byChannelRow: undefined as Record<string, unknown> | undefined,
+  indexRow: undefined as Record<string, unknown> | undefined,
+  currentRow: undefined as Record<string, unknown> | undefined,
+  countRow: undefined as Record<string, unknown> | undefined,
+  executed: [] as string[],
+}));
+
+vi.mock('../infra/cassandra.js', () => {
+  const row = (raw: Record<string, unknown> | undefined) => ({
+    first: () => (raw === undefined ? null : { get: (c: string) => raw[c] }),
+    wasApplied: () => false,
+  });
+
+  return {
+    getCassandraClient: () => ({
+      execute: vi.fn(async (cql: string) => {
+        state.executed.push(cql);
+        if (cql.includes('idempotency_store')) {
+          return {
+            wasApplied: () => state.idempotencyApplied,
+            first: () =>
+              state.storedContextRaw === undefined
+                ? null
+                : { get: (c: string) => (c === 'context' ? state.storedContextRaw : null) },
+          };
+        }
+        if (cql.includes('messages_by_id')) {
+          return row(state.indexRow);
+        }
+        if (cql.includes('COUNT(*)')) {
+          return row(state.countRow);
+        }
+        if (cql.includes('messages_by_channel')) {
+          return row(state.currentRow ?? state.byChannelRow);
+        }
+        return { wasApplied: () => true, first: () => null };
+      }),
+    }),
+  };
+});
+
+import {
+  ForbiddenMessageActionError,
+  deleteMessage,
+  editMessage,
+  sendMessage,
+} from './messages.js';
+
+const CHANNEL = '11111111-2222-3333-4444-555555555555';
+const AUTHOR = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+const OTHER_AUTHOR = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
+const MESSAGE_ID = types.TimeUuid.fromDate(new Date('2026-09-01T00:00:00.000Z'), 0);
+
+const uuidRow = (value: string): types.Uuid => types.Uuid.fromString(value);
+
+describe('sendMessage', () => {
+  beforeEach(() => {
+    state.idempotencyApplied = true;
+    state.storedContextRaw = undefined;
+    state.byChannelRow = undefined;
+    state.indexRow = undefined;
+    state.currentRow = undefined;
+    state.countRow = undefined;
+    state.executed = [];
+  });
+
+  it('persiste con LWT y devuelve el mensaje nuevo (wasReplayed=false)', async () => {
+    const result = await sendMessage({
+      channelId: CHANNEL,
+      authorId: AUTHOR,
+      content: 'hola',
+      clientMsgId: 'client-1',
+    });
+
+    expect(result.wasReplayed).toBe(false);
+    expect(result.message).toMatchObject({
+      channelId: CHANNEL,
+      authorId: AUTHOR,
+      content: 'hola',
+      edited: false,
+      deleted: false,
+      reactionsCount: 0,
+      clientMsgId: 'client-1',
+    });
+    expect(result.message.createdAt).toMatch(/\.\d{3}Z$/);
+    expect(state.executed.some((cql) => cql.includes('idempotency_store'))).toBe(true);
+    expect(state.executed.some((cql) => cql.includes('messages_by_channel'))).toBe(true);
+    expect(state.executed.some((cql) => cql.includes('messages_by_id'))).toBe(true);
+  });
+
+  it('reproduce (wasReplayed=true) cuando el clientMsgId ya fue procesado', async () => {
+    state.idempotencyApplied = false;
+    const context = JSON.stringify({
+      type: 'message.send',
+      channelId: CHANNEL,
+      bucket: 202609,
+      messageId: MESSAGE_ID.toString(),
+      status: 'persisted',
+    });
+    state.storedContextRaw = context;
+    state.byChannelRow = {
+      author_id: uuidRow(AUTHOR),
+      content: 'previo',
+      edited: true,
+      deleted: false,
+    };
+
+    const result = await sendMessage({
+      channelId: 'cualquier-canal',
+      authorId: AUTHOR,
+      content: 'ignored',
+      clientMsgId: 'client-1',
+    });
+
+    expect(result.wasReplayed).toBe(true);
+    expect(result.message).toMatchObject({
+      messageId: MESSAGE_ID.toString(),
+      channelId: CHANNEL,
+      content: 'previo',
+      edited: true,
+      deleted: false,
+      clientMsgId: 'client-1',
+    });
+  });
+
+  it('redacta el replay si el mensaje persistido tiene deleted=true', async () => {
+    state.idempotencyApplied = false;
+    const context = JSON.stringify({
+      type: 'message.send',
+      channelId: CHANNEL,
+      bucket: 202609,
+      messageId: MESSAGE_ID.toString(),
+      status: 'persisted',
+    });
+    state.storedContextRaw = context;
+    state.byChannelRow = {
+      author_id: uuidRow(AUTHOR),
+      content: 'contenido real que no debería salir',
+      edited: true,
+      deleted: true,
+    };
+
+    const result = await sendMessage({
+      channelId: 'cualquier-canal',
+      authorId: AUTHOR,
+      content: 'ignored',
+      clientMsgId: 'client-1',
+    });
+
+    expect(result.wasReplayed).toBe(true);
+    expect(result.message).toMatchObject({
+      content: '',
+      reactionsCount: 0,
+      deleted: true,
+    });
+  });
+
+  it('falla si el idempotency row no tiene context (corrupción)', async () => {
+    state.idempotencyApplied = false;
+    state.storedContextRaw = undefined;
+
+    await expect(
+      sendMessage({
+        channelId: CHANNEL,
+        authorId: AUTHOR,
+        content: 'hola',
+        clientMsgId: 'client-x',
+      }),
+    ).rejects.toThrow('has no context');
+  });
+});
+
+describe('editMessage', () => {
+  beforeEach(() => {
+    state.indexRow = undefined;
+    state.currentRow = undefined;
+    state.countRow = undefined;
+    state.executed = [];
+  });
+
+  it('devuelve null si el mensaje no existe', async () => {
+    state.indexRow = undefined;
+    await expect(
+      editMessage({ messageId: MESSAGE_ID.toString(), authorId: AUTHOR, newContent: 'x' }),
+    ).resolves.toBeNull();
+  });
+
+  it('rechaza si el autor no coincide', async () => {
+    state.indexRow = {
+      channel_id: uuidRow(CHANNEL),
+      bucket: 202609,
+      author_id: uuidRow(AUTHOR),
+    };
+    await expect(
+      editMessage({
+        messageId: MESSAGE_ID.toString(),
+        authorId: OTHER_AUTHOR,
+        newContent: 'x',
+      }),
+    ).rejects.toBeInstanceOf(ForbiddenMessageActionError);
+  });
+
+  it('actualiza el contenido y devuelve el mensaje editado con reactionsCount', async () => {
+    state.indexRow = {
+      channel_id: uuidRow(CHANNEL),
+      bucket: 202609,
+      author_id: uuidRow(AUTHOR),
+    };
+    state.currentRow = { deleted: false };
+    state.countRow = { count: types.Long.fromNumber(5) };
+
+    const result = await editMessage({
+      messageId: MESSAGE_ID.toString(),
+      authorId: AUTHOR,
+      newContent: 'nuevo texto',
+    });
+
+    expect(result).toMatchObject({
+      messageId: MESSAGE_ID.toString(),
+      channelId: CHANNEL,
+      authorId: AUTHOR,
+      content: 'nuevo texto',
+      edited: true,
+      deleted: false,
+      reactionsCount: 5,
+    });
+    expect(state.executed.some((cql) => cql.includes('UPDATE') && cql.includes('content'))).toBe(true);
+  });
+
+  it('redacta la respuesta si el mensaje ya estaba deleted=true (permite editar igual)', async () => {
+    state.indexRow = {
+      channel_id: uuidRow(CHANNEL),
+      bucket: 202609,
+      author_id: uuidRow(AUTHOR),
+    };
+    state.currentRow = { deleted: true };
+    state.countRow = { count: types.Long.fromNumber(3) };
+
+    const result = await editMessage({
+      messageId: MESSAGE_ID.toString(),
+      authorId: AUTHOR,
+      newContent: 'nuevo texto',
+    });
+
+    expect(result).toMatchObject({
+      content: '',
+      reactionsCount: 0,
+      deleted: true,
+      edited: true,
+    });
+    expect(state.executed.some((cql) => cql.includes('UPDATE') && cql.includes('content'))).toBe(true);
+  });
+});
+
+describe('deleteMessage', () => {
+  beforeEach(() => {
+    state.indexRow = undefined;
+    state.currentRow = undefined;
+    state.executed = [];
+  });
+
+  it('devuelve null si el mensaje no existe', async () => {
+    state.indexRow = undefined;
+    await expect(deleteMessage({ messageId: MESSAGE_ID.toString(), authorId: AUTHOR })).resolves.toBeNull();
+  });
+
+  it('rechaza si el autor no coincide', async () => {
+    state.indexRow = {
+      channel_id: uuidRow(CHANNEL),
+      bucket: 202609,
+      author_id: uuidRow(AUTHOR),
+    };
+    await expect(
+      deleteMessage({ messageId: MESSAGE_ID.toString(), authorId: OTHER_AUTHOR }),
+    ).rejects.toBeInstanceOf(ForbiddenMessageActionError);
+  });
+
+  it('hace soft delete y devuelve el resultado', async () => {
+    state.indexRow = {
+      channel_id: uuidRow(CHANNEL),
+      bucket: 202609,
+      author_id: uuidRow(AUTHOR),
+    };
+    state.currentRow = { content: 'a borrar', edited: false };
+
+    const result = await deleteMessage({ messageId: MESSAGE_ID.toString(), authorId: AUTHOR });
+
+    expect(result).toEqual({ channelId: CHANNEL, content: 'a borrar', edited: false });
+    expect(state.executed.some((cql) => cql.includes('deleted = true'))).toBe(true);
+  });
+});
