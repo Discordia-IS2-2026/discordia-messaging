@@ -25,6 +25,9 @@ export interface AppConfig {
   /** URL base de discordia-servers para check-membership. undefined si no está seteada. */
   serversServiceUrl: string | undefined;
   skipMembershipCheck: boolean;
+  /** Mismo secreto compartido con discordia-gateway y discordia-users, para
+   * verificar el access_token que el cliente manda en el handshake del socket. */
+  jwtSecret: string;
 }
 
 const intFromEnv = (name: string, fallback: number): number => {
@@ -72,4 +75,9 @@ export const config: AppConfig = {
   },
   serversServiceUrl: process.env.SERVERS_SERVICE_URL,
   skipMembershipCheck: boolFromEnv('SKIP_MEMBERSHIP_CHECK', false),
+  jwtSecret:
+    process.env.JWT_SECRET ??
+    (() => {
+      throw new Error('JWT_SECRET is not set');
+    })(),
 };

@@ -1,6 +1,7 @@
 import type { Server as HttpServer } from 'node:http';
 
 import { createAdapter } from '@socket.io/redis-adapter';
+import jwt from 'jsonwebtoken';
 import { Server } from 'socket.io';
 import type { Socket } from 'socket.io';
 
@@ -8,18 +9,37 @@ import { config } from '../config/index.js';
 import { isChannelDeleted } from '../data/channels.js';
 import { requireMembership } from '../infra/membership.js';
 import { getRedisPubClient, getRedisSubClient } from '../infra/redis.js';
+import { isTokenRevoked } from '../infra/revocation.js';
 import { loggerFor } from '../logging/logger.js';
 import { UUID_RE } from '../validation.js';
 import { userRoom } from './rooms.js';
 
 const logger = loggerFor('ws');
 
-// TODO(duo-1/JWT): placeholder de autenticación, mismo criterio que
-// src/http/server.ts. Reemplazar por el userId derivado de un JWT
-// verificado cuando esa integración esté lista.
-const extractUserId = (socket: Socket): string | undefined => {
-  const userId: unknown = socket.handshake.auth?.userId;
-  return typeof userId === 'string' && userId.length > 0 ? userId : undefined;
+interface AccessTokenPayload {
+  sub: string;
+  rol: 'user' | 'staff';
+  type: 'access' | 'refresh';
+  iat?: number;
+}
+
+// Se exige el access_token real (el mismo JWT que ya usa para todo lo demas)
+// y lo verifica con JWT_SECRET, el mismo secreto que comparte con discordia-gateway y discordia-users.
+// Si la firma no es valida, o el JWT es de tipo "refresh" (no deberia
+// usarse para autenticar nada mas que /auth/refresh), se rechaza.
+const verifyAccessToken = (socket: Socket): { userId: string; issuedAt?: number } | undefined => {
+  const token: unknown = socket.handshake.auth?.token;
+  if (typeof token !== 'string' || token.length === 0) {
+    return undefined;
+  }
+
+  try {
+    const payload = jwt.verify(token, config.jwtSecret) as AccessTokenPayload;
+    return payload.type === 'access' ? { userId: payload.sub, issuedAt: payload.iat } : undefined;
+  } catch (error) {
+    logger.warn({ err: error, socketId: socket.id }, 'invalid or expired access token in handshake');
+    return undefined;
+  }
 };
 
 const extractChannelId = (socket: Socket): string | undefined => {
@@ -36,7 +56,7 @@ const extractChannelId = (socket: Socket): string | undefined => {
  *
  * El cliente indica el canal como query param de la conexión (un socket =
  * un canal, ver discusión de diseño en el PR): io(url, { query: { channelId },
- * auth: { userId } }).
+ * auth: { token } }).
  */
 export const createSocketServer = (httpServer: HttpServer): Server => {
   if (!config.skipMembershipCheck && !config.serversServiceUrl) {
@@ -50,12 +70,32 @@ export const createSocketServer = (httpServer: HttpServer): Server => {
     adapter: createAdapter(getRedisPubClient(), getRedisSubClient()),
   });
 
+  // 1) Autenticacion: JWT valido y no revocado por un reset de contraseña.
   io.use((socket, next) => {
-    const userId = extractUserId(socket);
-    if (!userId) {
-      next(new Error('missing userId in handshake auth'));
+    const identity = verifyAccessToken(socket);
+    if (!identity) {
+      next(new Error('missing or invalid access token in handshake auth'));
       return;
     }
+
+    isTokenRevoked(identity.userId, identity.issuedAt)
+      .then((revoked) => {
+        if (revoked) {
+          next(new Error('access token has been revoked'));
+          return;
+        }
+        socket.data.authenticatedUserId = identity.userId;
+        next();
+      })
+      .catch((error: unknown) => {
+        logger.error({ err: error, userId: identity.userId }, 'revocation check failed');
+        next(new Error('revocation check failed'));
+      });
+  });
+
+  // 2) Autorizacion: canal valido, no borrado, y el usuario es miembro.
+  io.use((socket, next) => {
+    const userId = socket.data.authenticatedUserId as string;
 
     const channelId = extractChannelId(socket);
     if (!channelId) {
