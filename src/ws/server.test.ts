@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
+import jwt from 'jsonwebtoken';
 import { io as ioClient } from 'socket.io-client';
 import type { Socket as ClientSocket } from 'socket.io-client';
 import type { Server as SocketIOServer, Socket as ServerSocket } from 'socket.io';
@@ -11,12 +12,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 // default. socket.io hace `opts.adapter || Adapter` internamente, así que
 // mockear createAdapter para que devuelva undefined alcanza para que caiga
 // al default — sin tocar src/ws/server.ts ni requerir Redis corriendo.
+const TEST_JWT_SECRET = 'test-secret';
+
 const mocks = vi.hoisted(() => ({
   isChannelDeleted: vi.fn(),
   requireMembership: vi.fn(),
   config: {
     skipMembershipCheck: true,
     serversServiceUrl: undefined as string | undefined,
+    jwtSecret: 'test-secret',
   },
 }));
 
@@ -34,6 +38,12 @@ import { userRoom } from './rooms.js';
 
 const USER_ID = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
 const CHANNEL_ID = '11111111-2222-3333-4444-555555555555';
+
+const signAccessToken = (sub: string): string =>
+  jwt.sign({ sub, rol: 'user', type: 'access' }, TEST_JWT_SECRET);
+
+const signRefreshToken = (sub: string): string =>
+  jwt.sign({ sub, rol: 'user', type: 'refresh' }, TEST_JWT_SECRET);
 
 let httpServer: ReturnType<typeof createServer>;
 let io: SocketIOServer;
@@ -86,7 +96,10 @@ describe('createSocketServer', () => {
       serverSocket = socket;
     });
 
-    const client = connectClient({ auth: { userId: USER_ID }, query: { channelId: CHANNEL_ID } });
+    const client = connectClient({
+      auth: { token: signAccessToken(USER_ID) },
+      query: { channelId: CHANNEL_ID },
+    });
     await waitConnect(client);
 
     expect(serverSocket).toBeDefined();
@@ -94,25 +107,54 @@ describe('createSocketServer', () => {
     expect(serverSocket?.rooms.has(userRoom(USER_ID))).toBe(true);
   });
 
-  it('rechaza la conexión si falta userId', async () => {
+  it('rechaza la conexión si falta el token', async () => {
     const client = connectClient({ query: { channelId: CHANNEL_ID } });
-    await expect(waitConnect(client)).rejects.toThrow('missing userId in handshake auth');
+    await expect(waitConnect(client)).rejects.toThrow(
+      'missing or invalid access token in handshake auth',
+    );
+  });
+
+  it('rechaza la conexión si el token está firmado con un secreto distinto (falsificado)', async () => {
+    const forgedToken = jwt.sign({ sub: USER_ID, rol: 'user', type: 'access' }, 'otro-secreto');
+    const client = connectClient({
+      auth: { token: forgedToken },
+      query: { channelId: CHANNEL_ID },
+    });
+    await expect(waitConnect(client)).rejects.toThrow(
+      'missing or invalid access token in handshake auth',
+    );
+  });
+
+  it('rechaza la conexión si el token es de tipo refresh, no access', async () => {
+    const client = connectClient({
+      auth: { token: signRefreshToken(USER_ID) },
+      query: { channelId: CHANNEL_ID },
+    });
+    await expect(waitConnect(client)).rejects.toThrow(
+      'missing or invalid access token in handshake auth',
+    );
   });
 
   it('rechaza la conexión si falta channelId', async () => {
-    const client = connectClient({ auth: { userId: USER_ID } });
+    const client = connectClient({ auth: { token: signAccessToken(USER_ID) } });
     await expect(waitConnect(client)).rejects.toThrow('missing channelId in handshake query');
   });
 
   it('rechaza la conexión si channelId no es un uuid', async () => {
-    const client = connectClient({ auth: { userId: USER_ID }, query: { channelId: 'not-a-uuid' } });
+    const client = connectClient({
+      auth: { token: signAccessToken(USER_ID) },
+      query: { channelId: 'not-a-uuid' },
+    });
     await expect(waitConnect(client)).rejects.toThrow('invalid channelId format');
   });
 
   it('rechaza la conexión si el canal está borrado', async () => {
     mocks.isChannelDeleted.mockResolvedValue(true);
 
-    const client = connectClient({ auth: { userId: USER_ID }, query: { channelId: CHANNEL_ID } });
+    const client = connectClient({
+      auth: { token: signAccessToken(USER_ID) },
+      query: { channelId: CHANNEL_ID },
+    });
     await expect(waitConnect(client)).rejects.toThrow('channel has been deleted');
   });
 
@@ -120,7 +162,10 @@ describe('createSocketServer', () => {
     mocks.config.skipMembershipCheck = false;
     mocks.requireMembership.mockResolvedValue(false);
 
-    const client = connectClient({ auth: { userId: USER_ID }, query: { channelId: CHANNEL_ID } });
+    const client = connectClient({
+      auth: { token: signAccessToken(USER_ID) },
+      query: { channelId: CHANNEL_ID },
+    });
     await expect(waitConnect(client)).rejects.toThrow(
       `user ${USER_ID} does not have access to channel ${CHANNEL_ID}`,
     );

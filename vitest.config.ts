@@ -4,6 +4,7 @@ export default defineConfig({
   test: {
     include: ['src/**/*.test.ts'],
     environment: 'node',
+    setupFiles: ['./test/env.setup.ts'],
     coverage: {
       provider: 'v8',
       reporter: ['text', 'json-summary'],

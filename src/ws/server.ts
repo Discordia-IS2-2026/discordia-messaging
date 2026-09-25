@@ -1,6 +1,7 @@
 import type { Server as HttpServer } from 'node:http';
 
 import { createAdapter } from '@socket.io/redis-adapter';
+import jwt from 'jsonwebtoken';
 import { Server } from 'socket.io';
 import type { Socket } from 'socket.io';
 
@@ -14,12 +15,29 @@ import { userRoom } from './rooms.js';
 
 const logger = loggerFor('ws');
 
-// TODO(duo-1/JWT): placeholder de autenticación, mismo criterio que
-// src/http/server.ts. Reemplazar por el userId derivado de un JWT
-// verificado cuando esa integración esté lista.
+interface AccessTokenPayload {
+  sub: string;
+  rol: 'user' | 'staff';
+  type: 'access' | 'refresh';
+}
+
+// Se exige el access_token real (el mismo JWT que ya usa para todo lo demas) 
+// y lo verifica con JWT_SECRET, el mismo secreto que comparte con discordia-gateway y discordia-users.
+// Si la firma no es valida, o el JWT es de tipo "refresh" (no deberia
+// usarse para autenticar nada mas que /auth/refresh), se rechaza.
 const extractUserId = (socket: Socket): string | undefined => {
-  const userId: unknown = socket.handshake.auth?.userId;
-  return typeof userId === 'string' && userId.length > 0 ? userId : undefined;
+  const token: unknown = socket.handshake.auth?.token;
+  if (typeof token !== 'string' || token.length === 0) {
+    return undefined;
+  }
+
+  try {
+    const payload = jwt.verify(token, config.jwtSecret) as AccessTokenPayload;
+    return payload.type === 'access' ? payload.sub : undefined;
+  } catch (error) {
+    logger.warn({ err: error, socketId: socket.id }, 'invalid or expired access token in handshake');
+    return undefined;
+  }
 };
 
 const extractChannelId = (socket: Socket): string | undefined => {
@@ -53,7 +71,7 @@ export const createSocketServer = (httpServer: HttpServer): Server => {
   io.use((socket, next) => {
     const userId = extractUserId(socket);
     if (!userId) {
-      next(new Error('missing userId in handshake auth'));
+      next(new Error('missing or invalid access token in handshake auth'));
       return;
     }
 
