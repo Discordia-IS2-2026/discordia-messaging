@@ -16,7 +16,7 @@ import {
   ForbiddenMessageActionError,
   sendMessage,
 } from '../data/messages.js';
-import { requireMembership } from '../infra/membership.js';
+import { checkChannelMembership, requireMembership } from '../infra/membership.js';
 import { publishEvent } from '../infra/rabbitmq.js';
 import type {
   MessageCreatedEventPayload,
@@ -47,6 +47,13 @@ const extractAuthorId = (req: Request): string | undefined => {
   const header = req.header(AUTHOR_ID_HEADER);
   return typeof header === 'string' && header.length > 0 ? header : undefined;
 };
+
+/**
+ * serverId del chequeo de membresía, para los eventos de mensajes. Si servers
+ * no lo devolvió (o SKIP_MEMBERSHIP_CHECK), el campo no va en el evento.
+ */
+const serverIdField = (serverId: string | undefined): { serverId?: string } =>
+  serverId ? { serverId } : {};
 
 const isValidContent = (content: unknown): content is string =>
   typeof content === 'string' && content.length >= 1 && content.length <= 2000;
@@ -105,8 +112,8 @@ export const createApp = (): Express => {
         return;
       }
 
-      const isMember = await requireMembership(authorId, channelId);
-      if (!isMember) {
+      const membership = await checkChannelMembership(authorId, channelId);
+      if (!membership.allowed) {
         sendError(res, 403, 'forbidden', `user ${authorId} is not a member of channel ${channelId}`);
         return;
       }
@@ -130,6 +137,7 @@ export const createApp = (): Express => {
             deleted: message.deleted,
             createdAt: message.createdAt,
             clientMsgId,
+            ...serverIdField(membership.serverId),
           };
           await publishEvent('message.created', payload);
         } catch (publishError) {
@@ -180,8 +188,8 @@ export const createApp = (): Express => {
           return;
         }
 
-        const isMember = await requireMembership(authorId, channelId);
-        if (!isMember) {
+        const membership = await checkChannelMembership(authorId, channelId);
+        if (!membership.allowed) {
           sendError(res, 403, 'forbidden', `user ${authorId} is not a member of channel ${channelId}`);
           return;
         }
@@ -202,6 +210,7 @@ export const createApp = (): Express => {
             edited: updated.edited,
             deleted: updated.deleted,
             createdAt: updated.createdAt,
+            ...serverIdField(membership.serverId),
           };
           await publishEvent('message.updated', payload);
         } catch (publishError) {
@@ -244,8 +253,8 @@ export const createApp = (): Express => {
 
       try {
         // El contrato permite "autor o moderador con permiso de gestión de
-        // mensajes validado en discordia-servers", pero requireMembership()
-        // solo devuelve membresía (boolean), sin rol/permiso — no hay
+        // mensajes validado en discordia-servers", pero checkChannelMembership()
+        // solo devuelve membresía (y el serverId), sin rol/permiso — no hay
         // ninguna fuente de esa info en el repo todavía. Limitación conocida:
         // hoy este chequeo solo cubre membresía básica; el override de
         // moderador queda pendiente de que discordia-servers exponga rol.
@@ -255,8 +264,8 @@ export const createApp = (): Express => {
           return;
         }
 
-        const isMember = await requireMembership(authorId, channelId);
-        if (!isMember) {
+        const membership = await checkChannelMembership(authorId, channelId);
+        if (!membership.allowed) {
           sendError(res, 403, 'forbidden', `user ${authorId} is not a member of channel ${channelId}`);
           return;
         }
@@ -277,6 +286,7 @@ export const createApp = (): Express => {
             edited: result.edited,
             deleted: true,
             createdAt: createdAtForMessageId(messageId),
+            ...serverIdField(membership.serverId),
           };
           await publishEvent('message.deleted', payload);
         } catch (publishError) {

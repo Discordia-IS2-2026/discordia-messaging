@@ -10,7 +10,9 @@ const { config } = vi.hoisted(() => {
 
 vi.mock('../config/index.js', () => ({ config }));
 
-import { requireMembership, MembershipCheckError } from './membership.js';
+import { checkChannelMembership, requireMembership, MembershipCheckError } from './membership.js';
+
+const SERVER_ID = '99999999-8888-4777-8666-555555555555';
 
 describe('requireMembership', () => {
   const fetchMock = vi.fn<typeof fetch>();
@@ -71,5 +73,102 @@ describe('requireMembership', () => {
       'http://servers:8080/internal/channels/ch%201%3Fx/membership?userId=user%20a%2Fb',
       expect.anything(),
     );
+  });
+});
+
+describe('checkChannelMembership', () => {
+  const fetchMock = vi.fn<typeof fetch>();
+  const ok = (body: unknown) => ({ status: 200, json: async () => body }) as Response;
+
+  beforeEach(() => {
+    fetchMock.mockReset();
+    vi.stubGlobal('fetch', fetchMock);
+    config.skipMembershipCheck = false;
+    config.serversServiceUrl = 'http://servers:8080';
+  });
+
+  it('devuelve el serverId cuando servers lo manda como UUID', async () => {
+    fetchMock.mockResolvedValueOnce(ok({ allowed: true, serverId: SERVER_ID }));
+    await expect(checkChannelMembership('user-a', 'ch-1')).resolves.toStrictEqual({
+      allowed: true,
+      serverId: SERVER_ID,
+    });
+  });
+
+  it('acepta un serverId en mayúsculas (cualquier UUID con guiones)', async () => {
+    fetchMock.mockResolvedValueOnce(ok({ allowed: true, serverId: SERVER_ID.toUpperCase() }));
+    await expect(checkChannelMembership('user-a', 'ch-1')).resolves.toStrictEqual({
+      allowed: true,
+      serverId: SERVER_ID.toUpperCase(),
+    });
+  });
+
+  it('también lo devuelve cuando no está permitido', async () => {
+    fetchMock.mockResolvedValueOnce(ok({ allowed: false, serverId: SERVER_ID }));
+    await expect(checkChannelMembership('user-a', 'ch-1')).resolves.toStrictEqual({
+      allowed: false,
+      serverId: SERVER_ID,
+    });
+  });
+
+  it('sin serverId (servers sin actualizar) funciona igual que antes, sin el campo', async () => {
+    fetchMock.mockResolvedValueOnce(ok({ allowed: true }));
+    const result = await checkChannelMembership('user-a', 'ch-1');
+    expect(result).toStrictEqual({ allowed: true });
+    expect('serverId' in result).toBe(false);
+  });
+
+  it.each([
+    ['no es un UUID', 'server-1'],
+    ['es un número', 42],
+    ['es null', null],
+    ['es un string vacío', ''],
+    ['tiene espacios alrededor', ` ${SERVER_ID} `],
+  ])('ignora un serverId inválido: %s', async (_name, serverId) => {
+    fetchMock.mockResolvedValueOnce(ok({ allowed: true, serverId }));
+    await expect(checkChannelMembership('user-a', 'ch-1')).resolves.toStrictEqual({
+      allowed: true,
+    });
+  });
+
+  it('con 403 devuelve allowed=false sin serverId', async () => {
+    fetchMock.mockResolvedValueOnce({ status: 403, json: async () => ({ serverId: SERVER_ID }) } as Response);
+    await expect(checkChannelMembership('user-a', 'ch-1')).resolves.toStrictEqual({
+      allowed: false,
+    });
+  });
+
+  it('con SKIP_MEMBERSHIP_CHECK=true deja pasar sin serverId y sin llamar a la red', async () => {
+    config.skipMembershipCheck = true;
+    await expect(checkChannelMembership('user-a', 'ch-1')).resolves.toStrictEqual({
+      allowed: true,
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+    config.skipMembershipCheck = false;
+  });
+
+  it('mantiene el fail-closed: sin URL, 500 o error de red → MembershipCheckError', async () => {
+    config.serversServiceUrl = undefined;
+    await expect(checkChannelMembership('user-a', 'ch-1')).rejects.toBeInstanceOf(
+      MembershipCheckError,
+    );
+
+    config.serversServiceUrl = 'http://servers:8080';
+    fetchMock.mockResolvedValueOnce({ status: 500, json: async () => ({}) } as Response);
+    await expect(checkChannelMembership('user-a', 'ch-1')).rejects.toBeInstanceOf(
+      MembershipCheckError,
+    );
+
+    fetchMock.mockRejectedValueOnce(new Error('ECONNREFUSED'));
+    await expect(checkChannelMembership('user-a', 'ch-1')).rejects.toBeInstanceOf(
+      MembershipCheckError,
+    );
+  });
+
+  it('requireMembership sigue devolviendo solo el boolean aunque venga serverId', async () => {
+    fetchMock.mockResolvedValueOnce(ok({ allowed: true, serverId: SERVER_ID }));
+    await expect(requireMembership('user-a', 'ch-1')).resolves.toBe(true);
+    fetchMock.mockResolvedValueOnce(ok({ allowed: false, serverId: SERVER_ID }));
+    await expect(requireMembership('user-a', 'ch-1')).resolves.toBe(false);
   });
 });
