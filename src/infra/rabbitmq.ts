@@ -124,6 +124,8 @@ export interface MessageCreatedEventPayload {
   deleted: boolean;
   createdAt: string;
   clientMsgId: string;
+  /** Servidor del canal, si check-membership lo devolvió; si no, el campo no va. */
+  serverId?: string;
 }
 
 export interface MessageUpdatedEventPayload {
@@ -135,6 +137,8 @@ export interface MessageUpdatedEventPayload {
   edited: boolean;
   deleted: boolean;
   createdAt: string;
+  /** Servidor del canal, si check-membership lo devolvió; si no, el campo no va. */
+  serverId?: string;
 }
 
 export interface MessageDeletedEventPayload {
@@ -146,6 +150,8 @@ export interface MessageDeletedEventPayload {
   edited: boolean;
   deleted: boolean;
   createdAt: string;
+  /** Servidor del canal, si check-membership lo devolvió; si no, el campo no va. */
+  serverId?: string;
 }
 
 export interface ReactionEventPayload {

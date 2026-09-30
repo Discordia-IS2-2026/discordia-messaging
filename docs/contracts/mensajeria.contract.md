@@ -131,13 +131,17 @@ Exchange `discordia.messaging` (topic), mensajes en JSON con `eventId` para idem
   "type": "message.created",
   "channelId": "uuid", "bucket": 202609, "messageId": "timeuuid",
   "authorId": "uuid", "content": "texto", "edited": false, "deleted": false,
-  "createdAt": "...", "clientMsgId": "uuid"
+  "createdAt": "...", "clientMsgId": "uuid",
+  "serverId": "uuid"   // opcional: ver abajo
 }
 ```
 
 - `message.created` — nuevo mensaje persistido.
-- `message.updated` — edit (`content`, `edited=true`).
-- `message.deleted` — soft delete (`deleted=true`).
+- `message.updated` — edit (`content`, `edited=true`). Mismos campos que `message.created`, sin `clientMsgId`.
+- `message.deleted` — soft delete (`deleted=true`). Mismos campos que `message.updated`.
+
+**`serverId` (opcional) en `message.created`, `message.updated` y `message.deleted`:** servidor dueño del canal. Sale del chequeo de membresía que el handler ya hace contra `discordia-servers` (`check-membership`, ver abajo); no se hace ninguna llamada extra para obtenerlo. El campo **no está presente** (no viene `null`) cuando servers no lo devuelve o no es un UUID válido (un servers sin actualizar), o con `SKIP_MEMBERSHIP_CHECK=true`. Los consumidores tienen que tolerar su ausencia.
+
 - `reaction.added` / `reaction.removed` — `{ eventId, type, channelId, messageId, emoji, userId }`.
 
 ### Consumidos (entrada)
@@ -152,7 +156,9 @@ Los consumidores son idempotentes: mismos `eventId` → no-op (via `idempotency_
 ## Integración con `check-membership` (ticket transversal D–F)
 
 Al conectar el WebSocket, el server primero valida contra el endpoint de `discordia-servers`:
-`GET /internal/channels/{channelId}/membership?userId={userId}` → `200 { allowed: true }` / `403`.
+`GET /internal/channels/{channelId}/membership?userId={userId}` → `200 { allowed: boolean, serverId?: "uuid" }` / `403`.
+
+- `serverId` es opcional: si viene y es un UUID, los handlers de mensajes (enviar, editar, eliminar) lo agregan a sus eventos. Si falta o es inválido, el chequeo funciona igual que siempre (solo `allowed`).
 
 - Esta validación aplica a la conexión (read de canales + envío). La autorización de mensajes con duplicidades (reenvío por reintento) se resuelve por `client_msg_id` en el server, no en el contrato WS.
 - El contrato exacto del endpoint lo pinnea D en `discordia-docs`; acá solo se referencia su uso.

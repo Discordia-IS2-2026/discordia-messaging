@@ -1,5 +1,6 @@
 import { config } from '../config/index.js';
 import { loggerFor } from '../logging/logger.js';
+import { UUID_RE } from '../validation.js';
 
 const logger = loggerFor('membership');
 
@@ -10,13 +11,22 @@ export class MembershipCheckError extends Error {
   }
 }
 
+export interface MembershipCheckResult {
+  allowed: boolean;
+  /**
+   * Servidor dueño del canal, si discordia-servers lo devuelve como UUID
+   * válido. Un servers sin actualizar no lo manda: el chequeo sigue igual.
+   */
+  serverId?: string;
+}
+
 /**
  * GET /internal/channels/{channelId}/membership?userId={userId} en
  * discordia-servers (docs/contracts/mensajeria.contract.md). 200 {allowed:true}
- * → true; 403 → false; cualquier otra respuesta/timeout/error de red → throw
- * (fail-closed: la conexión o lectura se rechaza).
+ * → allowed; 403 → no allowed; cualquier otra respuesta/timeout/error de red →
+ * throw (fail-closed: la conexión o lectura se rechaza).
  */
-const checkMembership = async (userId: string, channelId: string): Promise<boolean> => {
+const checkMembership = async (userId: string, channelId: string): Promise<MembershipCheckResult> => {
   if (!config.serversServiceUrl) {
     throw new MembershipCheckError('SERVERS_SERVICE_URL is not configured');
   }
@@ -28,25 +38,34 @@ const checkMembership = async (userId: string, channelId: string): Promise<boole
   const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
 
   if (response.status === 403) {
-    return false;
+    return { allowed: false };
   }
   if (response.status !== 200) {
     throw new MembershipCheckError(`unexpected check-membership response: ${response.status}`);
   }
 
-  const body = (await response.json()) as { allowed?: unknown };
-  return body.allowed === true;
+  const body = (await response.json()) as { allowed?: unknown; serverId?: unknown };
+  const allowed = body.allowed === true;
+  return typeof body.serverId === 'string' && UUID_RE.test(body.serverId)
+    ? { allowed, serverId: body.serverId }
+    : { allowed };
 };
 
 /**
- * Puerta de membresía compartida por el WebSocket (src/ws/server.ts) y el
- * historial (src/http/server.ts). En dev / sin discordia-servers se deja pasar
- * con SKIP_MEMBERSHIP_CHECK=true; con el check activo, falla cerrado
- * (throw MembershipCheckError) ante errores de red o configuración ausente.
+ * Puerta de membresía con el serverId del canal (cuando servers lo devuelve).
+ * La usan los handlers de mensajes de src/http/server.ts para incluir serverId
+ * en message.created/updated/deleted sin una llamada extra a servers.
+ *
+ * En dev / sin discordia-servers se deja pasar con SKIP_MEMBERSHIP_CHECK=true
+ * (sin serverId); con el check activo, falla cerrado (throw
+ * MembershipCheckError) ante errores de red o configuración ausente.
  */
-export const requireMembership = async (userId: string, channelId: string): Promise<boolean> => {
+export const checkChannelMembership = async (
+  userId: string,
+  channelId: string,
+): Promise<MembershipCheckResult> => {
   if (config.skipMembershipCheck) {
-    return true;
+    return { allowed: true };
   }
   if (!config.serversServiceUrl) {
     logger.error(
@@ -66,3 +85,10 @@ export const requireMembership = async (userId: string, channelId: string): Prom
     throw new MembershipCheckError('membership check failed');
   }
 };
+
+/**
+ * Misma puerta, solo el boolean: la usan el WebSocket (src/ws/server.ts), el
+ * historial y las reacciones (src/http/server.ts), que no publican serverId.
+ */
+export const requireMembership = async (userId: string, channelId: string): Promise<boolean> =>
+  (await checkChannelMembership(userId, channelId)).allowed;
