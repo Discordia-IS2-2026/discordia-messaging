@@ -1,5 +1,8 @@
 # discordia-messaging
 
+Los endpoints y el tiempo real de mensajes directos están documentados en
+[el contrato y la prueba manual](docs/contracts/direct-messages.contract.md).
+
 ## Base de datos (Cassandra)
 
 El schema (keyspace + tablas) vive en [`db/schema.cql`](db/schema.cql) y sigue

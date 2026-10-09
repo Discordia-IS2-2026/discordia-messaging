@@ -1,0 +1,198 @@
+import { Router } from 'express';
+import type { Request, Response, NextFunction } from 'express';
+import jwt from 'jsonwebtoken';
+
+import { config } from '../config/index.js';
+import {
+  DirectError, changeDirectReaction, deleteDirectMessage, editDirectMessage,
+  getDirectConversation, getDirectHistory, getDirectMessage, getDirectReactions,
+  listDirectConversations, sendDirectMessage,
+} from '../data/direct.js';
+import type { DirectConversation } from '../data/direct.js';
+import { InvalidCursorError } from '../data/history.js';
+import { isTokenRevoked } from '../infra/revocation.js';
+import { loggerFor } from '../logging/logger.js';
+import { UUID_RE } from '../validation.js';
+import { publishDirectEvent } from '../events/direct.js';
+
+const logger = loggerFor('direct-http');
+const TIMEUUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-1[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const fail = (res: Response, status: number, code: string, message: string) =>
+  res.status(status).json({ error: { code, message } });
+
+const authorize = async (req: Request, res: Response, next: NextFunction) => {
+  const header = req.header('authorization');
+  if (!header?.startsWith('Bearer ')) {
+    fail(res, 401, 'unauthorized', 'an access token is required');
+    return;
+  }
+  try {
+    const payload = jwt.verify(header.slice(7), config.jwtSecret, { algorithms: ['HS256'] });
+    if (typeof payload === 'string' || payload.type !== 'access' ||
+        typeof payload.sub !== 'string' || !UUID_RE.test(payload.sub) ||
+        await isTokenRevoked(payload.sub, payload.iat)) {
+      fail(res, 401, 'unauthorized', 'invalid or revoked access token');
+      return;
+    }
+    // Never take the author from a body, query or client-provided x-user-id.
+    res.locals.directUserId = payload.sub.toLowerCase();
+    next();
+  } catch {
+    fail(res, 401, 'unauthorized', 'invalid or expired access token');
+  }
+};
+
+const validContent = (value: unknown): value is string =>
+  typeof value === 'string' && value.length >= 1 && value.length <= 2000;
+
+const parseLimit = (value: unknown): number => {
+  if (value === undefined) return 50;
+  if (typeof value !== 'string' || !/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 100) {
+    throw new DirectError(400, 'invalid_limit', 'limit must be an integer between 1 and 100');
+  }
+  return Number(value);
+};
+
+const recipientExists = async (recipientId: string, authorization: string) => {
+  try {
+    const url = new URL('/users', config.usersServiceUrl);
+    url.searchParams.set('ids', recipientId);
+    const response = await fetch(url, {
+      headers: { authorization }, signal: AbortSignal.timeout(3000),
+    });
+    if (!response.ok) throw new Error(`users returned ${response.status}`);
+    const users: unknown = await response.json();
+    if (!Array.isArray(users)) throw new Error('invalid users response');
+    if (!users.some((user: unknown) => typeof user === 'object' && user !== null &&
+      'id' in user && typeof user.id === 'string' && user.id.toLowerCase() === recipientId)) {
+      throw new DirectError(404, 'recipient_not_found', 'recipient does not exist');
+    }
+  } catch (error) {
+    if (error instanceof DirectError) throw error;
+    logger.warn({ err: error }, 'recipient lookup failed');
+    throw new DirectError(503, 'users_unavailable', 'cannot validate the recipient right now');
+  }
+};
+
+export const createDirectRouter = (): Router => {
+  const router = Router();
+  router.use(['/direct-messages', '/direct-conversations'], authorize);
+
+  const send = async (req: Request, res: Response, conversation?: DirectConversation) => {
+    const userId = res.locals.directUserId as string;
+    const body = req.body as { recipientId?: unknown; content?: unknown; clientMsgId?: unknown } | undefined;
+    const recipientId = conversation
+      ? conversation.participantIds.find((id) => id !== userId)!
+      : typeof body?.recipientId === 'string' ? body.recipientId.toLowerCase() : '';
+    if (!UUID_RE.test(recipientId)) throw new DirectError(400, 'invalid_recipient', 'recipientId must be a uuid');
+    if (recipientId === userId) throw new DirectError(400, 'invalid_recipient', 'choose another user');
+    if (!validContent(body?.content)) throw new DirectError(400, 'invalid_content', 'content must have 1 to 2000 characters');
+    if (typeof body?.clientMsgId !== 'string' || body.clientMsgId.length < 1 || body.clientMsgId.length > 200) {
+      throw new DirectError(400, 'invalid_client_msg_id', 'clientMsgId must have 1 to 200 characters');
+    }
+    await recipientExists(recipientId, req.header('authorization')!);
+    const result = await sendDirectMessage({
+      authorId: userId, recipientId, content: body.content, clientMsgId: body.clientMsgId,
+    });
+    if (!result.wasReplayed) {
+      await publishDirectEvent('direct.message.created', () => ({
+        conversation: result.conversation, message: result.message,
+      }));
+    }
+    res.status(result.wasReplayed ? 200 : 201).json(result.message);
+  };
+
+  router.post('/direct-messages', async (req, res) => send(req, res));
+  router.get('/direct-conversations', async (req, res) => {
+    const cursor = req.query.cursor;
+    if (cursor !== undefined && (typeof cursor !== 'string' || !UUID_RE.test(cursor))) {
+      throw new DirectError(400, 'invalid_cursor', 'conversation cursor must be a uuid');
+    }
+    res.json(await listDirectConversations(res.locals.directUserId as string, parseLimit(req.query.limit), cursor));
+  });
+
+  // All nested routes validate participation before reading or writing messages.
+  router.use('/direct-conversations/:conversationId', async (req, res, next) => {
+    const conversationId = req.params.conversationId;
+    if (!UUID_RE.test(conversationId)) throw new DirectError(400, 'invalid_conversation_id', 'conversationId must be a uuid');
+    res.locals.directConversation = await getDirectConversation(conversationId.toLowerCase(), res.locals.directUserId as string);
+    next();
+  });
+  router.get('/direct-conversations/:conversationId', (_req, res) => res.json(res.locals.directConversation));
+  router.post('/direct-conversations/:conversationId/messages', async (req, res) =>
+    send(req, res, res.locals.directConversation as DirectConversation));
+  router.get('/direct-conversations/:conversationId/messages', async (req, res) => {
+    const direction = req.query.direction ?? 'before';
+    if (direction !== 'before' && direction !== 'after') {
+      throw new DirectError(400, 'invalid_direction', 'direction must be before or after');
+    }
+    const cursor = req.query.cursor;
+    if (cursor !== undefined && typeof cursor !== 'string') throw new InvalidCursorError('cursor must be a string');
+    res.json(await getDirectHistory({
+      conversation: res.locals.directConversation as DirectConversation,
+      limit: parseLimit(req.query.limit), cursor, direction,
+    }));
+  });
+
+  router.use('/direct-conversations/:conversationId/messages/:messageId', (req, _res, next) => {
+    if (!TIMEUUID_RE.test(req.params.messageId)) throw new DirectError(400, 'invalid_message_id', 'messageId must be a timeuuid');
+    next();
+  });
+  const ids = (req: Request, res: Response) => ({
+    conversationId: (res.locals.directConversation as DirectConversation).conversationId,
+    messageId: String(req.params.messageId).toLowerCase(),
+    userId: res.locals.directUserId as string,
+  });
+  const messagePath = '/direct-conversations/:conversationId/messages/:messageId';
+  router.get(messagePath, async (req, res) => {
+    const { conversationId, messageId } = ids(req, res);
+    res.json(await getDirectMessage(conversationId, messageId));
+  });
+  router.patch(messagePath, async (req, res) => {
+    const content: unknown = req.body?.content;
+    if (!validContent(content)) throw new DirectError(400, 'invalid_content', 'content must have 1 to 2000 characters');
+    const { conversationId, messageId, userId } = ids(req, res);
+    const message = await editDirectMessage(conversationId, messageId, userId, content);
+    await publishDirectEvent('direct.message.updated', () => ({
+      conversation: res.locals.directConversation as DirectConversation, message,
+    }));
+    res.json(message);
+  });
+  router.delete(messagePath, async (req, res) => {
+    const { conversationId, messageId, userId } = ids(req, res);
+    const message = await deleteDirectMessage(conversationId, messageId, userId);
+    await publishDirectEvent('direct.message.deleted', () => ({
+      conversation: res.locals.directConversation as DirectConversation, message,
+    }));
+    res.status(204).send();
+  });
+  router.get(`${messagePath}/reactions`, async (req, res) => {
+    const { conversationId, messageId } = ids(req, res);
+    res.json(await getDirectReactions(conversationId, messageId));
+  });
+  for (const method of ['put', 'delete'] as const) {
+    router[method](`${messagePath}/reactions/:emoji`, async (req, res) => {
+      const emoji = req.params.emoji;
+      if (typeof emoji !== 'string' || emoji.length < 1 || emoji.length > 64) {
+        throw new DirectError(400, 'invalid_emoji', 'emoji must have 1 to 64 characters');
+      }
+      const { conversationId, messageId, userId } = ids(req, res);
+      const changed = await changeDirectReaction(conversationId, messageId, userId, emoji, method === 'put');
+      if (changed) {
+        await publishDirectEvent(method === 'put' ? 'direct.reaction.added' : 'direct.reaction.removed', async () => ({
+          conversation: res.locals.directConversation as DirectConversation,
+          messageId, userId, emoji, reactions: (await getDirectReactions(conversationId, messageId)).reactions,
+        }));
+      }
+      res.status(method === 'delete' ? 204 : changed ? 201 : 200).send();
+    });
+  }
+  router.use((error: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (error instanceof DirectError) {
+      fail(res, error.status, error.code, error.message);
+    } else if (error instanceof InvalidCursorError) {
+      fail(res, 400, 'invalid_cursor', error.message);
+    } else next(error);
+  });
+  return router;
+};

@@ -8,6 +8,8 @@ import {
   tryClaimEventId,
 } from '../infra/rabbitmq.js';
 import { loggerFor } from '../logging/logger.js';
+import { UUID_RE } from '../validation.js';
+import { userRoom } from './rooms.js';
 
 const logger = loggerFor('ws-fanout');
 
@@ -18,6 +20,11 @@ const ROUTING_KEYS = [
   'message.deleted',
   'reaction.added',
   'reaction.removed',
+  'direct.message.created',
+  'direct.message.updated',
+  'direct.message.deleted',
+  'direct.reaction.added',
+  'direct.reaction.removed',
 ];
 
 const handleFanoutMessage = async (
@@ -33,8 +40,29 @@ const handleFanoutMessage = async (
   }
   const { eventId, event } = parsed;
 
+  const type = msg.fields.routingKey;
+  if (!ROUTING_KEYS.includes(type)) {
+    ch.nack(msg, false, false);
+    return;
+  }
+  const direct = type.startsWith('direct.');
+  let participants: string[] | undefined;
+  if (direct) {
+    const conversation = event.conversation as { conversationId?: unknown; participantIds?: unknown } | undefined;
+    if (conversation && typeof conversation.conversationId === 'string' && UUID_RE.test(conversation.conversationId) &&
+        Array.isArray(conversation.participantIds) && conversation.participantIds.length === 2 &&
+        conversation.participantIds.every((id: unknown) => typeof id === 'string' && UUID_RE.test(id))) {
+      participants = (conversation.participantIds as string[]).map((id) => id.toLowerCase());
+    }
+    if (!participants || participants[0] === participants[1]) {
+      logger.error({ eventId, type }, 'ws-fanout: invalid direct participants, discarding');
+      ch.nack(msg, false, false);
+      return;
+    }
+  }
+
   const channelId = typeof event.channelId === 'string' ? event.channelId : undefined;
-  if (!channelId) {
+  if (!direct && !channelId) {
     logger.error({ eventId, event }, 'ws-fanout: missing channelId in payload, discarding');
     ch.nack(msg, false, false);
     return;
@@ -43,7 +71,6 @@ const handleFanoutMessage = async (
   // El routing key de la entrega AMQP es la fuente de verdad del tipo de
   // evento (no el campo "type" del body) — es lo que efectivamente enrutó
   // el mensaje a esta cola.
-  const type = msg.fields.routingKey;
 
   try {
     const isNew = await tryClaimEventId(eventId);
@@ -53,7 +80,11 @@ const handleFanoutMessage = async (
       return;
     }
 
-    io.to(channelId).emit(type, event);
+    if (participants) {
+      io.of('/direct').to(participants.map(userRoom)).emit(type, { ...event, type });
+    } else {
+      io.to(channelId!).emit(type, event);
+    }
     logger.info({ eventId, type, channelId }, 'ws-fanout: event emitted to room');
 
     ch.ack(msg);
