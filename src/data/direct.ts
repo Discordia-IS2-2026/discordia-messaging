@@ -177,15 +177,17 @@ export const sendDirectMessage = async (input: {
   }
   const wasReplayed = !claim.wasApplied() && existing!.get('persisted') === true;
   const createdAt = types.TimeUuid.fromString(messageId).getDate();
+  let wasCreated = false;
   if (!wasReplayed) {
     // IF NOT EXISTS makes a concurrent replay or a partial-failure retry safe:
     // it cannot overwrite a message that was already edited or deleted.
-    await client.execute(
+    const inserted = await client.execute(
       `INSERT INTO ${keyspace}.direct_messages
         (conversation_id, bucket, message_id, author_id, content, edited, deleted)
         VALUES (?, ?, ?, ?, ?, false, false) IF NOT EXISTS`,
       [conversationId, bucketFor(createdAt), messageId, authorId, content], serialOptions,
     );
+    wasCreated = inserted.wasApplied();
   }
   const conversation = await ensureConversation(authorId, recipientId, createdAt);
   await client.execute(
@@ -194,7 +196,7 @@ export const sendDirectMessage = async (input: {
     [authorId, conversationId, clientMsgId], options,
   );
   const message = { ...await getDirectMessage(conversationId, messageId), clientMsgId };
-  return { conversation, message, wasReplayed };
+  return { conversation, message, wasReplayed, wasCreated };
 };
 
 export const editDirectMessage = async (

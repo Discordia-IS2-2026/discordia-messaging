@@ -163,8 +163,8 @@ describe('DM delivery and recipient blocks', () => {
   });
   it('checks the recipient block in the correct direction, independently of other pairs', async () => {
     await setDirectBlock(B, A, true);
-    expect((await send('1', 'respuesta', B, A)).wasReplayed).toBe(false);
-    expect((await send('1', 'otro destinatario', A, C)).wasReplayed).toBe(false);
+    expect((await send('1', 'respuesta', B, A)).wasCreated).toBe(true);
+    expect((await send('1', 'otro destinatario', A, C)).wasCreated).toBe(true);
     await expect(send('2')).rejects.toMatchObject({ status: 403 });
   });
   it('fails closed when block storage cannot be consulted', async () => {
@@ -172,6 +172,13 @@ describe('DM delivery and recipient blocks', () => {
     await expect(send()).rejects.toThrow('block lookup unavailable');
     expect(state.messages.size).toBe(0);
     expect(state.keys.size).toBe(0);
+  });
+  it('only one concurrent request can claim a new message for notification', async () => {
+    const results = await Promise.all([send(), send()]);
+    expect(results.filter((result) => result.wasCreated)).toHaveLength(1);
+    expect(results[0]!.message.messageId).toBe(results[1]!.message.messageId);
+    expect((await send()).wasCreated).toBe(false);
+    expect(state.messages.size).toBe(1);
   });
 });
 afterEach(() => vi.useRealTimers());

@@ -41,7 +41,7 @@ beforeEach(() => {
   mocks.publishEvent.mockResolvedValue(undefined);
   mocks.fetch.mockResolvedValue({ ok: true, json: async () => [{ id: B }] });
   mocks.getDirectConversation.mockResolvedValue(conversation);
-  mocks.sendDirectMessage.mockResolvedValue({ conversation, message, wasReplayed: false });
+  mocks.sendDirectMessage.mockResolvedValue({ conversation, message, wasReplayed: false, wasCreated: true });
   mocks.directBlocked.mockResolvedValue(false);
   mocks.setBlock.mockResolvedValue(undefined);
   mocks.getDirectMessage.mockResolvedValue(message);
@@ -54,6 +54,33 @@ beforeEach(() => {
 });
 
 describe('direct message RabbitMQ events', () => {
+  it('publishes a new message with its two canonical participants', async () => {
+    expect((await request(app).post('/direct-messages').set('authorization', token())
+      .send({ recipientId: B, content: 'hola', clientMsgId: 'send-1', participantIds: [C] })).status).toBe(201);
+    expect(mocks.publishEvent).toHaveBeenCalledWith('dm.created', {
+      conversationId: CONVERSATION, messageId: MESSAGE, senderId: A, recipientId: B, createdAt: message.createdAt,
+    });
+    expect(mocks.publishEvent).toHaveBeenCalledTimes(1);
+  });
+  it('does not publish duplicates for an idempotent send retry', async () => {
+    mocks.sendDirectMessage.mockResolvedValue({ conversation, message, wasReplayed: true, wasCreated: false });
+    expect((await request(app).post('/direct-messages').set('authorization', token())
+      .send({ recipientId: B, content: 'hola', clientMsgId: 'send-1' })).status).toBe(200);
+    expect(mocks.publishEvent).not.toHaveBeenCalled();
+  });
+  it('does not notify on a concurrent retry or repair that did not insert a new message', async () => {
+    mocks.sendDirectMessage.mockResolvedValue({ conversation, message, wasReplayed: false, wasCreated: false });
+    await request(app).post('/direct-messages').set('authorization', token())
+      .send({ recipientId: B, content: 'hola', clientMsgId: 'send-1' });
+    expect(mocks.publishEvent).not.toHaveBeenCalled();
+  });
+  it('uses the existing conversation recipient for dm.created, ignoring client overrides', async () => {
+    await request(app).post(`${base}/messages`).set('authorization', token())
+      .send({ recipientId: C, senderId: C, content: 'hola', clientMsgId: 'send-1' });
+    expect(mocks.publishEvent).toHaveBeenCalledWith('dm.created', {
+      conversationId: CONVERSATION, messageId: MESSAGE, senderId: A, recipientId: B, createdAt: message.createdAt,
+    });
+  });
   it.each(['/direct-messages', `${base}/messages`])('publishes nothing for a blocked send through %s', async (path) => {
     mocks.sendDirectMessage.mockRejectedValue(new DirectError(403, 'direct_message_blocked', 'cannot send direct messages to this user'));
     const response = await request(app).post(path).set('authorization', token())
@@ -62,26 +89,23 @@ describe('direct message RabbitMQ events', () => {
     expect(response.body.error.code).toBe('direct_message_blocked');
     expect(mocks.publishEvent).not.toHaveBeenCalled();
   });
-  it('publishes a new message with its two canonical participants', async () => {
-    expect((await request(app).post('/direct-messages').set('authorization', token())
-      .send({ recipientId: B, content: 'hola', clientMsgId: 'send-1', participantIds: [C] })).status).toBe(201);
-    expect(mocks.publishEvent).toHaveBeenCalledWith('direct.message.created', { conversation, message });
-  });
-  it('does not publish duplicates for an idempotent send retry', async () => {
-    mocks.sendDirectMessage.mockResolvedValue({ conversation, message, wasReplayed: true });
-    expect((await request(app).post('/direct-messages').set('authorization', token())
-      .send({ recipientId: B, content: 'hola', clientMsgId: 'send-1' })).status).toBe(200);
+  it('publishes nothing when message persistence fails', async () => {
+    mocks.sendDirectMessage.mockRejectedValue(new Error('Cassandra unavailable'));
+    const response = await request(app).post('/direct-messages').set('authorization', token())
+      .send({ recipientId: B, content: 'hola', clientMsgId: 'send-1' });
+    expect(response.status).toBe(500);
     expect(mocks.publishEvent).not.toHaveBeenCalled();
   });
   it('publishes edit and deletion snapshots, including the soft-delete flags', async () => {
     await request(app).patch(messagePath).set('authorization', token()).send({ content: 'editado' });
     await request(app).delete(messagePath).set('authorization', token());
-    expect(mocks.publishEvent).toHaveBeenNthCalledWith(1, 'direct.message.updated', {
+    expect(mocks.publishEvent).toHaveBeenNthCalledWith(1, 'dm.updated', {
       conversation, message: { ...message, content: 'editado', edited: true },
     });
-    expect(mocks.publishEvent).toHaveBeenNthCalledWith(2, 'direct.message.deleted', {
+    expect(mocks.publishEvent).toHaveBeenNthCalledWith(2, 'dm.deleted', {
       conversation, message: { ...message, content: '', deleted: true },
     });
+    expect(mocks.publishEvent).toHaveBeenCalledTimes(2);
   });
   it('publishes a full reactions snapshot only for an actual change', async () => {
     const reactions = [{ emoji: '👍', count: 1, userIds: [B] }];
@@ -91,13 +115,13 @@ describe('direct message RabbitMQ events', () => {
     mocks.changeDirectReaction.mockResolvedValue(false);
     await request(app).put(path).set('authorization', token(B));
     expect(mocks.publishEvent).toHaveBeenCalledTimes(1);
-    expect(mocks.publishEvent).toHaveBeenCalledWith('direct.reaction.added', {
+    expect(mocks.publishEvent).toHaveBeenCalledWith('dm.reaction.added', {
       conversation, messageId: MESSAGE, userId: B, emoji: '👍', reactions,
     });
     mocks.changeDirectReaction.mockResolvedValue(true);
     mocks.getDirectReactions.mockResolvedValue({ conversationId: CONVERSATION, reactions: [] });
     await request(app).delete(path).set('authorization', token(B));
-    expect(mocks.publishEvent).toHaveBeenLastCalledWith('direct.reaction.removed', {
+    expect(mocks.publishEvent).toHaveBeenLastCalledWith('dm.reaction.removed', {
       conversation, messageId: MESSAGE, userId: B, emoji: '👍', reactions: [],
     });
   });

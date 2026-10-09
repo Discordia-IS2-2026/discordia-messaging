@@ -13,7 +13,7 @@ import { InvalidCursorError } from '../data/history.js';
 import { isTokenRevoked } from '../infra/revocation.js';
 import { loggerFor } from '../logging/logger.js';
 import { UUID_RE } from '../validation.js';
-import { publishDirectEvent } from '../events/direct.js';
+import { publishDirectEvent, publishDmCreated } from '../events/direct.js';
 import { isDirectBlocked, setDirectBlock } from '../data/direct-blocks.js';
 
 const logger = loggerFor('direct-http');
@@ -116,10 +116,8 @@ export const createDirectRouter = (): Router => {
     const result = await sendDirectMessage({
       authorId: userId, recipientId, content: body.content, clientMsgId: body.clientMsgId,
     });
-    if (!result.wasReplayed) {
-      await publishDirectEvent('direct.message.created', () => ({
-        conversation: result.conversation, message: result.message,
-      }));
+    if (result.wasCreated) {
+      await publishDmCreated(result.message, recipientId);
     }
     res.status(result.wasReplayed ? 200 : 201).json(result.message);
   };
@@ -175,7 +173,7 @@ export const createDirectRouter = (): Router => {
     if (!validContent(content)) throw new DirectError(400, 'invalid_content', 'content must have 1 to 2000 characters');
     const { conversationId, messageId, userId } = ids(req, res);
     const message = await editDirectMessage(conversationId, messageId, userId, content);
-    await publishDirectEvent('direct.message.updated', () => ({
+    await publishDirectEvent('dm.updated', () => ({
       conversation: res.locals.directConversation as DirectConversation, message,
     }));
     res.json(message);
@@ -183,7 +181,7 @@ export const createDirectRouter = (): Router => {
   router.delete(messagePath, async (req, res) => {
     const { conversationId, messageId, userId } = ids(req, res);
     const message = await deleteDirectMessage(conversationId, messageId, userId);
-    await publishDirectEvent('direct.message.deleted', () => ({
+    await publishDirectEvent('dm.deleted', () => ({
       conversation: res.locals.directConversation as DirectConversation, message,
     }));
     res.status(204).send();
@@ -201,7 +199,7 @@ export const createDirectRouter = (): Router => {
       const { conversationId, messageId, userId } = ids(req, res);
       const changed = await changeDirectReaction(conversationId, messageId, userId, emoji, method === 'put');
       if (changed) {
-        await publishDirectEvent(method === 'put' ? 'direct.reaction.added' : 'direct.reaction.removed', async () => ({
+        await publishDirectEvent(method === 'put' ? 'dm.reaction.added' : 'dm.reaction.removed', async () => ({
           conversation: res.locals.directConversation as DirectConversation,
           messageId, userId, emoji, reactions: (await getDirectReactions(conversationId, messageId)).reactions,
         }));
