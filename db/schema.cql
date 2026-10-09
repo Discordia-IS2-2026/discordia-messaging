@@ -111,3 +111,10 @@ CREATE TABLE IF NOT EXISTS direct_reactions (
     user_id uuid,
     PRIMARY KEY ((message_id), emoji, user_id)
 );
+
+-- A block is owned by its recipient. No TTL: it remains until explicitly removed.
+CREATE TABLE IF NOT EXISTS direct_blocks (
+    blocker_id uuid,
+    blocked_id uuid,
+    PRIMARY KEY ((blocker_id), blocked_id)
+);

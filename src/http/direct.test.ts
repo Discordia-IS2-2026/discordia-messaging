@@ -10,12 +10,13 @@ const mocks = vi.hoisted(() => ({
   getDirectConversation: vi.fn(), listDirectConversations: vi.fn(), sendDirectMessage: vi.fn(),
   getDirectHistory: vi.fn(), getDirectMessage: vi.fn(), editDirectMessage: vi.fn(),
   deleteDirectMessage: vi.fn(), getDirectReactions: vi.fn(), changeDirectReaction: vi.fn(),
-  revoked: vi.fn(), fetch: vi.fn(), publishEvent: vi.fn(),
+  revoked: vi.fn(), fetch: vi.fn(), publishEvent: vi.fn(), directBlocked: vi.fn(), setBlock: vi.fn(),
 }));
 vi.mock('../data/direct.js', async (original) => ({
   ...await original<typeof DirectModule>(),
-  ...Object.fromEntries(Object.entries(mocks).filter(([name]) => !['revoked', 'fetch', 'publishEvent'].includes(name))),
+  ...Object.fromEntries(Object.entries(mocks).filter(([name]) => !['revoked', 'fetch', 'publishEvent', 'directBlocked', 'setBlock'].includes(name))),
 }));
+vi.mock('../data/direct-blocks.js', () => ({ isDirectBlocked: mocks.directBlocked, setDirectBlock: mocks.setBlock }));
 vi.mock('../infra/revocation.js', () => ({ isTokenRevoked: mocks.revoked }));
 vi.mock('../infra/rabbitmq.js', () => ({ publishEvent: mocks.publishEvent }));
 import { createApp } from './server.js';
@@ -41,6 +42,8 @@ beforeEach(() => {
   mocks.fetch.mockResolvedValue({ ok: true, json: async () => [{ id: B }] });
   mocks.getDirectConversation.mockResolvedValue(conversation);
   mocks.sendDirectMessage.mockResolvedValue({ conversation, message, wasReplayed: false });
+  mocks.directBlocked.mockResolvedValue(false);
+  mocks.setBlock.mockResolvedValue(undefined);
   mocks.getDirectMessage.mockResolvedValue(message);
   mocks.editDirectMessage.mockResolvedValue({ ...message, edited: true, content: 'editado' });
   mocks.deleteDirectMessage.mockResolvedValue({ ...message, content: '', deleted: true });
@@ -51,6 +54,14 @@ beforeEach(() => {
 });
 
 describe('direct message RabbitMQ events', () => {
+  it.each(['/direct-messages', `${base}/messages`])('publishes nothing for a blocked send through %s', async (path) => {
+    mocks.sendDirectMessage.mockRejectedValue(new DirectError(403, 'direct_message_blocked', 'cannot send direct messages to this user'));
+    const response = await request(app).post(path).set('authorization', token())
+      .send({ recipientId: B, content: 'hola', clientMsgId: 'send-1' });
+    expect(response.status).toBe(403);
+    expect(response.body.error.code).toBe('direct_message_blocked');
+    expect(mocks.publishEvent).not.toHaveBeenCalled();
+  });
   it('publishes a new message with its two canonical participants', async () => {
     expect((await request(app).post('/direct-messages').set('authorization', token())
       .send({ recipientId: B, content: 'hola', clientMsgId: 'send-1', participantIds: [C] })).status).toBe(201);
@@ -101,6 +112,35 @@ describe('direct message RabbitMQ events', () => {
     mocks.getDirectConversation.mockRejectedValue(new DirectError(403, 'forbidden', 'not a participant'));
     await request(app).patch(messagePath).set('authorization', token(C)).send({ content: 'forbidden' });
     expect(mocks.publishEvent).not.toHaveBeenCalled();
+  });
+});
+
+describe('authenticated direct-message blocks', () => {
+  const blockPath = `/direct-messages/blocks/${B}`;
+  it('stores only a block owned by the JWT identity, and supports idempotent removal', async () => {
+    expect((await request(app).put(blockPath).set('authorization', token())
+      .send({ blockerId: C })).status).toBe(204);
+    expect(mocks.setBlock).toHaveBeenCalledWith(A, B, true);
+    mocks.directBlocked.mockResolvedValue(true);
+    expect((await request(app).get(blockPath).set('authorization', token())).body).toEqual({ blocked: true });
+    expect(mocks.directBlocked).toHaveBeenCalledWith(A, B);
+    expect((await request(app).delete(blockPath).set('authorization', token())).status).toBe(204);
+    expect(mocks.setBlock).toHaveBeenLastCalledWith(A, B, false);
+    expect(mocks.publishEvent).not.toHaveBeenCalled();
+  });
+  it.each(['get', 'put', 'delete'] as const)('rejects unauthenticated %s requests', async (method) => {
+    expect((await request(app)[method](blockPath)).status).toBe(401);
+    expect(mocks.setBlock).not.toHaveBeenCalled();
+    expect(mocks.directBlocked).not.toHaveBeenCalled();
+  });
+  it.each([A, 'invalid'])('rejects self-blocking and malformed IDs (%s)', async (id) => {
+    expect((await request(app).put(`/direct-messages/blocks/${id}`).set('authorization', token())).status).toBe(400);
+    expect(mocks.setBlock).not.toHaveBeenCalled();
+  });
+  it('does not block an unknown user', async () => {
+    mocks.fetch.mockResolvedValue({ ok: true, json: async () => [] });
+    expect((await request(app).put(blockPath).set('authorization', token())).status).toBe(404);
+    expect(mocks.setBlock).not.toHaveBeenCalled();
   });
 });
 

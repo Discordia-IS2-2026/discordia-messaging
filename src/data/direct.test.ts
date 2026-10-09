@@ -7,6 +7,8 @@ const state = vi.hoisted(() => ({
   messages: new Map<string, Record<string, unknown>>(),
   keys: new Map<string, Record<string, unknown>>(),
   reactions: new Map<string, Record<string, unknown>>(),
+  blocks: new Set<string>(),
+  failBlockCheck: false,
   failInbox: false,
   executed: [] as string[],
 }));
@@ -24,6 +26,13 @@ vi.mock('../infra/cassandra.js', () => {
       execute: async (rawCql: string, params: unknown[]) => {
         const cql = rawCql.replace(/\s+/g, ' ').trim();
         state.executed.push(cql);
+        if (cql.includes('.direct_blocks')) {
+          const key = params.join(':');
+          if (cql.startsWith('INSERT')) { state.blocks.add(key); return result(); }
+          if (cql.startsWith('DELETE')) { state.blocks.delete(key); return result(); }
+          if (state.failBlockCheck) throw new Error('block lookup unavailable');
+          return result(state.blocks.has(key) ? [{ blocked_id: uuid(params[1]) }] : []);
+        }
         if (cql.includes('.direct_send_keys')) {
           const insert = cql.startsWith('INSERT');
           const key = params.slice(0, 3).join(':');
@@ -118,6 +127,7 @@ import {
   getDirectConversation, getDirectHistory, getDirectMessage, getDirectReactions,
   listDirectConversations, sendDirectMessage,
 } from './direct.js';
+import { isDirectBlocked, setDirectBlock } from './direct-blocks.js';
 
 const A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
@@ -127,6 +137,42 @@ const send = (clientMsgId = '1', content = 'hola', authorId = A, recipientId = B
 beforeEach(() => {
   state.conversations.clear(); state.inboxes.clear(); state.messages.clear();
   state.keys.clear(); state.reactions.clear(); state.executed = []; state.failInbox = false;
+  state.blocks.clear(); state.failBlockCheck = false;
+});
+
+describe('DM delivery and recipient blocks', () => {
+  it('persists blocks and rejects a blocked sender before creating any message or conversation', async () => {
+    await setDirectBlock(B, A, true);
+    expect(await isDirectBlocked(B, A)).toBe(true);
+    await expect(send()).rejects.toMatchObject({ status: 403, code: 'direct_message_blocked' });
+    expect(state.messages.size).toBe(0);
+    expect(state.conversations.size).toBe(0);
+    expect(state.inboxes.size).toBe(0);
+    expect(state.keys.size).toBe(0);
+  });
+  it('blocks later sends in an existing conversation and allows sends after unblocking', async () => {
+    const first = await send();
+    await setDirectBlock(B, A, true);
+    await expect(send('2')).rejects.toMatchObject({ status: 403 });
+    expect(state.messages.size).toBe(1);
+    await setDirectBlock(B, A, false);
+    await setDirectBlock(B, A, false);
+    expect(await isDirectBlocked(B, A)).toBe(false);
+    expect((await send('2')).conversation.conversationId).toBe(first.conversation.conversationId);
+    expect(state.messages.size).toBe(2);
+  });
+  it('checks the recipient block in the correct direction, independently of other pairs', async () => {
+    await setDirectBlock(B, A, true);
+    expect((await send('1', 'respuesta', B, A)).wasReplayed).toBe(false);
+    expect((await send('1', 'otro destinatario', A, C)).wasReplayed).toBe(false);
+    await expect(send('2')).rejects.toMatchObject({ status: 403 });
+  });
+  it('fails closed when block storage cannot be consulted', async () => {
+    state.failBlockCheck = true;
+    await expect(send()).rejects.toThrow('block lookup unavailable');
+    expect(state.messages.size).toBe(0);
+    expect(state.keys.size).toBe(0);
+  });
 });
 afterEach(() => vi.useRealTimers());
 

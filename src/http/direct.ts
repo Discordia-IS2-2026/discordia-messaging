@@ -14,6 +14,7 @@ import { isTokenRevoked } from '../infra/revocation.js';
 import { loggerFor } from '../logging/logger.js';
 import { UUID_RE } from '../validation.js';
 import { publishDirectEvent } from '../events/direct.js';
+import { isDirectBlocked, setDirectBlock } from '../data/direct-blocks.js';
 
 const logger = loggerFor('direct-http');
 const TIMEUUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-1[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -77,6 +78,27 @@ const recipientExists = async (recipientId: string, authorization: string) => {
 export const createDirectRouter = (): Router => {
   const router = Router();
   router.use(['/direct-messages', '/direct-conversations'], authorize);
+
+  const blockPath = '/direct-messages/blocks/:userId';
+  router.use(blockPath, (req, res, next) => {
+    if (!UUID_RE.test(req.params.userId) || req.params.userId.toLowerCase() === res.locals.directUserId) {
+      throw new DirectError(400, 'invalid_recipient', 'choose another user with a valid uuid');
+    }
+    res.locals.blockedUserId = req.params.userId.toLowerCase();
+    next();
+  });
+  router.get(blockPath, async (_req, res) => {
+    res.json({ blocked: await isDirectBlocked(res.locals.directUserId, res.locals.blockedUserId) });
+  });
+  router.put(blockPath, async (req, res) => {
+    await recipientExists(res.locals.blockedUserId, req.header('authorization')!);
+    await setDirectBlock(res.locals.directUserId, res.locals.blockedUserId, true);
+    res.status(204).send();
+  });
+  router.delete(blockPath, async (_req, res) => {
+    await setDirectBlock(res.locals.directUserId, res.locals.blockedUserId, false);
+    res.status(204).send();
+  });
 
   const send = async (req: Request, res: Response, conversation?: DirectConversation) => {
     const userId = res.locals.directUserId as string;

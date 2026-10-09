@@ -7,6 +7,7 @@ import { bucketFor } from './bucket.js';
 import { decodeMessageCursor, InvalidCursorError, type HistoryDirection } from './history.js';
 import type { Message } from './messages.js';
 import type { ReactionGroup } from './reactions.js';
+import { isDirectBlocked } from './direct-blocks.js';
 
 const keyspace = config.cassandra.keyspace;
 const options = { prepare: true };
@@ -154,6 +155,11 @@ export const sendDirectMessage = async (input: {
   authorId: string; recipientId: string; content: string; clientMsgId: string;
 }) => {
   const { authorId, recipientId, content, clientMsgId } = input;
+  // Fail closed before idempotency, message or conversation writes. The
+  // recipient owns the block; a client cannot bypass this through another route.
+  if (await isDirectBlocked(recipientId, authorId)) {
+    throw new DirectError(403, 'direct_message_blocked', 'cannot send direct messages to this user');
+  }
   const conversationId = directConversationId(authorId, recipientId);
   const client = getCassandraClient();
   const newId = types.TimeUuid.now();
