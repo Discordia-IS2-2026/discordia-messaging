@@ -62,3 +62,52 @@ CREATE TABLE IF NOT EXISTS deleted_channels (
     deleted_at   timestamp,
     PRIMARY KEY (channel_id)
 );
+
+-- Private conversations and messages have separate tables from server channels.
+-- Pair identity is a deterministic UUID v5; participants never change.
+CREATE TABLE IF NOT EXISTS direct_conversations (
+    conversation_id uuid PRIMARY KEY,
+    first_user_id uuid,
+    second_user_id uuid,
+    created_at timestamp
+);
+
+-- Stable UUID order supports keyset pagination without ALLOW FILTERING.
+CREATE TABLE IF NOT EXISTS direct_conversations_by_user (
+    user_id uuid,
+    conversation_id uuid,
+    first_user_id uuid,
+    second_user_id uuid,
+    created_at timestamp,
+    PRIMARY KEY ((user_id), conversation_id)
+);
+
+CREATE TABLE IF NOT EXISTS direct_messages (
+    conversation_id uuid,
+    bucket int,
+    message_id timeuuid,
+    author_id uuid,
+    content text,
+    edited boolean,
+    deleted boolean,
+    PRIMARY KEY ((conversation_id, bucket), message_id)
+) WITH CLUSTERING ORDER BY (message_id DESC);
+
+-- No TTL: a retry remains idempotent even after 24 hours. The saved message ID
+-- and content also allow recovery after a partial failure between tables.
+CREATE TABLE IF NOT EXISTS direct_send_keys (
+    author_id uuid,
+    conversation_id uuid,
+    client_msg_id text,
+    message_id timeuuid,
+    content text,
+    persisted boolean,
+    PRIMARY KEY ((author_id, conversation_id), client_msg_id)
+);
+
+CREATE TABLE IF NOT EXISTS direct_reactions (
+    message_id timeuuid,
+    emoji text,
+    user_id uuid,
+    PRIMARY KEY ((message_id), emoji, user_id)
+);

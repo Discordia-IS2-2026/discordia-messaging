@@ -1,0 +1,275 @@
+import { createHash } from 'node:crypto';
+import { types } from 'cassandra-driver';
+
+import { config } from '../config/index.js';
+import { getCassandraClient } from '../infra/cassandra.js';
+import { bucketFor } from './bucket.js';
+import { decodeMessageCursor, InvalidCursorError, type HistoryDirection } from './history.js';
+import type { Message } from './messages.js';
+import type { ReactionGroup } from './reactions.js';
+
+const keyspace = config.cassandra.keyspace;
+const options = { prepare: true };
+const serialOptions = {
+  ...options,
+  consistency: types.consistencies.localQuorum,
+  serialConsistency: types.consistencies.localSerial,
+};
+
+export class DirectError extends Error {
+  constructor(public readonly status: number, public readonly code: string, message: string) {
+    super(message);
+  }
+}
+
+export interface DirectConversation {
+  conversationId: string;
+  participantIds: [string, string];
+  createdAt: string;
+}
+
+export type DirectMessage = Omit<Message, 'channelId'> & { conversationId: string };
+
+/** UUID v5: the same unordered pair always resolves to the same conversation. */
+export const directConversationId = (first: string, second: string): string => {
+  const namespace = Buffer.from('052cdf14750342be94d725bfef5a3f10', 'hex');
+  const pair = [first.toLowerCase(), second.toLowerCase()].sort().join(':');
+  const bytes = createHash('sha1').update(namespace).update(pair).digest().subarray(0, 16);
+  bytes[6] = (bytes[6]! & 0x0f) | 0x50;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  return new types.Uuid(bytes).toString();
+};
+
+const conversationFromRow = (row: types.Row): DirectConversation => ({
+  conversationId: (row.get('conversation_id') as types.Uuid).toString(),
+  participantIds: [
+    (row.get('first_user_id') as types.Uuid).toString(),
+    (row.get('second_user_id') as types.Uuid).toString(),
+  ],
+  createdAt: (row.get('created_at') as Date).toISOString(),
+});
+
+export const getDirectConversation = async (
+  conversationId: string, userId: string,
+): Promise<DirectConversation> => {
+  const row = (await getCassandraClient().execute(
+    `SELECT * FROM ${keyspace}.direct_conversations WHERE conversation_id = ?`,
+    [conversationId], options,
+  )).first();
+  if (!row) throw new DirectError(404, 'not_found', 'conversation not found');
+  const conversation = conversationFromRow(row);
+  if (!conversation.participantIds.includes(userId.toLowerCase())) {
+    throw new DirectError(403, 'forbidden', 'only participants may access this conversation');
+  }
+  return conversation;
+};
+
+export const listDirectConversations = async (userId: string, limit: number, cursor?: string) => {
+  const result = await getCassandraClient().execute(
+    `SELECT * FROM ${keyspace}.direct_conversations_by_user WHERE user_id = ?` +
+      (cursor ? ' AND conversation_id > ?' : '') + ' LIMIT ?',
+    cursor ? [userId, cursor, limit + 1] : [userId, limit + 1], options,
+  );
+  const items = result.rows.slice(0, limit).map(conversationFromRow);
+  return {
+    items,
+    nextCursor: result.rows.length > limit ? items.at(-1)!.conversationId : null,
+  };
+};
+
+const ensureConversation = async (authorId: string, recipientId: string, createdAt: Date) => {
+  const conversationId = directConversationId(authorId, recipientId);
+  const [first, second] = [authorId, recipientId].sort();
+  const client = getCassandraClient();
+  await client.execute(
+    `INSERT INTO ${keyspace}.direct_conversations
+      (conversation_id, first_user_id, second_user_id, created_at) VALUES (?, ?, ?, ?) IF NOT EXISTS`,
+    [conversationId, first, second, createdAt], serialOptions,
+  );
+  // A delayed retry can persist an older first message after a newer send.
+  await client.execute(
+    `UPDATE ${keyspace}.direct_conversations SET created_at = ?
+      WHERE conversation_id = ? IF created_at > ?`,
+    [createdAt, conversationId, createdAt], serialOptions,
+  );
+  const conversation = await getDirectConversation(conversationId, authorId);
+  // Repair both inbox projections on retries; no new participant can be added.
+  await Promise.all(conversation.participantIds.map((userId) => client.execute(
+    `INSERT INTO ${keyspace}.direct_conversations_by_user
+      (user_id, conversation_id, first_user_id, second_user_id, created_at) VALUES (?, ?, ?, ?, ?)`,
+    [userId, conversationId, ...conversation.participantIds, new Date(conversation.createdAt)], options,
+  )));
+  return conversation;
+};
+
+const toMessage = (row: types.Row, conversationId: string, reactionsCount = 0): DirectMessage => {
+  const messageId = (row.get('message_id') as types.TimeUuid).toString();
+  const deleted = row.get('deleted') as boolean;
+  return {
+    conversationId, messageId,
+    authorId: (row.get('author_id') as types.Uuid).toString(),
+    content: deleted ? '' : row.get('content') as string,
+    edited: row.get('edited') as boolean, deleted,
+    createdAt: types.TimeUuid.fromString(messageId).getDate().toISOString(),
+    reactionsCount: deleted ? 0 : reactionsCount,
+  };
+};
+
+const messageRow = async (conversationId: string, messageId: string): Promise<types.Row> => {
+  const bucket = bucketFor(types.TimeUuid.fromString(messageId).getDate());
+  const row = (await getCassandraClient().execute(
+    `SELECT * FROM ${keyspace}.direct_messages WHERE conversation_id = ? AND bucket = ? AND message_id = ?`,
+    [conversationId, bucket, messageId], options,
+  )).first();
+  if (!row) throw new DirectError(404, 'not_found', 'message not found in this conversation');
+  return row;
+};
+
+export const getDirectReactions = async (conversationId: string, messageId: string) => {
+  const row = await messageRow(conversationId, messageId);
+  if (row.get('deleted')) return { conversationId, reactions: [] as ReactionGroup[] };
+  const result = await getCassandraClient().execute(
+    `SELECT emoji, user_id FROM ${keyspace}.direct_reactions WHERE message_id = ?`, [messageId], options,
+  );
+  const groups = new Map<string, string[]>();
+  for (const reaction of result.rows) {
+    const emoji = reaction.get('emoji') as string;
+    const users = groups.get(emoji) ?? [];
+    users.push((reaction.get('user_id') as types.Uuid).toString());
+    groups.set(emoji, users);
+  }
+  return {
+    conversationId,
+    reactions: [...groups].map(([emoji, userIds]) => ({ emoji, userIds, count: userIds.length })),
+  };
+};
+
+export const getDirectMessage = async (conversationId: string, messageId: string) => {
+  const row = await messageRow(conversationId, messageId);
+  const { reactions } = await getDirectReactions(conversationId, messageId);
+  return toMessage(row, conversationId, reactions.reduce((total, group) => total + group.count, 0));
+};
+
+export const sendDirectMessage = async (input: {
+  authorId: string; recipientId: string; content: string; clientMsgId: string;
+}) => {
+  const { authorId, recipientId, content, clientMsgId } = input;
+  const conversationId = directConversationId(authorId, recipientId);
+  const client = getCassandraClient();
+  const newId = types.TimeUuid.now();
+  const claim = await client.execute(
+    `INSERT INTO ${keyspace}.direct_send_keys
+      (author_id, conversation_id, client_msg_id, message_id, content, persisted)
+      VALUES (?, ?, ?, ?, ?, false) IF NOT EXISTS`,
+    [authorId, conversationId, clientMsgId, newId, content], serialOptions,
+  );
+  const existing = claim.first();
+  const messageId = claim.wasApplied() ? newId.toString()
+    : (existing!.get('message_id') as types.TimeUuid).toString();
+  if (!claim.wasApplied() && existing!.get('content') !== content) {
+    throw new DirectError(409, 'idempotency_conflict', 'clientMsgId was already used with different content');
+  }
+  const wasReplayed = !claim.wasApplied() && existing!.get('persisted') === true;
+  const createdAt = types.TimeUuid.fromString(messageId).getDate();
+  if (!wasReplayed) {
+    // IF NOT EXISTS makes a concurrent replay or a partial-failure retry safe:
+    // it cannot overwrite a message that was already edited or deleted.
+    await client.execute(
+      `INSERT INTO ${keyspace}.direct_messages
+        (conversation_id, bucket, message_id, author_id, content, edited, deleted)
+        VALUES (?, ?, ?, ?, ?, false, false) IF NOT EXISTS`,
+      [conversationId, bucketFor(createdAt), messageId, authorId, content], serialOptions,
+    );
+  }
+  const conversation = await ensureConversation(authorId, recipientId, createdAt);
+  await client.execute(
+    `UPDATE ${keyspace}.direct_send_keys SET persisted = true
+      WHERE author_id = ? AND conversation_id = ? AND client_msg_id = ?`,
+    [authorId, conversationId, clientMsgId], options,
+  );
+  const message = { ...await getDirectMessage(conversationId, messageId), clientMsgId };
+  return { conversation, message, wasReplayed };
+};
+
+export const editDirectMessage = async (
+  conversationId: string, messageId: string, authorId: string, content: string,
+) => {
+  const row = await messageRow(conversationId, messageId);
+  if ((row.get('author_id') as types.Uuid).toString() !== authorId) {
+    throw new DirectError(403, 'forbidden', 'only the author may edit this message');
+  }
+  if (row.get('deleted')) throw new DirectError(404, 'not_found', 'message was deleted');
+  const result = await getCassandraClient().execute(
+    `UPDATE ${keyspace}.direct_messages SET content = ?, edited = true
+      WHERE conversation_id = ? AND bucket = ? AND message_id = ? IF deleted = false`,
+    [content, conversationId, bucketFor(types.TimeUuid.fromString(messageId).getDate()), messageId], serialOptions,
+  );
+  if (!result.wasApplied()) throw new DirectError(404, 'not_found', 'message was deleted');
+  return getDirectMessage(conversationId, messageId);
+};
+
+export const deleteDirectMessage = async (conversationId: string, messageId: string, authorId: string) => {
+  const row = await messageRow(conversationId, messageId);
+  if ((row.get('author_id') as types.Uuid).toString() !== authorId) {
+    throw new DirectError(403, 'forbidden', 'only the author may delete this message');
+  }
+  await getCassandraClient().execute(
+    `UPDATE ${keyspace}.direct_messages SET deleted = true
+      WHERE conversation_id = ? AND bucket = ? AND message_id = ? IF EXISTS`,
+    [conversationId, bucketFor(types.TimeUuid.fromString(messageId).getDate()), messageId], serialOptions,
+  );
+  return { ...toMessage(row, conversationId), content: '', deleted: true, reactionsCount: 0 };
+};
+
+export const changeDirectReaction = async (
+  conversationId: string, messageId: string, userId: string, emoji: string, add: boolean,
+) => {
+  const row = await messageRow(conversationId, messageId);
+  if (row.get('deleted')) throw new DirectError(404, 'not_found', 'message was deleted');
+  const result = await getCassandraClient().execute(
+    add
+      ? `INSERT INTO ${keyspace}.direct_reactions (message_id, emoji, user_id) VALUES (?, ?, ?) IF NOT EXISTS`
+      : `DELETE FROM ${keyspace}.direct_reactions WHERE message_id = ? AND emoji = ? AND user_id = ? IF EXISTS`,
+    [messageId, emoji, userId], serialOptions,
+  );
+  return result.wasApplied();
+};
+
+export const getDirectHistory = async (input: {
+  conversation: DirectConversation; cursor?: string; direction: HistoryDirection; limit: number;
+}) => {
+  const { conversation, cursor, direction, limit } = input;
+  const decoded = cursor ? decodeMessageCursor(cursor) : null;
+  if (direction === 'after' && !decoded) throw new InvalidCursorError('direction=after requires a cursor');
+  const now = new Date();
+  let date = decoded
+    ? types.TimeUuid.fromString(decoded.messageId).getDate()
+    : now;
+  // Walk actual calendar months, rather than subtracting from YYYYMM.
+  date = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1));
+  const firstBucket = bucketFor(new Date(conversation.createdAt));
+  const lastBucket = bucketFor(now);
+  const rows: types.Row[] = [];
+  let bound = decoded?.messageId;
+  while (rows.length < limit && bucketFor(date) >= firstBucket && bucketFor(date) <= lastBucket) {
+    const params: (string | number)[] = [conversation.conversationId, bucketFor(date)];
+    if (bound) params.push(bound);
+    params.push(limit - rows.length);
+    const result = await getCassandraClient().execute(
+      `SELECT * FROM ${keyspace}.direct_messages WHERE conversation_id = ? AND bucket = ?` +
+        (bound ? ` AND message_id ${direction === 'before' ? '<' : '>'} ?` : '') +
+        ` ORDER BY message_id ${direction === 'before' ? 'DESC' : 'ASC'} LIMIT ?`, params, options,
+    );
+    rows.push(...result.rows);
+    date.setUTCMonth(date.getUTCMonth() + (direction === 'before' ? -1 : 1));
+    bound = undefined;
+  }
+  if (direction === 'before') rows.reverse();
+  const items = await Promise.all(rows.map(async (row) => {
+    const messageId = (row.get('message_id') as types.TimeUuid).toString();
+    const { reactions } = await getDirectReactions(conversation.conversationId, messageId);
+    return toMessage(row, conversation.conversationId, reactions.reduce((sum, group) => sum + group.count, 0));
+  }));
+  const boundary = direction === 'before' ? items[0] : items.at(-1);
+  return { items, nextCursor: items.length === limit ? boundary!.messageId : null, prevCursor: null };
+};

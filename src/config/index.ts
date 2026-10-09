@@ -24,6 +24,7 @@ export interface AppConfig {
   };
   /** URL base de discordia-servers para check-membership. undefined si no está seteada. */
   serversServiceUrl: string | undefined;
+  usersServiceUrl: string;
   skipMembershipCheck: boolean;
   /** Mismo secreto compartido con discordia-gateway y discordia-users, para
    * verificar el access_token que el cliente manda en el handshake del socket. */
@@ -74,6 +75,7 @@ export const config: AppConfig = {
     url: process.env.REDIS_URL ?? 'redis://localhost:6379',
   },
   serversServiceUrl: process.env.SERVERS_SERVICE_URL,
+  usersServiceUrl: process.env.USERS_SERVICE_URL ?? 'http://localhost:8000',
   skipMembershipCheck: boolFromEnv('SKIP_MEMBERSHIP_CHECK', false),
   jwtSecret:
     process.env.JWT_SECRET ??
