@@ -30,6 +30,9 @@ o quita únicamente sus propias reacciones.
 | PUT | `/direct-conversations/:conversationId/messages/:messageId/reactions/:emoji` | Agregar mi reacción |
 | DELETE | `/direct-conversations/:conversationId/messages/:messageId/reactions/:emoji` | Quitar mi reacción |
 | GET | `/direct-conversations/:conversationId/messages/:messageId/reactions` | Reacciones agrupadas con usuarios y conteos |
+| PUT | `/direct-messages/blocks/:userId` | Bloquear los MD de ese usuario; 204, idempotente |
+| DELETE | `/direct-messages/blocks/:userId` | Quitar mi bloqueo; 204, idempotente |
+| GET | `/direct-messages/blocks/:userId` | Consultar mi bloqueo: `{ "blocked": true o false }` |
 
 Primer envío:
 
@@ -46,6 +49,15 @@ El destinatario se obtiene de sus participantes; ningún campo adicional cambia
 los participantes. No se admite enviarse mensajes a uno mismo. Messaging consulta
 `GET /users?ids=<recipientId>` directamente a Users con el token del solicitante;
 no crea mensajes para usuarios inexistentes y devuelve 503 si no puede validarlos.
+
+El dueño de un bloqueo se obtiene exclusivamente del JWT. Si B bloquea a A,
+los envíos A → B por cualquiera de las dos rutas devuelven 403
+`direct_message_blocked`, sin guardar mensaje, conversación, índices ni clave de
+idempotencia y sin publicar eventos. El bloqueo se comprueba en la capa de datos,
+antes de escribir; si no puede consultarse Cassandra, se rechaza el envío.
+El bloqueo de MD es direccional: no modifica conversaciones anteriores ni mensajes
+de canales. La API permite bloquear, consultar y desbloquear, incluso antes de
+existir una conversación; su interfaz en Web/Mobile queda para otra etapa.
 
 Respuesta de envío (201 nuevo; 200 reintento ya completado):
 
@@ -102,16 +114,43 @@ Nueva variable de Messaging: `USERS_SERVICE_URL=http://localhost:8000` para ejec
 local; Docker Compose configura `http://users:8000`. Se conservan JWT_SECRET,
 Cassandra y Redis existentes. No se modifican archivos `.env` reales.
 
-Web tiene una pantalla privada con entrega en vivo. Bloqueos, estados de lectura,
-contadores de no leídos y la pantalla Mobile quedan como etapas posteriores.
+Web y Mobile tienen pantallas privadas con entrega en vivo. Los bloqueos de MD
+se aplican en backend. La interfaz de bloqueo, los estados de lectura y los
+contadores de no leídos quedan como etapas posteriores.
 
 ## Eventos privados
 
 Messaging publica en el exchange existente `discordia.messaging` (topic):
 
-- `direct.message.created`, `direct.message.updated`, `direct.message.deleted`:
+- `dm.created`: único evento de creación de MD, compartido por Notifications
+  y el consumidor de chat, con routing key exacta `dm.created`:
+
+  ```json
+  {
+    "eventId": "uuid",
+    "type": "dm.created",
+    "conversationId": "uuid",
+    "messageId": "timeuuid",
+    "senderId": "uuid",
+    "recipientId": "uuid",
+    "createdAt": "ISO"
+  }
+  ```
+
+  Se publica después de persistir un mensaje nuevo y sus dos índices de inbox.
+  `senderId` es el autor autenticado; `recipientId` proviene de los participantes
+  de la conversación. `createdAt` es la fecha del mensaje, no la de publicación.
+  No incluye `content`, el objeto `message`, el nombre del usuario ni datos de
+  canal. Notifications debe enlazar su propia cola a `dm.created`; puede resolver
+  `senderId` para mostrar «Nuevo mensaje de X». Estar desconectado no impide
+  entregar: el mensaje queda disponible en el historial del destinatario.
+  Un bloqueo, error de persistencia, reintento (incluido uno simultáneo), edición,
+  borrado o reacción no genera este evento. La inserción condicional del mensaje
+  determina qué petición puede publicar, evitando duplicados entre reintentos
+  concurrentes.
+- `dm.updated`, `dm.deleted`:
   `{ eventId, type, conversation, message }`, con el mensaje completo y sus flags.
-- `direct.reaction.added`, `direct.reaction.removed`:
+- `dm.reaction.added`, `dm.reaction.removed`:
   `{ eventId, type, conversation, messageId, userId, emoji, reactions }`, con el
   estado agrupado completo de las reacciones.
 
@@ -120,13 +159,35 @@ el cliente no puede elegir destinatarios del evento. Reintentos de envío y
 reacciones sin cambios no publican un evento nuevo. Los eventos no usan los
 routing keys de canales.
 
+`dm.created` está separado de `message.created` (canales). Ya no se publica
+`direct.message.created` en RabbitMQ: un envío nuevo publica solamente
+en `dm.created`. Notifications y el chat deben usar colas diferentes enlazadas a
+esa misma routing key; cada consumidor recibe una copia, sin competir por ella.
+
 La cola durable `discordia-messaging.ws-fanout` consume esos routing keys,
-deduplica por `eventId` y emite en Socket.IO, namespace `/direct`, a las rooms
+incluido `dm.created`. Para ese evento consulta el mensaje y la conversación en
+Cassandra, valida autor y destinatario contra los datos guardados y recupera el
+texto únicamente para el chat. No publica otro evento Rabbit. Usa el mismo nombre
+Socket.IO `dm.created` con `{ eventId, type, conversation, message }`, para que
+Web/Mobile reciban sus snapshots completos. Los cinco nombres (`dm.created`,
+`dm.updated`, `dm.deleted`, `dm.reaction.added`, `dm.reaction.removed`) coinciden
+en RabbitMQ y Socket.IO; el core compartido escucha esos nombres. Un fallo temporal
+de Cassandra reencola el evento antes de reclamar su `eventId`; referencias
+inválidas se descartan. La inicialización elimina todos los bindings durables
+anteriores `direct.message.*` y `direct.reaction.*`, aunque permite procesar
+entregas antiguas ya encoladas convirtiendo su tipo al nombre nuevo `dm.*`.
+El consumidor deduplica por `eventId` y emite en Socket.IO, namespace `/direct`, a las rooms
 `user:<participantId>`. El adapter Redis mantiene el fanout entre instancias.
 Cada socket privado verifica JWT access HS256 y revocación, y se une solo a la
 room de su identidad; ni query params ni `auth.userId` pueden cambiarla. No
 requiere channelId ni pertenencia a un servidor. Las rooms están aisladas de
 las de canales por el namespace.
+
+Para desplegar el cambio de nombres hay que actualizar Messaging y Web, y
+reconstruir e instalar Mobile con el core actualizado. Un APK o una pestaña con
+la versión anterior sigue escuchando `direct.*` y no recibe los nuevos nombres.
+No se cambian los endpoints REST, el namespace `/direct`, las variables ni los
+eventos de mensajes de canal.
 
 Web conecta `io('/direct', { auth: { token }, query: { token },
 transports: ['websocket'] })` usando la ruta existente `/socket.io` de Gateway;
@@ -142,6 +203,11 @@ No se ofrece garantía de notificación en vivo durante esa caída. El historial
 durable se reconcilia por REST al conectar, reconectar o regresar a la pestaña,
 incluidas ediciones, borrados y reacciones. No hay polling periódico ni botones
 de actualización; los botones de reintento solo aparecen ante errores.
+
+También puede faltar la notificación tras un fallo entre la escritura del mensaje
+y sus índices: el reintento repara los datos, pero no anuncia otra vez un mensaje
+que ya existía. Garantizar publicación ante esos fallos requiere un outbox; esta
+etapa conserva la política best effort existente.
 
 ## Prueba manual con dos usuarios y un tercero
 
@@ -166,6 +232,12 @@ mediante el login habitual y usar Postman/Insomnia contra Gateway, con Bearer to
 8. A borra su mensaje: 204. Ambos ven un mensaje borrado con contenido vacío.
 9. Crea otra conversación y usa su ID para editar el primer mensaje: 404, sin cambios.
 10. Sin token, token vencido o refresh token: 401.
+11. Notifications enlaza una cola propia al exchange `discordia.messaging` con
+    binding `dm.created`. Un envío nuevo publica el JSON anterior sin texto;
+    reintentar, editar, borrar y reaccionar no publica en esa cola.
+12. B hace `PUT /direct-messages/blocks/<id de A>` con su token. A intenta enviar
+    a B por ambas rutas: 403 y ningún mensaje/evento nuevo. B consulta su bloqueo
+    con GET; lo elimina con DELETE y A vuelve a enviar: 201 y `dm.created`.
 
 Los tests automatizados de esta etapa usan doubles de Cassandra/Users/Redis y
 verifican el ruteo real HTTP de Gateway. La prueba manual valida el stack completo.

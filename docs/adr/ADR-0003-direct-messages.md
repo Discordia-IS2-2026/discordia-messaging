@@ -1,6 +1,6 @@
 # ADR 0003: persistencia y tiempo real de mensajes directos
 
-Estado: REST y tiempo real Web implementados.
+Estado: REST, tiempo real Web/Mobile, evento de notificación y bloqueos de MD en backend implementados.
 
 Messaging conserva conversaciones y mensajes privados en Cassandra. Se mantienen
 las decisiones de orden por timeuuid, particiones mensuales y soft delete de ADR
@@ -39,7 +39,7 @@ directas a su puerto no puedan suplantar autores mediante x-user-id. Users verif
 que exista el destinatario. La consulta interna usa REST directo, sin Gateway.
 
 El tiempo real privado usa el recorrido existente de Messaging: eventos RabbitMQ
-con routing keys `direct.*`, consumo deduplicado y fanout Socket.IO con adapter
+con routing keys `dm.*`, consumo deduplicado y fanout Socket.IO con adapter
 Redis. Se separa el namespace `/direct` y sus rooms por usuario para no mezclar
 permisos de canales con los de conversaciones. La conexión pertenece al usuario
 autenticado, por lo que un primer mensaje puede crear una conversación visible
@@ -49,5 +49,38 @@ La publicación es best effort como en canales, sin outbox transaccional; la
 persistencia no se revierte si Rabbit falla. REST recupera el historial al
 reconectar o volver a la pestaña. La pantalla Web escucha una sola conexión por
 usuario/pestaña, preserva eventos recibidos durante snapshots y no hace polling.
-Bloqueos, lectura y la pantalla Mobile se incorporarán por etapas. No se
-reutilizan las subscriptions de servidores para conversaciones privadas.
+Lectura e interfaz de bloqueo se incorporarán por etapas. No se reutilizan las
+subscriptions de servidores para conversaciones privadas.
+
+`dm.created` es el único evento de creación de MD en `discordia.messaging`,
+compartido por Notifications y el consumidor de chat en colas independientes:
+contiene únicamente eventId, type, conversationId, messageId, senderId, recipientId
+y createdAt. No reutiliza `message.created` ni lleva texto. Se publica después
+de persistir el mensaje y ambos índices, solo desde la petición que logró la
+inserción condicional de un mensaje nuevo; editar, borrar o reintentar no notifica.
+El consumidor de chat obtiene el snapshot desde Cassandra, valida los dos
+participantes y el autor, y emite `dm.created` por Socket.IO para Web/Mobile.
+Los cinco nombres coinciden entre RabbitMQ, Socket.IO y el core compartido:
+`dm.created`, `dm.updated`, `dm.deleted`, `dm.reaction.added`, `dm.reaction.removed`.
+No publica otro evento RabbitMQ. Los fallos
+transitorios de lectura se reencolan antes de deduplicar el ID; los datos
+inconsistentes se descartan. Se eliminan todos los bindings anteriores `direct.*`
+al iniciar, permitiendo consumir entregas antiguas pendientes y normalizar sus
+nombres durante la transición. Se deben desplegar Messaging y Web y reconstruir
+Mobile con esta versión del core; los clientes anteriores escuchan otros nombres.
+Ediciones, borrados y reacciones conservan sus payloads completos.
+
+`direct_blocks` almacena los bloqueos de MD por `(blocker_id, blocked_id)` sin TTL.
+Messaging es dueño de esta política de entrega de MD, no de un bloqueo global de
+cuentas ni de mensajes de canal. La identidad del dueño proviene del JWT en los
+endpoints `/direct-messages/blocks/:userId`. Antes de escribir, todo envío consulta
+si el destinatario bloqueó al autor; rechaza con 403 sin mensajes ni eventos.
+Las lecturas/escrituras usan local quorum: un bloqueo terminado se observa en
+envíos posteriores. No se promete una transacción entre bloquear y un envío que
+ya había iniciado su comprobación. Si la comprobación falla, no se entrega.
+
+La tabla es aditiva en `db/schema.cql`; hay que volver a aplicar la migración
+antes de desplegar esta versión. No requiere variables ni rutas nuevas de Gateway
+o cambios en Infra: el migrador existente monta este schema. La publicación sigue
+siendo best effort, sin garantía de recuperación de eventos tras un fallo parcial
+de Cassandra o RabbitMQ; un outbox sería una etapa independiente.
