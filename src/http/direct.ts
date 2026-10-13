@@ -88,7 +88,11 @@ export const createDirectRouter = (): Router => {
     next();
   });
   router.get(blockPath, async (_req, res) => {
-    res.json({ blocked: await isDirectBlocked(res.locals.directUserId, res.locals.blockedUserId) });
+    const [blocked, blockedByRecipient] = await Promise.all([
+      isDirectBlocked(res.locals.directUserId, res.locals.blockedUserId),
+      isDirectBlocked(res.locals.blockedUserId, res.locals.directUserId),
+    ]);
+    res.json({ blocked, canSend: !blocked && !blockedByRecipient });
   });
   router.put(blockPath, async (req, res) => {
     await recipientExists(res.locals.blockedUserId, req.header('authorization')!);

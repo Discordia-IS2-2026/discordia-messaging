@@ -146,11 +146,22 @@ describe('authenticated direct-message blocks', () => {
       .send({ blockerId: C })).status).toBe(204);
     expect(mocks.setBlock).toHaveBeenCalledWith(A, B, true);
     mocks.directBlocked.mockResolvedValue(true);
-    expect((await request(app).get(blockPath).set('authorization', token())).body).toEqual({ blocked: true });
+    expect((await request(app).get(blockPath).set('authorization', token())).body).toEqual({ blocked: true, canSend: false });
     expect(mocks.directBlocked).toHaveBeenCalledWith(A, B);
     expect((await request(app).delete(blockPath).set('authorization', token())).status).toBe(204);
     expect(mocks.setBlock).toHaveBeenLastCalledWith(A, B, false);
     expect(mocks.publishEvent).not.toHaveBeenCalled();
+  });
+  it.each([
+    [false, false, true],
+    [true, false, false],
+    [false, true, false],
+    [true, true, false],
+  ])('reports own block %s and send availability when recipient block is %s', async (ownBlock, recipientBlock, canSend) => {
+    mocks.directBlocked.mockImplementation(async (blockerId: string) => blockerId === A ? ownBlock : recipientBlock);
+    expect((await request(app).get(blockPath).set('authorization', token())).body).toEqual({ blocked: ownBlock, canSend });
+    expect(mocks.directBlocked).toHaveBeenCalledWith(A, B);
+    expect(mocks.directBlocked).toHaveBeenCalledWith(B, A);
   });
   it.each(['get', 'put', 'delete'] as const)('rejects unauthenticated %s requests', async (method) => {
     expect((await request(app)[method](blockPath)).status).toBe(401);
