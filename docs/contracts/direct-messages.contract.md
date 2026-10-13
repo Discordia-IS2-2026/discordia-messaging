@@ -32,7 +32,7 @@ o quita únicamente sus propias reacciones.
 | GET | `/direct-conversations/:conversationId/messages/:messageId/reactions` | Reacciones agrupadas con usuarios y conteos |
 | PUT | `/direct-messages/blocks/:userId` | Bloquear los MD de ese usuario; 204, idempotente |
 | DELETE | `/direct-messages/blocks/:userId` | Quitar mi bloqueo; 204, idempotente |
-| GET | `/direct-messages/blocks/:userId` | Consultar mi bloqueo: `{ "blocked": true o false }` |
+| GET | `/direct-messages/blocks/:userId` | Consultar mi bloqueo y disponibilidad de envío: `{ "blocked": boolean, "canSend": boolean }` |
 
 Primer envío:
 
@@ -51,13 +51,15 @@ los participantes. No se admite enviarse mensajes a uno mismo. Messaging consult
 no crea mensajes para usuarios inexistentes y devuelve 503 si no puede validarlos.
 
 El dueño de un bloqueo se obtiene exclusivamente del JWT. Si B bloquea a A,
-los envíos A → B por cualquiera de las dos rutas devuelven 403
+los envíos A → B y B → A por cualquiera de las dos rutas devuelven 403
 `direct_message_blocked`, sin guardar mensaje, conversación, índices ni clave de
 idempotencia y sin publicar eventos. El bloqueo se comprueba en la capa de datos,
 antes de escribir; si no puede consultarse Cassandra, se rechaza el envío.
-El bloqueo de MD es direccional: no modifica conversaciones anteriores ni mensajes
-de canales. La API permite bloquear, consultar y desbloquear, incluso antes de
-existir una conversación; su interfaz en Web/Mobile queda para otra etapa.
+Cada bloqueo tiene un dueño, pero impide nuevos envíos en ambos sentidos. No modifica
+el historial ni mensajes de canales. `blocked` indica exclusivamente mi bloqueo;
+`canSend` es falso si cualquiera de los dos participantes tiene un bloqueo activo.
+Desbloquear quita solo mi bloqueo; si el otro participante también me bloqueó,
+el envío sigue deshabilitado. La API funciona incluso antes de existir una conversación.
 
 Respuesta de envío (201 nuevo; 200 reintento ya completado):
 
@@ -115,8 +117,11 @@ local; Docker Compose configura `http://users:8000`. Se conservan JWT_SECRET,
 Cassandra y Redis existentes. No se modifican archivos `.env` reales.
 
 Web y Mobile tienen pantallas privadas con entrega en vivo. Los bloqueos de MD
-se aplican en backend. La interfaz de bloqueo, los estados de lectura y los
-contadores de no leídos quedan como etapas posteriores.
+se aplican en backend. Web y Mobile muestran avisos de bloqueo, conservan el historial y
+deshabilitan el envío; bloquear y desbloquear requieren confirmación. Los estados
+de lectura, los contadores de no leídos y las llamadas privadas quedan como etapas
+posteriores. Los clientes consultan `{ blocked, canSend }` sin eventos
+de bloqueo ni polling periódico.
 
 ## Eventos privados
 
@@ -236,8 +241,10 @@ mediante el login habitual y usar Postman/Insomnia contra Gateway, con Bearer to
     binding `dm.created`. Un envío nuevo publica el JSON anterior sin texto;
     reintentar, editar, borrar y reaccionar no publica en esa cola.
 12. B hace `PUT /direct-messages/blocks/<id de A>` con su token. A intenta enviar
-    a B por ambas rutas: 403 y ningún mensaje/evento nuevo. B consulta su bloqueo
-    con GET; lo elimina con DELETE y A vuelve a enviar: 201 y `dm.created`.
+    a B y B intenta enviar a A por ambas rutas: 403 y ningún mensaje/evento nuevo.
+    GET de B devuelve `blocked: true, canSend: false`; GET de A devuelve
+    `blocked: false, canSend: false`. B elimina su bloqueo con DELETE y ambos
+    pueden volver a enviar, si no hay otro bloqueo activo: 201 y `dm.created`.
 
 Los tests automatizados de esta etapa usan doubles de Cassandra/Users/Redis y
 verifican el ruteo real HTTP de Gateway. La prueba manual valida el stack completo.

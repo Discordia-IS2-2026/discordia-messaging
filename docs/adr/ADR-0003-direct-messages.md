@@ -74,7 +74,9 @@ Ediciones, borrados y reacciones conservan sus payloads completos.
 Messaging es dueño de esta política de entrega de MD, no de un bloqueo global de
 cuentas ni de mensajes de canal. La identidad del dueño proviene del JWT en los
 endpoints `/direct-messages/blocks/:userId`. Antes de escribir, todo envío consulta
-si el destinatario bloqueó al autor; rechaza con 403 sin mensajes ni eventos.
+ambas direcciones del bloqueo; rechaza con 403 sin mensajes ni eventos si cualquiera
+está activa. GET devuelve mi bloqueo (`blocked`) y la disponibilidad de envío
+(`canSend`). Cada usuario puede quitar solo su propio bloqueo.
 Las lecturas/escrituras usan local quorum: un bloqueo terminado se observa en
 envíos posteriores. No se promete una transacción entre bloquear y un envío que
 ya había iniciado su comprobación. Si la comprobación falla, no se entrega.
