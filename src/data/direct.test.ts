@@ -161,9 +161,9 @@ describe('DM delivery and recipient blocks', () => {
     expect((await send('2')).conversation.conversationId).toBe(first.conversation.conversationId);
     expect(state.messages.size).toBe(2);
   });
-  it('checks the recipient block in the correct direction, independently of other pairs', async () => {
+  it('prevents sends in both directions without affecting other pairs', async () => {
     await setDirectBlock(B, A, true);
-    expect((await send('1', 'respuesta', B, A)).wasCreated).toBe(true);
+    await expect(send('1', 'respuesta', B, A)).rejects.toMatchObject({ status: 403 });
     expect((await send('1', 'otro destinatario', A, C)).wasCreated).toBe(true);
     await expect(send('2')).rejects.toMatchObject({ status: 403 });
   });
@@ -172,6 +172,17 @@ describe('DM delivery and recipient blocks', () => {
     await expect(send()).rejects.toThrow('block lookup unavailable');
     expect(state.messages.size).toBe(0);
     expect(state.keys.size).toBe(0);
+  });
+  it('requires both owners to remove their own blocks before sending again', async () => {
+    await setDirectBlock(A, B, true);
+    await setDirectBlock(B, A, true);
+    await setDirectBlock(A, B, false);
+    await expect(send()).rejects.toMatchObject({ status: 403 });
+    expect(state.messages.size).toBe(0);
+    expect(state.conversations.size).toBe(0);
+    expect(state.keys.size).toBe(0);
+    await setDirectBlock(B, A, false);
+    expect((await send()).wasCreated).toBe(true);
   });
   it('only one concurrent request can claim a new message for notification', async () => {
     const results = await Promise.all([send(), send()]);

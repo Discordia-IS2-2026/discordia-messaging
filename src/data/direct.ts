@@ -155,9 +155,13 @@ export const sendDirectMessage = async (input: {
   authorId: string; recipientId: string; content: string; clientMsgId: string;
 }) => {
   const { authorId, recipientId, content, clientMsgId } = input;
-  // Fail closed before idempotency, message or conversation writes. The
-  // recipient owns the block; a client cannot bypass this through another route.
-  if (await isDirectBlocked(recipientId, authorId)) {
+  // A block in either direction prevents new sends, before any writes.
+  // Each participant can remove only the block they own.
+  const blocks = await Promise.all([
+    isDirectBlocked(recipientId, authorId),
+    isDirectBlocked(authorId, recipientId),
+  ]);
+  if (blocks.some(Boolean)) {
     throw new DirectError(403, 'direct_message_blocked', 'cannot send direct messages to this user');
   }
   const conversationId = directConversationId(authorId, recipientId);
