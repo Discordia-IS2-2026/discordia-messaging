@@ -27,6 +27,7 @@
   "deleted": false,
   "createdAt": "2026-09-12T15:04:05Z",
   "reactionsCount": 0,          // agregado para UI; se calcula server-side
+  "mentions": ["uuid"],         // ids de usuarios mencionados, validados server-side
   "clientMsgId": "uuid"         // se devuelve para dedupe del reintento
 }
 ```
@@ -35,6 +36,26 @@ Reglas:
 - Un mensaje con `deleted=true` se entrega delgado: `authorId`, `edited`, `deleted=true`, `content=''`, `reactionsCount=0` y su `createdAt`. Es soft delete: preserva orden y paginación.
 - No se retornan campos internos (nunca `bucket` en la respuesta del body a los clientes, solo dentro del cursor).
 - `content` válido: 1 a 2000 caracteres; vacío solo si el mensaje viene marcado `deleted` (los adjuntos son historia optativa de otro checkpoint).
+- `mentions` es la lista de ids de usuarios mencionados **validados contra los miembros reales del servidor** (ver [Menciones](#menciones)). Es `[]` cuando no hay menciones válidas. No incluye al autor por auto-mención.
+
+## Menciones
+
+El `content` es texto plano sin markup (nunca HTML). Una mención es un token con la forma `@` + `<...>`:
+
+| Mención | Token en `content` | Estado |
+| --- | --- | --- |
+| A un usuario | `<@userId>` | Implementada (CA1) |
+| A un rol | `<@&roleId>` | Reservado (épico de roles) |
+| A todo el servidor | `@everyone` | Reservado (épico de roles/permisos) |
+
+Reglas:
+
+- Se referencia al usuario por `userId` (no por nombre): `discordia-users` no expone un username único.
+- **El cliente nunca decide a quién se menciona.** Al enviar, el server extrae los `<@userId>` del `content` y los valida contra los miembros reales del servidor de dueño del canal. Los ids que no son miembros (o no existen) **no** entran en `mentions`: quedan como texto y no notifican.
+- `content` se guarda tal cual (con el token); el resultado validado viaja aparte en `Message.mentions` y en el evento `message.created`.
+- La auto-mención no se incluye en `mentions` (el autor no se notifica a sí mismo).
+- Los tokens reservados (`<@&roleId>`, `@everyone`) **todavía no se resuelven**: se entregan como texto y no generan notificación. El parser no debe romperse con ellos.
+- **Fail-soft:** si la validación no se puede completar (p. ej. `discordia-servers` caído o timeout), el mensaje se persiste igual con `mentions: []`. Un fallo de validación nunca tumba el envío.
 
 ## Endpoints REST
 
@@ -87,6 +108,7 @@ POST /channels/{channelId}/messages
 
 - `201` → Message completo. Si el `client_msg_id` ya fue procesado → `200` con el Message original (idempotente, sin duplicar).
 - `400` content inválido (vacío, > 2000 chars). `403` sin permiso de enviar en el canal.
+- El cliente **no** manda `mentions`: el server las deriva del `content` y las valida (ver [Menciones](#menciones)).
 
 ### Editar mensaje (US 44 — E)
 
@@ -132,6 +154,7 @@ Exchange `discordia.messaging` (topic), mensajes en JSON con `eventId` para idem
   "channelId": "uuid", "bucket": 202609, "messageId": "timeuuid",
   "authorId": "uuid", "content": "texto", "edited": false, "deleted": false,
   "createdAt": "...", "clientMsgId": "uuid",
+  "mentions": ["uuid"],   // ids de usuarios mencionados, validados server-side
   "serverId": "uuid"   // opcional: ver abajo
 }
 ```
@@ -162,3 +185,17 @@ Al conectar el WebSocket, el server primero valida contra el endpoint de `discor
 
 - Esta validación aplica a la conexión (read de canales + envío). La autorización de mensajes con duplicidades (reenvío por reintento) se resuelve por `client_msg_id` en el server, no en el contrato WS.
 - El contrato exacto del endpoint lo pinnea D en `discordia-docs`; acá solo se referencia su uso.
+
+## Integración con la validación de menciones (CA1)
+
+Para validar las menciones del `content`, el server llama a `discordia-servers`:
+
+```
+GET /internal/servers/{serverId}/mentions?userIds={csv}
+→ 200 { "userIds": ["uuid", ...] }   // solo los ids que son miembros del servidor
+```
+
+- `serverId` sale del mismo chequeo de membresía que ya hace el handler de envío (`check-membership`, arriba), así que no se agrega una llamada extra para obtenerlo.
+- Es un endpoint **interno** (sin identidad de usuario). Devuelve intersección: ids pedidos que son miembros reales. Un id inexistente o no-miembro se filtra.
+- Es el punto de extensión para roles/`@everyone`: cuando exista el épico de roles, este endpoint expandirá `<@&roleId>` y `@everyone` al conjunto de usuarios notificados.
+- **Fail-soft:** si el endpoint no responde (error/timeout), el envío sigue con `mentions: []`.
