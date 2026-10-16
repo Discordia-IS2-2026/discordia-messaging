@@ -101,6 +101,18 @@ export const getRabbitMQChannel = (): Channel => {
   return channel;
 };
 
+/**
+ * Round trip real contra el broker (abre y cierra un channel). Lo usa /readyz:
+ * falla si initRabbitMQ() no corrió o si la conexión se cerró después.
+ */
+export const pingRabbitMQ = async (): Promise<void> => {
+  if (!channelModel || !channel) {
+    throw new Error('RabbitMQ is not connected');
+  }
+  const probe = await channelModel.createChannel();
+  await probe.close();
+};
+
 export const closeRabbitMQ = async (): Promise<void> => {
   try {
     await channel?.close();
