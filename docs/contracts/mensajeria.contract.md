@@ -33,7 +33,7 @@
 ```
 
 Reglas:
-- Un mensaje con `deleted=true` se entrega delgado: `authorId`, `edited`, `deleted=true`, `content=''`, `reactionsCount=0` y su `createdAt`. Es soft delete: preserva orden y paginación.
+- Un mensaje con `deleted=true` se entrega delgado: `authorId`, `edited`, `deleted=true`, `content=''`, `mentions=[]`, `reactionsCount=0` y su `createdAt`. Es soft delete: preserva orden y paginación.
 - No se retornan campos internos (nunca `bucket` en la respuesta del body a los clientes, solo dentro del cursor).
 - `content` válido: 1 a 2000 caracteres; vacío solo si el mensaje viene marcado `deleted` (los adjuntos son historia optativa de otro checkpoint).
 - `mentions` es la lista de ids de usuarios mencionados **validados contra los miembros reales del servidor** (ver [Menciones](#menciones)). Es `[]` cuando no hay menciones válidas. No incluye al autor por auto-mención.
@@ -162,6 +162,8 @@ Exchange `discordia.messaging` (topic), mensajes en JSON con `eventId` para idem
 - `message.created` — nuevo mensaje persistido.
 - `message.updated` — edit (`content`, `edited=true`). Mismos campos que `message.created`, sin `clientMsgId`.
 - `message.deleted` — soft delete (`deleted=true`). Mismos campos que `message.updated`.
+
+`mentions` viaja **solo en `message.created`**: editar o eliminar un mensaje no recalcula las menciones ni re-notifica (fuera de alcance, ver ADR-0002).
 
 **`serverId` (opcional) en `message.created`, `message.updated` y `message.deleted`:** servidor dueño del canal. Sale del chequeo de membresía que el handler ya hace contra `discordia-servers` (`check-membership`, ver abajo); no se hace ninguna llamada extra para obtenerlo. El campo **no está presente** (no viene `null`) cuando servers no lo devuelve o no es un UUID válido (un servers sin actualizar), o con `SKIP_MEMBERSHIP_CHECK=true`. Los consumidores tienen que tolerar su ausencia.
 

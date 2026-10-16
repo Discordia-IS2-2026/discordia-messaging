@@ -15,6 +15,8 @@ export interface Message {
   channelId: string;
   authorId: string;
   content: string;
+  /** Ids de usuarios mencionados, ya validados contra los miembros del servidor. */
+  mentions: string[];
   edited: boolean;
   deleted: boolean;
   createdAt: string;
@@ -49,11 +51,21 @@ const parseIdempotencyContext = (raw: string): IdempotencyContext =>
 
 /**
  * Mismo criterio de redacción que src/data/history.ts (toWireMessage): un
- * mensaje deleted:true se entrega sin content real y con reactionsCount=0
- * (docs/contracts/mensajeria.contract.md, regla de "entrega delgada").
+ * mensaje deleted:true se entrega sin content real, sin mentions y con
+ * reactionsCount=0 (docs/contracts/mensajeria.contract.md, regla de "entrega
+ * delgada").
  */
 const redactIfDeleted = (message: Message): Message =>
-  message.deleted ? { ...message, content: '', reactionsCount: 0 } : message;
+  message.deleted ? { ...message, content: '', mentions: [], reactionsCount: 0 } : message;
+
+/** Normaliza la columna set<uuid> (array o Set; null/ausente) a string[]. */
+export const toUuidStringArray = (value: unknown): string[] => {
+  if (value === null || value === undefined) {
+    return [];
+  }
+  const items = value instanceof Set ? [...value] : Array.isArray(value) ? value : [];
+  return items.map((item) => String(item));
+};
 
 /** bucket derivado del timeuuid, sin query — lo usa src/http/server.ts para los eventos de RabbitMQ. */
 export const bucketForMessageId = (messageId: string): number =>
@@ -71,8 +83,8 @@ const INSERT_IDEMPOTENCY_CQL = `
 
 const INSERT_MESSAGE_BY_CHANNEL_CQL = `
   INSERT INTO ${KEYSPACE}.messages_by_channel
-    (channel_id, bucket, message_id, author_id, content, edited, deleted)
-  VALUES (?, ?, ?, ?, ?, false, false)
+    (channel_id, bucket, message_id, author_id, content, mentions, edited, deleted)
+  VALUES (?, ?, ?, ?, ?, ?, false, false)
 `;
 
 const INSERT_MESSAGE_BY_ID_CQL = `
@@ -81,7 +93,7 @@ const INSERT_MESSAGE_BY_ID_CQL = `
 `;
 
 const SELECT_MESSAGE_BY_CHANNEL_CQL = `
-  SELECT author_id, content, edited, deleted
+  SELECT author_id, content, mentions, edited, deleted
   FROM ${KEYSPACE}.messages_by_channel
   WHERE channel_id = ? AND bucket = ? AND message_id = ?
 `;
@@ -113,6 +125,8 @@ export interface SendMessageInput {
   authorId: string;
   content: string;
   clientMsgId: string;
+  /** Ids de usuarios mencionados, ya validados (src/infra/mentions.ts). */
+  mentions: string[];
 }
 
 export interface SendMessageResult {
@@ -126,6 +140,7 @@ export const sendMessage = async ({
   authorId,
   content,
   clientMsgId,
+  mentions,
 }: SendMessageInput): Promise<SendMessageResult> => {
   const client = getCassandraClient();
   const now = new Date();
@@ -185,6 +200,7 @@ export const sendMessage = async ({
         channelId: existing.channelId,
         authorId: (row.get('author_id') as types.Uuid).toString(),
         content: row.get('content') as string,
+        mentions: toUuidStringArray(row.get('mentions')),
         edited: row.get('edited') as boolean,
         deleted: row.get('deleted') as boolean,
         createdAt: TimeUuid.fromString(existing.messageId).getDate().toISOString(),
@@ -200,7 +216,7 @@ export const sendMessage = async ({
   await Promise.all([
     client.execute(
       INSERT_MESSAGE_BY_CHANNEL_CQL,
-      [channelId, bucket, messageId, authorId, content],
+      [channelId, bucket, messageId, authorId, content, mentions],
       { prepare: true },
     ),
     client.execute(INSERT_MESSAGE_BY_ID_CQL, [messageId, channelId, bucket, authorId], {
@@ -216,6 +232,7 @@ export const sendMessage = async ({
       channelId,
       authorId,
       content,
+      mentions,
       edited: false,
       deleted: false,
       createdAt: messageId.getDate().toISOString(),
@@ -263,6 +280,9 @@ export const editMessage = async ({
     })
   ).first();
   const deleted = currentRow ? (currentRow.get('deleted') as boolean) : false;
+  // Editar no recalcula menciones (fuera de alcance re-notificar por edición):
+  // se devuelven las persistidas tal cual.
+  const mentions = currentRow ? toUuidStringArray(currentRow.get('mentions')) : [];
 
   await client.execute(UPDATE_MESSAGE_CONTENT_CQL, [newContent, channelId, bucket, messageId], {
     prepare: true,
@@ -285,6 +305,7 @@ export const editMessage = async ({
     channelId,
     authorId: realAuthorId,
     content: newContent,
+    mentions,
     edited: true,
     deleted,
     createdAt: TimeUuid.fromString(messageId).getDate().toISOString(),

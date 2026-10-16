@@ -8,6 +8,7 @@ import {
   removeReaction,
 } from '../data/reactions.js';
 import { InvalidCursorError, getMessages, type HistoryDirection } from '../data/history.js';
+import { extractMentionedUserIds } from '../data/mentions.js';
 import {
   bucketForMessageId,
   createdAtForMessageId,
@@ -17,6 +18,7 @@ import {
   sendMessage,
 } from '../data/messages.js';
 import { checkChannelMembership, requireMembership } from '../infra/membership.js';
+import { resolveMentionedMembers } from '../infra/mentions.js';
 import { publishEvent } from '../infra/rabbitmq.js';
 import type {
   MessageCreatedEventPayload,
@@ -118,11 +120,22 @@ export const createApp = (): Express => {
         return;
       }
 
+      // Validación server-side de menciones (CA1): el cliente no decide a quién
+      // menciona. Sin serverId (servers sin actualizar o SKIP_MEMBERSHIP_CHECK)
+      // no hay contra qué validar, así que quedan vacías. resolveMentionedMembers
+      // es fail-soft: nunca lanza, devuelve [] ante cualquier fallo.
+      const candidates = extractMentionedUserIds(content, authorId);
+      const mentions =
+        candidates.length > 0 && membership.serverId
+          ? await resolveMentionedMembers(membership.serverId, candidates)
+          : [];
+
       const { message, wasReplayed } = await sendMessage({
         channelId,
         authorId,
         content,
         clientMsgId,
+        mentions,
       });
 
       if (!wasReplayed) {
@@ -133,6 +146,7 @@ export const createApp = (): Express => {
             messageId: message.messageId,
             authorId: message.authorId,
             content: message.content,
+            mentions: message.mentions,
             edited: message.edited,
             deleted: message.deleted,
             createdAt: message.createdAt,
