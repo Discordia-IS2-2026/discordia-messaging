@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
   isChannelDeleted: vi.fn(),
   requireMembership: vi.fn(),
   checkChannelMembership: vi.fn(),
+  resolveMentionedMembers: vi.fn(),
   getMessages: vi.fn(),
   sendMessage: vi.fn(),
   editMessage: vi.fn(),
@@ -45,6 +46,10 @@ vi.mock('../infra/membership.js', async (importOriginal) => {
   };
 });
 
+vi.mock('../infra/mentions.js', () => ({
+  resolveMentionedMembers: mocks.resolveMentionedMembers,
+}));
+
 vi.mock('../data/messages.js', async (importOriginal) => {
   const actual = await importOriginal<typeof MessagesModule>();
   return {
@@ -73,6 +78,7 @@ import { createApp } from './server.js';
 
 const CHANNEL = '11111111-2222-3333-4444-555555555555';
 const SERVER_ID = '99999999-8888-4777-8666-555555555555';
+const MENTIONED = 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff';
 
 /** Payload (2º argumento) de la única llamada a publishEvent. */
 const publishedPayload = (): Record<string, unknown> => {
@@ -214,12 +220,15 @@ const createdMessage = {
   channelId: CHANNEL,
   authorId: AUTHOR,
   content: 'hola',
+  mentions: [] as string[],
   edited: false,
   deleted: false,
   createdAt: '2026-09-15T00:00:00.000Z',
   reactionsCount: 0,
   clientMsgId: 'client-1',
 };
+
+const messageWith = (mentions: string[]) => ({ ...createdMessage, mentions });
 
 describe('POST /channels/:channelId/messages', () => {
   beforeEach(() => {
@@ -230,6 +239,8 @@ describe('POST /channels/:channelId/messages', () => {
     mocks.checkChannelMembership.mockReset();
     mocks.checkChannelMembership.mockResolvedValue({ allowed: true });
     mocks.requireMembership.mockReset();
+    mocks.resolveMentionedMembers.mockReset();
+    mocks.resolveMentionedMembers.mockResolvedValue([]);
   });
 
   it('crea el mensaje y publica message.created', async () => {
@@ -248,6 +259,7 @@ describe('POST /channels/:channelId/messages', () => {
       messageId: MESSAGE_ID,
       authorId: AUTHOR,
       content: 'hola',
+      mentions: [],
       edited: false,
       deleted: false,
       createdAt: createdMessage.createdAt,
@@ -281,6 +293,68 @@ describe('POST /channels/:channelId/messages', () => {
       .send({ clientMsgId: 'client-1', content: 'hola' });
 
     expect('serverId' in publishedPayload()).toBe(false);
+  });
+
+  it('resuelve las menciones del content contra servers y las publica', async () => {
+    mocks.checkChannelMembership.mockResolvedValue({ allowed: true, serverId: SERVER_ID });
+    mocks.resolveMentionedMembers.mockResolvedValue([MENTIONED]);
+    mocks.sendMessage.mockResolvedValue({ message: messageWith([MENTIONED]), wasReplayed: false });
+
+    const res = await request(app)
+      .post(`/channels/${CHANNEL}/messages`)
+      .set('x-user-id', AUTHOR)
+      .send({ clientMsgId: 'client-1', content: `hola <@${MENTIONED}>` });
+
+    expect(res.status).toBe(201);
+    expect(mocks.resolveMentionedMembers).toHaveBeenCalledWith(SERVER_ID, [MENTIONED]);
+    expect(mocks.sendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ mentions: [MENTIONED] }),
+    );
+    expect(publishedPayload()).toMatchObject({ mentions: [MENTIONED] });
+  });
+
+  it('descarta las menciones que servers no confirma como miembros', async () => {
+    mocks.checkChannelMembership.mockResolvedValue({ allowed: true, serverId: SERVER_ID });
+    mocks.resolveMentionedMembers.mockResolvedValue([]);
+    mocks.sendMessage.mockResolvedValue({ message: createdMessage, wasReplayed: false });
+
+    await request(app)
+      .post(`/channels/${CHANNEL}/messages`)
+      .set('x-user-id', AUTHOR)
+      .send({ clientMsgId: 'client-1', content: `<@${MENTIONED}>` });
+
+    expect(mocks.resolveMentionedMembers).toHaveBeenCalledWith(SERVER_ID, [MENTIONED]);
+    expect(publishedPayload()).toMatchObject({ mentions: [] });
+  });
+
+  it('sin serverId no valida menciones y publica mentions vacío', async () => {
+    mocks.checkChannelMembership.mockResolvedValue({ allowed: true });
+    mocks.sendMessage.mockResolvedValue({ message: createdMessage, wasReplayed: false });
+
+    await request(app)
+      .post(`/channels/${CHANNEL}/messages`)
+      .set('x-user-id', AUTHOR)
+      .send({ clientMsgId: 'client-1', content: `<@${MENTIONED}>` });
+
+    expect(mocks.resolveMentionedMembers).not.toHaveBeenCalled();
+    expect(publishedPayload()).toMatchObject({ mentions: [] });
+  });
+
+  it('no llama a servers sin menciones o con solo auto-mención', async () => {
+    mocks.checkChannelMembership.mockResolvedValue({ allowed: true, serverId: SERVER_ID });
+    mocks.sendMessage.mockResolvedValue({ message: createdMessage, wasReplayed: false });
+
+    await request(app)
+      .post(`/channels/${CHANNEL}/messages`)
+      .set('x-user-id', AUTHOR)
+      .send({ clientMsgId: 'client-1', content: 'hola mundo' });
+
+    await request(app)
+      .post(`/channels/${CHANNEL}/messages`)
+      .set('x-user-id', AUTHOR)
+      .send({ clientMsgId: 'client-2', content: `<@${AUTHOR}>` });
+
+    expect(mocks.resolveMentionedMembers).not.toHaveBeenCalled();
   });
 
   it('no publica evento al reenviar (dedupe)', async () => {

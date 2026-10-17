@@ -132,6 +132,8 @@ export interface MessageCreatedEventPayload {
   messageId: string;
   authorId: string;
   content: string;
+  /** Ids de usuarios mencionados, validados server-side (src/infra/mentions.ts). */
+  mentions: string[];
   edited: boolean;
   deleted: boolean;
   createdAt: string;

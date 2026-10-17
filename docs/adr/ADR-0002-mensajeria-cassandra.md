@@ -2,6 +2,7 @@
 
 - Estado: Aceptado
 - Fecha: 2026-09-12
+- Actualizado: 2026-10-16 — mención a usuarios (CA1): columna `mentions` en `messages_by_channel`
 - Autores: F (Propuesto), E (Coordinación del contrato)
 - Repos afectados: `discordia-messaging`
 - Relacionado con: ADR #1 (descomposición), ADR de mensajería (Rabbit vs Redis/Kafka/NATS)
@@ -35,6 +36,7 @@ CREATE TABLE IF NOT EXISTS messages_by_channel (
     message_id   timeuuid,     -- ordena cronológicamente y es único
     author_id    uuid,
     content      text,
+    mentions     set<uuid>,    -- ids de usuarios mencionados, validados server-side
     edited       boolean,
     deleted      boolean,
     PRIMARY KEY ((channel_id, bucket), message_id)
@@ -93,6 +95,15 @@ Como `bucket` está en la partition key, `UPDATE`/`DELETE` sobre `messages_by_ch
 - Edit (US 44): verificar autoría → `UPDATE messages_by_channel SET content=?, edited=true WHERE ...`.
 - Delete (US 45): soft delete (`deleted=true`) para preservar orden y paginación y evitar tombstones. Limpieza física diferida.
 - Reacciones (US 48): toggle `INSERT`/`DELETE` sobre `reactions_by_message` con clave exacta, idempotente bajo reintento.
+
+### Menciones
+
+El formato de mención (`<@userId>`) y su validación están en el contrato (`docs/contracts/mensajeria.contract.md`). A nivel de esquema:
+
+- `mentions` es un `set<uuid>` en `messages_by_channel`: un conjunto sin orden, que deduplica el mismo usuario mencionado dos veces y hace idempotente el `INSERT` del mensaje. Solo guarda ids **ya validados** contra los miembros del servidor; el `content` conserva el token tal cual.
+- No se indexa ni se consulta por `mentions` en el hot path (leer "dónde me mencionaron" es responsabilidad de `discordia-notifications`, que persiste su propia proyección). Acá el dato viaja al cliente en el historial y en el evento `message.created`.
+- La validación es fail-soft: si `discordia-servers` no responde, el mensaje se persiste con `mentions` vacío. Un fallo de validación nunca tumba el envío (Cassandra es la fuente de verdad del mensaje).
+- Editar o eliminar un mensaje no recalcula `mentions` en esta iteración (re-notificar por edición queda fuera de alcance).
 
 ### Idempotencia: store con LWT, no LWT sobre el mensaje
 

@@ -76,6 +76,7 @@ describe('sendMessage', () => {
       authorId: AUTHOR,
       content: 'hola',
       clientMsgId: 'client-1',
+      mentions: [OTHER_AUTHOR],
     });
 
     expect(result.wasReplayed).toBe(false);
@@ -83,6 +84,7 @@ describe('sendMessage', () => {
       channelId: CHANNEL,
       authorId: AUTHOR,
       content: 'hola',
+      mentions: [OTHER_AUTHOR],
       edited: false,
       deleted: false,
       reactionsCount: 0,
@@ -91,6 +93,7 @@ describe('sendMessage', () => {
     expect(result.message.createdAt).toMatch(/\.\d{3}Z$/);
     expect(state.executed.some((cql) => cql.includes('idempotency_store'))).toBe(true);
     expect(state.executed.some((cql) => cql.includes('messages_by_channel'))).toBe(true);
+    expect(state.executed.some((cql) => cql.includes('mentions'))).toBe(true);
     expect(state.executed.some((cql) => cql.includes('messages_by_id'))).toBe(true);
   });
 
@@ -107,6 +110,7 @@ describe('sendMessage', () => {
     state.byChannelRow = {
       author_id: uuidRow(AUTHOR),
       content: 'previo',
+      mentions: [uuidRow(OTHER_AUTHOR)],
       edited: true,
       deleted: false,
     };
@@ -116,6 +120,7 @@ describe('sendMessage', () => {
       authorId: AUTHOR,
       content: 'ignored',
       clientMsgId: 'client-1',
+      mentions: [],
     });
 
     expect(result.wasReplayed).toBe(true);
@@ -123,6 +128,7 @@ describe('sendMessage', () => {
       messageId: MESSAGE_ID.toString(),
       channelId: CHANNEL,
       content: 'previo',
+      mentions: [OTHER_AUTHOR],
       edited: true,
       deleted: false,
       clientMsgId: 'client-1',
@@ -142,6 +148,7 @@ describe('sendMessage', () => {
     state.byChannelRow = {
       author_id: uuidRow(AUTHOR),
       content: 'contenido real que no debería salir',
+      mentions: [uuidRow(OTHER_AUTHOR)],
       edited: true,
       deleted: true,
     };
@@ -151,11 +158,13 @@ describe('sendMessage', () => {
       authorId: AUTHOR,
       content: 'ignored',
       clientMsgId: 'client-1',
+      mentions: [],
     });
 
     expect(result.wasReplayed).toBe(true);
     expect(result.message).toMatchObject({
       content: '',
+      mentions: [],
       reactionsCount: 0,
       deleted: true,
     });
@@ -171,6 +180,7 @@ describe('sendMessage', () => {
         authorId: AUTHOR,
         content: 'hola',
         clientMsgId: 'client-x',
+        mentions: [],
       }),
     ).rejects.toThrow('has no context');
   });
@@ -212,7 +222,7 @@ describe('editMessage', () => {
       bucket: 202609,
       author_id: uuidRow(AUTHOR),
     };
-    state.currentRow = { deleted: false };
+    state.currentRow = { deleted: false, mentions: [uuidRow(OTHER_AUTHOR)] };
     state.countRow = { count: types.Long.fromNumber(5) };
 
     const result = await editMessage({
@@ -226,6 +236,7 @@ describe('editMessage', () => {
       channelId: CHANNEL,
       authorId: AUTHOR,
       content: 'nuevo texto',
+      mentions: [OTHER_AUTHOR],
       edited: true,
       deleted: false,
       reactionsCount: 5,
@@ -239,7 +250,7 @@ describe('editMessage', () => {
       bucket: 202609,
       author_id: uuidRow(AUTHOR),
     };
-    state.currentRow = { deleted: true };
+    state.currentRow = { deleted: true, mentions: [uuidRow(OTHER_AUTHOR)] };
     state.countRow = { count: types.Long.fromNumber(3) };
 
     const result = await editMessage({
@@ -250,6 +261,7 @@ describe('editMessage', () => {
 
     expect(result).toMatchObject({
       content: '',
+      mentions: [],
       reactionsCount: 0,
       deleted: true,
       edited: true,
