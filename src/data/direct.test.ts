@@ -205,6 +205,7 @@ describe('direct conversation persistence', () => {
     expect(conversation.participantIds).toEqual([A, B]);
     expect(message.conversationId).toBe(conversation.conversationId);
     expect(message).not.toHaveProperty('channelId');
+    expect(message).not.toHaveProperty('mentions');
     expect((await listDirectConversations(A, 10)).items).toEqual([conversation]);
     expect((await listDirectConversations(B, 10)).items).toEqual([conversation]);
     expect((await listDirectConversations(C, 10)).items).toEqual([]);

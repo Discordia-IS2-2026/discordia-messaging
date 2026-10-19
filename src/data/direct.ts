@@ -29,7 +29,8 @@ export interface DirectConversation {
   createdAt: string;
 }
 
-export type DirectMessage = Omit<Message, 'channelId'> & { conversationId: string };
+// Channel mentions are validated against server membership; DMs have no server.
+export type DirectMessage = Omit<Message, 'channelId' | 'mentions'> & { conversationId: string };
 
 /** UUID v5: the same unordered pair always resolves to the same conversation. */
 export const directConversationId = (first: string, second: string): string => {
