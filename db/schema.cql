@@ -118,3 +118,20 @@ CREATE TABLE IF NOT EXISTS direct_blocks (
     blocked_id uuid,
     PRIMARY KEY ((blocker_id), blocked_id)
 );
+
+-- Search is partitioned by channel, calendar month and literal n-gram/author.
+-- No content is returned from this index: validate candidates against live messages.
+CREATE TABLE IF NOT EXISTS message_search_buckets (
+    channel_id uuid,
+    bucket int,
+    PRIMARY KEY ((channel_id), bucket)
+) WITH CLUSTERING ORDER BY (bucket DESC);
+
+CREATE TABLE IF NOT EXISTS message_search_postings (
+    channel_id uuid,
+    bucket int,
+    search_key text,
+    created_at timestamp,
+    message_id text,
+    PRIMARY KEY ((channel_id, bucket, search_key), created_at, message_id)
+) WITH CLUSTERING ORDER BY (created_at DESC, message_id DESC);
