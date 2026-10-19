@@ -7,13 +7,13 @@
 
 ## Identificadores y formato
 
-| Campo                                              | Tipo       | Notas                                                           |
-| -------------------------------------------------- | ---------- | --------------------------------------------------------------- |
-| `message_id`, `channel_id`, `author_id`, `user_id` | `uuid`     | en JSON se serializan como string                               |
-| `message_id`                                       | `timeuuid` | ordena cronológicamente; `toTimestamp(message_id)` para display |
-| `client_msg_id`                                    | `uuid`     | genera el cliente; clave de idempotencia en envío               |
-| `bucket`                                           | `int`      | `año*100+mes`; lo calcula el server, nunca el cliente           |
-| `cursor`                                           | `string`   | opaco, formato `"{bucket}:{messageId}"`                         |
+| Campo | Tipo | Notas |
+| --- | --- | --- |
+| `message_id`, `channel_id`, `author_id`, `user_id` | `uuid` | en JSON se serializan como string |
+| `message_id` | `timeuuid` | ordena cronológicamente; `toTimestamp(message_id)` para display |
+| `client_msg_id` | `uuid` | genera el cliente; clave de idempotencia en envío |
+| `bucket` | `int` | `año*100+mes`; lo calcula el server, nunca el cliente |
+| `cursor` | `string` | opaco, formato `"{bucket}:{messageId}"` |
 
 ## Entidad Message (wire format)
 
@@ -26,15 +26,14 @@
   "edited": false,
   "deleted": false,
   "createdAt": "2026-09-12T15:04:05Z",
-  "reactionsCount": 0, // agregado para UI; se calcula server-side
-  "mentions": ["uuid"], // ids de usuarios mencionados, validados server-side
-  "mentionedRoles": ["uuid"], // ids de roles mencionados (<@&roleId>), validados server-side
-  "clientMsgId": "uuid", // se devuelve para dedupe del reintento
+  "reactionsCount": 0,          // agregado para UI; se calcula server-side
+  "mentions": ["uuid"],         // ids de usuarios mencionados, validados server-side
+  "mentionedRoles": ["uuid"],   // ids de roles mencionados (<@&roleId>), validados server-side
+  "clientMsgId": "uuid"         // se devuelve para dedupe del reintento
 }
 ```
 
 Reglas:
-
 - Un mensaje con `deleted=true` se entrega delgado: `authorId`, `edited`, `deleted=true`, `content=''`, `mentions=[]`, `mentionedRoles=[]`, `reactionsCount=0` y su `createdAt`. Es soft delete: preserva orden y paginación.
 - No se retornan campos internos (nunca `bucket` en la respuesta del body a los clientes, solo dentro del cursor).
 - `content` válido: 1 a 2000 caracteres; vacío solo si el mensaje viene marcado `deleted` (los adjuntos son historia optativa de otro checkpoint).
@@ -45,11 +44,11 @@ Reglas:
 
 El `content` es texto plano sin markup (nunca HTML). Una mención es un token con la forma `@` + `<...>`:
 
-| Mención            | Token en `content` | Estado             |
-| ------------------ | ------------------ | ------------------ |
-| A un usuario       | `<@userId>`        | Implementada (CA1) |
-| A un rol           | `<@&roleId>`       | Implementada (CA2) |
-| A todo el servidor | `@everyone`        | Reservado (CA3)    |
+| Mención | Token en `content` | Estado |
+| --- | --- | --- |
+| A un usuario | `<@userId>` | Implementada (CA1) |
+| A un rol | `<@&roleId>` | Implementada (CA2) |
+| A todo el servidor | `@everyone` | Reservado (CA3) |
 
 Reglas:
 
@@ -79,9 +78,9 @@ GET /channels/{channelId}/messages?limit=50&cursor={cursor}&direction=before|aft
 
 ```jsonc
 {
-  "items": [/* Message */],
-  "nextCursor": "timeuuid", // message_id del item más antiguo (scroll hacia atrás)
-  "prevCursor": null, // siempre null (paginación hacia adelante no se soporta)
+  "items": [ /* Message */ ],
+  "nextCursor": "timeuuid",   // message_id del item más antiguo (scroll hacia atrás)
+  "prevCursor": null          // siempre null (paginación hacia adelante no se soporta)
 }
 ```
 
@@ -156,18 +155,12 @@ Exchange `discordia.messaging` (topic), mensajes en JSON con `eventId` para idem
 {
   "eventId": "uuid",
   "type": "message.created",
-  "channelId": "uuid",
-  "bucket": 202609,
-  "messageId": "timeuuid",
-  "authorId": "uuid",
-  "content": "texto",
-  "edited": false,
-  "deleted": false,
-  "createdAt": "...",
-  "clientMsgId": "uuid",
-  "mentions": ["uuid"], // ids de usuarios mencionados, validados server-side
-  "mentionedRoles": ["uuid"], // ids de roles mencionados (<@&roleId>), validados (CA2)
-  "serverId": "uuid", // opcional: ver abajo
+  "channelId": "uuid", "bucket": 202609, "messageId": "timeuuid",
+  "authorId": "uuid", "content": "texto", "edited": false, "deleted": false,
+  "createdAt": "...", "clientMsgId": "uuid",
+  "mentions": ["uuid"],   // ids de usuarios mencionados, validados server-side
+  "mentionedRoles": ["uuid"],   // ids de roles mencionados (<@&roleId>), validados (CA2)
+  "serverId": "uuid"   // opcional: ver abajo
 }
 ```
 

@@ -1,31 +1,21 @@
-import type { Channel, ConsumeMessage } from "amqplib";
-import type { Server as SocketIOServer } from "socket.io";
+import type { Channel, ConsumeMessage } from 'amqplib';
+import type { Server as SocketIOServer } from 'socket.io';
 
-import { config } from "../config/index.js";
-import { markChannelDeleted } from "../data/channels.js";
-import {
-  getRabbitMQChannel,
-  parseEventMessage,
-  tryClaimEventId,
-} from "../infra/rabbitmq.js";
-import { loggerFor } from "../logging/logger.js";
+import { config } from '../config/index.js';
+import { markChannelDeleted } from '../data/channels.js';
+import { getRabbitMQChannel, parseEventMessage, tryClaimEventId } from '../infra/rabbitmq.js';
+import { loggerFor } from '../logging/logger.js';
 
-const logger = loggerFor("ws-channel-deleted");
+const logger = loggerFor('ws-channel-deleted');
 
-const QUEUE = "discordia-messaging.channel-deleted";
-const CHANNEL_DELETED_ROUTING_KEY = "channel.deleted";
-const SERVER_DELETED_ROUTING_KEY = "server.deleted";
+const QUEUE = 'discordia-messaging.channel-deleted';
+const CHANNEL_DELETED_ROUTING_KEY = 'channel.deleted';
+const SERVER_DELETED_ROUTING_KEY = 'server.deleted';
 
-const handleChannelDeleted = async (
-  io: SocketIOServer,
-  channelId: string,
-): Promise<void> => {
+const handleChannelDeleted = async (io: SocketIOServer, channelId: string): Promise<void> => {
   await markChannelDeleted(channelId);
   io.in(channelId).disconnectSockets(true);
-  logger.info(
-    { channelId },
-    "channel.deleted: marked deleted and disconnected sockets",
-  );
+  logger.info({ channelId }, 'channel.deleted: marked deleted and disconnected sockets');
 };
 
 const handleMessage = async (
@@ -35,9 +25,7 @@ const handleMessage = async (
 ): Promise<void> => {
   const parsed = parseEventMessage(msg);
   if (!parsed) {
-    logger.error(
-      "channel/server.deleted: malformed message or missing eventId, discarding",
-    );
+    logger.error('channel/server.deleted: malformed message or missing eventId, discarding');
     ch.nack(msg, false, false);
     return;
   }
@@ -49,20 +37,16 @@ const handleMessage = async (
     if (!isNew) {
       logger.info(
         { eventId, type },
-        "channel/server.deleted: duplicate eventId, ack without reprocessing",
+        'channel/server.deleted: duplicate eventId, ack without reprocessing',
       );
       ch.ack(msg);
       return;
     }
 
     if (type === CHANNEL_DELETED_ROUTING_KEY) {
-      const channelId =
-        typeof event.channelId === "string" ? event.channelId : undefined;
+      const channelId = typeof event.channelId === 'string' ? event.channelId : undefined;
       if (!channelId) {
-        logger.error(
-          { eventId, event },
-          "channel.deleted: missing channelId, discarding",
-        );
+        logger.error({ eventId, event }, 'channel.deleted: missing channelId, discarding');
         ch.nack(msg, false, false);
         return;
       }
@@ -85,18 +69,18 @@ const handleMessage = async (
       // soportado hoy — reencolar solo generaría ruido sin resolver nada.
       logger.error(
         { eventId, event },
-        "server.deleted: evento reconocido pero SIN EFECTO — no se puede resolver channelId(s) desde este servicio (ver TODO/bloqueante en el código)",
+        'server.deleted: evento reconocido pero SIN EFECTO — no se puede resolver channelId(s) desde este servicio (ver TODO/bloqueante en el código)',
       );
       ch.ack(msg);
       return;
     }
 
-    logger.warn({ eventId, type }, "routing key inesperado, descartando");
+    logger.warn({ eventId, type }, 'routing key inesperado, descartando');
     ch.ack(msg);
   } catch (error) {
     logger.error(
       { err: error, eventId, type },
-      "channel/server.deleted: processing failed, requeueing",
+      'channel/server.deleted: processing failed, requeueing',
     );
     ch.nack(msg, false, true);
   }
@@ -110,9 +94,7 @@ let started = false;
  * desconecta cualquier socket activo del canal. server.deleted queda
  * bloqueado sin efecto — ver comentario en handleMessage.
  */
-export const initChannelDeletedConsumer = async (
-  io: SocketIOServer,
-): Promise<void> => {
+export const initChannelDeletedConsumer = async (io: SocketIOServer): Promise<void> => {
   if (started) {
     return;
   }
@@ -121,16 +103,8 @@ export const initChannelDeletedConsumer = async (
   const ch = getRabbitMQChannel();
 
   await ch.assertQueue(QUEUE, { durable: true });
-  await ch.bindQueue(
-    QUEUE,
-    config.rabbitmq.serversExchange,
-    CHANNEL_DELETED_ROUTING_KEY,
-  );
-  await ch.bindQueue(
-    QUEUE,
-    config.rabbitmq.serversExchange,
-    SERVER_DELETED_ROUTING_KEY,
-  );
+  await ch.bindQueue(QUEUE, config.rabbitmq.serversExchange, CHANNEL_DELETED_ROUTING_KEY);
+  await ch.bindQueue(QUEUE, config.rabbitmq.serversExchange, SERVER_DELETED_ROUTING_KEY);
 
   await ch.consume(
     QUEUE,
@@ -143,5 +117,5 @@ export const initChannelDeletedConsumer = async (
     { noAck: false },
   );
 
-  logger.info({ queue: QUEUE }, "channel/server-deleted consumer ready");
+  logger.info({ queue: QUEUE }, 'channel/server-deleted consumer ready');
 };

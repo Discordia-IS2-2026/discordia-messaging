@@ -1,10 +1,10 @@
-import { types } from "cassandra-driver";
+import { types } from 'cassandra-driver';
 
-import { config } from "../config/index.js";
-import { getCassandraClient } from "../infra/cassandra.js";
-import { loggerFor } from "../logging/logger.js";
+import { config } from '../config/index.js';
+import { getCassandraClient } from '../infra/cassandra.js';
+import { loggerFor } from '../logging/logger.js';
 
-const logger = loggerFor("reactions");
+const logger = loggerFor('reactions');
 const KEYSPACE = config.cassandra.keyspace;
 
 export interface AddReactionInput {
@@ -66,19 +66,15 @@ const SELECT_REACTIONS_CQL = `
 `;
 
 /** Resuelve el canal del mensaje vía messages_by_id. null si el mensaje no existe. */
-const resolveMessageChannel = async (
-  messageId: string,
-): Promise<string | null> => {
+const resolveMessageChannel = async (messageId: string): Promise<string | null> => {
   const client = getCassandraClient();
   const row = (
-    await client.execute(SELECT_MESSAGE_INDEX_CQL, [messageId], {
-      prepare: true,
-    })
+    await client.execute(SELECT_MESSAGE_INDEX_CQL, [messageId], { prepare: true })
   ).first();
   if (!row) {
     return null;
   }
-  return (row.get("channel_id") as types.Uuid).toString();
+  return (row.get('channel_id') as types.Uuid).toString();
 };
 
 export const addReaction = async ({
@@ -106,7 +102,7 @@ export const addReaction = async ({
   );
   const added = result.wasApplied();
 
-  logger.info({ messageId, emoji, userId, channelId, added }, "reaction added");
+  logger.info({ messageId, emoji, userId, channelId, added }, 'reaction added');
 
   return { channelId, messageId, emoji, userId, added };
 };
@@ -134,43 +130,34 @@ export const removeReaction = async ({
   );
   const removed = result.wasApplied();
 
-  logger.info(
-    { messageId, emoji, userId, channelId, removed },
-    "reaction removed",
-  );
+  logger.info({ messageId, emoji, userId, channelId, removed }, 'reaction removed');
 
   return { channelId, removed };
 };
 
 /** "Quién reaccionó": agrupado por emoji, con los userIds. null si el mensaje no existe. */
-export const getReactions = async (
-  messageId: string,
-): Promise<ReactionsSummary | null> => {
+export const getReactions = async (messageId: string): Promise<ReactionsSummary | null> => {
   const channelId = await resolveMessageChannel(messageId);
   if (channelId === null) {
     return null;
   }
 
   const client = getCassandraClient();
-  const result = await client.execute(SELECT_REACTIONS_CQL, [messageId], {
-    prepare: true,
-  });
+  const result = await client.execute(SELECT_REACTIONS_CQL, [messageId], { prepare: true });
   const byEmoji = new Map<string, string[]>();
   for (const row of result.rows) {
-    const emoji = row.get("emoji") as string;
-    const userId = (row.get("user_id") as types.Uuid).toString();
+    const emoji = row.get('emoji') as string;
+    const userId = (row.get('user_id') as types.Uuid).toString();
     const userIds = byEmoji.get(emoji) ?? [];
     userIds.push(userId);
     byEmoji.set(emoji, userIds);
   }
 
-  const reactions: ReactionGroup[] = [...byEmoji.entries()].map(
-    ([emoji, userIds]) => ({
-      emoji,
-      count: userIds.length,
-      userIds,
-    }),
-  );
+  const reactions: ReactionGroup[] = [...byEmoji.entries()].map(([emoji, userIds]) => ({
+    emoji,
+    count: userIds.length,
+    userIds,
+  }));
 
   return { channelId, reactions };
 };

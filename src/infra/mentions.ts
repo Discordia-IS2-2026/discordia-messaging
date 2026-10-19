@@ -1,8 +1,8 @@
-import { config } from "../config/index.js";
-import { loggerFor } from "../logging/logger.js";
-import { UUID_RE } from "../validation.js";
+import { config } from '../config/index.js';
+import { loggerFor } from '../logging/logger.js';
+import { UUID_RE } from '../validation.js';
 
-const logger = loggerFor("mentions");
+const logger = loggerFor('mentions');
 
 /** Menciones ya validadas por `discordia-servers`. */
 export interface ResolvedMentions {
@@ -23,9 +23,7 @@ const EMPTY: ResolvedMentions = { userIds: [], roleIds: [] };
 
 const filterUuids = (value: unknown): string[] =>
   Array.isArray(value)
-    ? value.filter(
-        (id): id is string => typeof id === "string" && UUID_RE.test(id),
-      )
+    ? value.filter((id): id is string => typeof id === 'string' && UUID_RE.test(id))
     : [];
 
 /**
@@ -51,18 +49,13 @@ export const resolveMentions = async (
     return EMPTY;
   }
   if (!config.serversServiceUrl) {
-    logger.warn(
-      { serverId },
-      "SERVERS_SERVICE_URL is not configured; dropping mentions",
-    );
+    logger.warn({ serverId }, 'SERVERS_SERVICE_URL is not configured; dropping mentions');
     return EMPTY;
   }
 
   const query = new URLSearchParams();
-  if (candidates.userIds.length > 0)
-    query.set("userIds", candidates.userIds.join(","));
-  if (candidates.roleIds.length > 0)
-    query.set("roleIds", candidates.roleIds.join(","));
+  if (candidates.userIds.length > 0) query.set('userIds', candidates.userIds.join(','));
+  if (candidates.roleIds.length > 0) query.set('roleIds', candidates.roleIds.join(','));
   const url =
     `${config.serversServiceUrl}/internal/servers/${encodeURIComponent(serverId)}` +
     `/mentions?${query.toString()}`;
@@ -70,12 +63,12 @@ export const resolveMentions = async (
   try {
     const response = await fetch(url, {
       signal: AbortSignal.timeout(5000),
-      ...(authorId ? { headers: { "x-user-id": authorId } } : {}),
+      ...(authorId ? { headers: { 'x-user-id': authorId } } : {}),
     });
     if (response.status !== 200) {
       logger.warn(
         { serverId, status: response.status },
-        "mention resolution returned a non-200; dropping mentions",
+        'mention resolution returned a non-200; dropping mentions',
       );
       return EMPTY;
     }
@@ -88,15 +81,10 @@ export const resolveMentions = async (
     return {
       userIds: filterUuids(body.userIds),
       // Defensa: servers solo debería devolver roles pedidos.
-      roleIds: filterUuids(body.roleIds).filter((roleId) =>
-        requestedRoles.has(roleId),
-      ),
+      roleIds: filterUuids(body.roleIds).filter((roleId) => requestedRoles.has(roleId)),
     };
   } catch (error) {
-    logger.error(
-      { err: error, serverId },
-      "mention resolution failed; dropping mentions",
-    );
+    logger.error({ err: error, serverId }, 'mention resolution failed; dropping mentions');
     return EMPTY;
   }
 };

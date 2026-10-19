@@ -1,19 +1,15 @@
-import type { Channel, ConsumeMessage } from "amqplib";
-import type { Server as SocketIOServer } from "socket.io";
+import type { Channel, ConsumeMessage } from 'amqplib';
+import type { Server as SocketIOServer } from 'socket.io';
 
-import { config } from "../config/index.js";
-import {
-  getRabbitMQChannel,
-  parseEventMessage,
-  tryClaimEventId,
-} from "../infra/rabbitmq.js";
-import { loggerFor } from "../logging/logger.js";
-import { userRoom } from "./rooms.js";
+import { config } from '../config/index.js';
+import { getRabbitMQChannel, parseEventMessage, tryClaimEventId } from '../infra/rabbitmq.js';
+import { loggerFor } from '../logging/logger.js';
+import { userRoom } from './rooms.js';
 
-const logger = loggerFor("ws-membership");
+const logger = loggerFor('ws-membership');
 
-const QUEUE = "discordia-messaging.membership-revoked";
-const ROUTING_KEY = "membership.revoked";
+const QUEUE = 'discordia-messaging.membership-revoked';
+const ROUTING_KEY = 'membership.revoked';
 
 const handleMembershipRevoked = async (
   io: SocketIOServer,
@@ -22,20 +18,15 @@ const handleMembershipRevoked = async (
 ): Promise<void> => {
   const parsed = parseEventMessage(msg);
   if (!parsed) {
-    logger.error(
-      "membership.revoked: malformed message or missing eventId, discarding",
-    );
+    logger.error('membership.revoked: malformed message or missing eventId, discarding');
     ch.nack(msg, false, false);
     return;
   }
   const { eventId, event } = parsed;
 
-  const userId = typeof event.userId === "string" ? event.userId : undefined;
+  const userId = typeof event.userId === 'string' ? event.userId : undefined;
   if (!userId) {
-    logger.error(
-      { eventId, event },
-      "membership.revoked: missing userId in payload, discarding",
-    );
+    logger.error({ eventId, event }, 'membership.revoked: missing userId in payload, discarding');
     ch.nack(msg, false, false);
     return;
   }
@@ -45,7 +36,7 @@ const handleMembershipRevoked = async (
     if (!isNew) {
       logger.info(
         { eventId, userId },
-        "membership.revoked: duplicate eventId, ack without reprocessing",
+        'membership.revoked: duplicate eventId, ack without reprocessing',
       );
       ch.ack(msg);
       return;
@@ -56,16 +47,13 @@ const handleMembershipRevoked = async (
     // el server llega como razón "io server disconnect", que el socket.io-
     // client no reconecta automáticamente.
     io.in(userRoom(userId)).disconnectSockets(true);
-    logger.info(
-      { eventId, userId },
-      "membership.revoked: disconnected sockets for user",
-    );
+    logger.info({ eventId, userId }, 'membership.revoked: disconnected sockets for user');
 
     ch.ack(msg);
   } catch (error) {
     logger.error(
       { err: error, eventId, userId },
-      "membership.revoked: processing failed, requeueing",
+      'membership.revoked: processing failed, requeueing',
     );
     ch.nack(msg, false, true);
   }
@@ -78,9 +66,7 @@ let started = false;
  * Requiere que initRabbitMQ() ya haya corrido (asertó ese exchange y comparte
  * el channel) y que exista el Server de socket.io.
  */
-export const initMembershipRevokedConsumer = async (
-  io: SocketIOServer,
-): Promise<void> => {
+export const initMembershipRevokedConsumer = async (io: SocketIOServer): Promise<void> => {
   if (started) {
     return;
   }
@@ -102,8 +88,5 @@ export const initMembershipRevokedConsumer = async (
     { noAck: false },
   );
 
-  logger.info(
-    { queue: QUEUE, routingKey: ROUTING_KEY },
-    "membership.revoked consumer ready",
-  );
+  logger.info({ queue: QUEUE, routingKey: ROUTING_KEY }, 'membership.revoked consumer ready');
 };

@@ -1,4 +1,4 @@
-import { UUID_RE } from "../validation.js";
+import { UUID_RE } from '../validation.js';
 
 /**
  * Tope de menciones por mensaje (usuarios y roles se acotan por separado).
@@ -17,10 +17,7 @@ export const MAX_MENTIONS = 100;
  * `@everyone` se ignoran sin romper el parseo. No valida contra el servidor: eso
  * lo hace `resolveMentions()` en `src/infra/mentions.ts`.
  */
-export const extractMentionedUserIds = (
-  content: string,
-  authorId: string,
-): string[] => {
+export const extractMentionedUserIds = (content: string, authorId: string): string[] => {
   const author = authorId.toLowerCase();
   const seen = new Set<string>();
   const ids: string[] = [];

@@ -1,9 +1,9 @@
-import { Client } from "cassandra-driver";
+import { Client } from 'cassandra-driver';
 
-import { config } from "../config/index.js";
-import { loggerFor } from "../logging/logger.js";
+import { config } from '../config/index.js';
+import { loggerFor } from '../logging/logger.js';
 
-const logger = loggerFor("cassandra");
+const logger = loggerFor('cassandra');
 
 let client: Client | undefined;
 
@@ -29,17 +29,14 @@ export const initCassandraClient = async (): Promise<Client> => {
   } catch (error) {
     logger.error(
       { err: error, contactPoints: config.cassandra.contactPoints },
-      "failed to connect to Cassandra",
+      'failed to connect to Cassandra',
     );
     throw error;
   }
 
   logger.info(
-    {
-      contactPoints: config.cassandra.contactPoints,
-      port: config.cassandra.port,
-    },
-    "connected to Cassandra",
+    { contactPoints: config.cassandra.contactPoints, port: config.cassandra.port },
+    'connected to Cassandra',
   );
 
   client = instance;
@@ -53,9 +50,7 @@ export const initCassandraClient = async (): Promise<Client> => {
  */
 export const getCassandraClient = (): Client => {
   if (!client) {
-    throw new Error(
-      "Cassandra client is not initialized. Call initCassandraClient() first.",
-    );
+    throw new Error('Cassandra client is not initialized. Call initCassandraClient() first.');
   }
   return client;
 };

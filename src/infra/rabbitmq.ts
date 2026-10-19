@@ -1,16 +1,16 @@
-import { randomUUID } from "node:crypto";
+import { randomUUID } from 'node:crypto';
 
-import { connect } from "amqplib";
-import type { Channel, ChannelModel, ConsumeMessage } from "amqplib";
-import { types } from "cassandra-driver";
+import { connect } from 'amqplib';
+import type { Channel, ChannelModel, ConsumeMessage } from 'amqplib';
+import { types } from 'cassandra-driver';
 
-import { config } from "../config/index.js";
-import { loggerFor } from "../logging/logger.js";
-import { getCassandraClient } from "./cassandra.js";
+import { config } from '../config/index.js';
+import { loggerFor } from '../logging/logger.js';
+import { getCassandraClient } from './cassandra.js';
 
-const logger = loggerFor("rabbitmq");
+const logger = loggerFor('rabbitmq');
 
-export const MESSAGING_EXCHANGE = "discordia.messaging";
+export const MESSAGING_EXCHANGE = 'discordia.messaging';
 
 let channelModel: ChannelModel | undefined;
 let channel: Channel | undefined;
@@ -28,18 +28,14 @@ const INSERT_IDEMPOTENCY_CQL = `
 export const tryClaimEventId = async (eventId: string): Promise<boolean> => {
   const client = getCassandraClient();
   const context = JSON.stringify({
-    type: "rabbitmq.consumer",
-    status: "processed",
+    type: 'rabbitmq.consumer',
+    status: 'processed',
   });
-  const result = await client.execute(
-    INSERT_IDEMPOTENCY_CQL,
-    [eventId, context, new Date()],
-    {
-      prepare: true,
-      consistency: types.consistencies.localQuorum,
-      serialConsistency: types.consistencies.localSerial,
-    },
-  );
+  const result = await client.execute(INSERT_IDEMPOTENCY_CQL, [eventId, context, new Date()], {
+    prepare: true,
+    consistency: types.consistencies.localQuorum,
+    serialConsistency: types.consistencies.localSerial,
+  });
   return result.wasApplied();
 };
 
@@ -49,16 +45,14 @@ export interface ParsedEvent {
 }
 
 /** Parsea el body de un mensaje AMQP y valida que tenga eventId (string). */
-export const parseEventMessage = (
-  msg: ConsumeMessage,
-): ParsedEvent | undefined => {
+export const parseEventMessage = (msg: ConsumeMessage): ParsedEvent | undefined => {
   let event: Record<string, unknown>;
   try {
-    event = JSON.parse(msg.content.toString("utf8")) as Record<string, unknown>;
+    event = JSON.parse(msg.content.toString('utf8')) as Record<string, unknown>;
   } catch {
     return undefined;
   }
-  const eventId = typeof event.eventId === "string" ? event.eventId : undefined;
+  const eventId = typeof event.eventId === 'string' ? event.eventId : undefined;
   if (!eventId) {
     return undefined;
   }
@@ -74,25 +68,23 @@ export const initRabbitMQ = async (): Promise<void> => {
   try {
     model = await connect(config.rabbitmq.url);
   } catch (error) {
-    logger.error({ err: error }, "failed to connect to RabbitMQ");
+    logger.error({ err: error }, 'failed to connect to RabbitMQ');
     throw error;
   }
 
-  model.on("error", (err) =>
-    logger.error({ err }, "RabbitMQ connection error"),
-  );
-  model.on("close", () => logger.warn("RabbitMQ connection closed"));
+  model.on('error', (err) => logger.error({ err }, 'RabbitMQ connection error'));
+  model.on('close', () => logger.warn('RabbitMQ connection closed'));
 
   const ch = await model.createChannel();
-  ch.on("error", (err) => logger.error({ err }, "RabbitMQ channel error"));
+  ch.on('error', (err) => logger.error({ err }, 'RabbitMQ channel error'));
 
-  await ch.assertExchange(MESSAGING_EXCHANGE, "topic", { durable: true });
+  await ch.assertExchange(MESSAGING_EXCHANGE, 'topic', { durable: true });
 
   // TODO: confirmar el nombre real del exchange de discordia-servers (no está
   // documentado todavía) y actualizar RABBITMQ_SERVERS_EXCHANGE si difiere.
   // assertExchange es idempotente: si discordia-servers todavía no lo declaró,
   // lo crea acá sin romper; si ya existe con el mismo tipo/durability, no-op.
-  await ch.assertExchange(config.rabbitmq.serversExchange, "topic", {
+  await ch.assertExchange(config.rabbitmq.serversExchange, 'topic', {
     durable: true,
   });
 
@@ -106,15 +98,13 @@ export const initRabbitMQ = async (): Promise<void> => {
       exchange: MESSAGING_EXCHANGE,
       serversExchange: config.rabbitmq.serversExchange,
     },
-    "connected to RabbitMQ",
+    'connected to RabbitMQ',
   );
 };
 
 export const getRabbitMQChannel = (): Channel => {
   if (!channel) {
-    throw new Error(
-      "RabbitMQ channel is not initialized. Call initRabbitMQ() first.",
-    );
+    throw new Error('RabbitMQ channel is not initialized. Call initRabbitMQ() first.');
   }
   return channel;
 };
@@ -125,7 +115,7 @@ export const getRabbitMQChannel = (): Channel => {
  */
 export const pingRabbitMQ = async (): Promise<void> => {
   if (!channelModel || !channel) {
-    throw new Error("RabbitMQ is not connected");
+    throw new Error('RabbitMQ is not connected');
   }
   const probe = await channelModel.createChannel();
   await probe.close();
@@ -136,7 +126,7 @@ export const closeRabbitMQ = async (): Promise<void> => {
     await channel?.close();
     await channelModel?.close();
   } catch (error) {
-    logger.error({ err: error }, "error closing RabbitMQ connection");
+    logger.error({ err: error }, 'error closing RabbitMQ connection');
   } finally {
     channel = undefined;
     channelModel = undefined;
@@ -196,28 +186,20 @@ export interface ReactionEventPayload {
 }
 
 /** Publica al exchange discordia.messaging; agrega eventId. routingKey = type. */
-export const publishEvent = async <T extends object>(
-  type: string,
-  payload: T,
-): Promise<void> => {
+export const publishEvent = async <T extends object>(type: string, payload: T): Promise<void> => {
   const ch = getRabbitMQChannel();
   const event = { eventId: randomUUID(), type, ...payload };
 
-  const ok = ch.publish(
-    MESSAGING_EXCHANGE,
-    type,
-    Buffer.from(JSON.stringify(event)),
-    {
-      contentType: "application/json",
-      persistent: true,
-    },
-  );
+  const ok = ch.publish(MESSAGING_EXCHANGE, type, Buffer.from(JSON.stringify(event)), {
+    contentType: 'application/json',
+    persistent: true,
+  });
   if (!ok) {
     logger.warn(
       { type, eventId: event.eventId },
-      "publishEvent: internal buffer full (backpressure)",
+      'publishEvent: internal buffer full (backpressure)',
     );
   }
 
-  logger.info({ type, eventId: event.eventId }, "event published");
+  logger.info({ type, eventId: event.eventId }, 'event published');
 };

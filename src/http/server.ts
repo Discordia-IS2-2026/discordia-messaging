@@ -1,21 +1,10 @@
-import express from "express";
-import type { Express, NextFunction, Request, Response } from "express";
+import express from 'express';
+import type { Express, NextFunction, Request, Response } from 'express';
 
-import { isChannelDeleted } from "../data/channels.js";
-import {
-  addReaction,
-  getReactions,
-  removeReaction,
-} from "../data/reactions.js";
-import {
-  InvalidCursorError,
-  getMessages,
-  type HistoryDirection,
-} from "../data/history.js";
-import {
-  extractMentionedRoleIds,
-  extractMentionedUserIds,
-} from "../data/mentions.js";
+import { isChannelDeleted } from '../data/channels.js';
+import { addReaction, getReactions, removeReaction } from '../data/reactions.js';
+import { InvalidCursorError, getMessages, type HistoryDirection } from '../data/history.js';
+import { extractMentionedRoleIds, extractMentionedUserIds } from '../data/mentions.js';
 import {
   bucketForMessageId,
   createdAtForMessageId,
@@ -23,46 +12,38 @@ import {
   editMessage,
   ForbiddenMessageActionError,
   sendMessage,
-} from "../data/messages.js";
-import {
-  checkChannelMembership,
-  requireMembership,
-} from "../infra/membership.js";
-import { resolveMentions } from "../infra/mentions.js";
-import { publishEvent } from "../infra/rabbitmq.js";
+} from '../data/messages.js';
+import { checkChannelMembership, requireMembership } from '../infra/membership.js';
+import { resolveMentions } from '../infra/mentions.js';
+import { publishEvent } from '../infra/rabbitmq.js';
 import type {
   MessageCreatedEventPayload,
   MessageDeletedEventPayload,
   MessageUpdatedEventPayload,
   ReactionEventPayload,
-} from "../infra/rabbitmq.js";
-import { loggerFor } from "../logging/logger.js";
-import { UUID_RE } from "../validation.js";
+} from '../infra/rabbitmq.js';
+import { loggerFor } from '../logging/logger.js';
+import { UUID_RE } from '../validation.js';
 
-const logger = loggerFor("http");
+const logger = loggerFor('http');
 
 // TODO(duo-1/JWT): placeholder de autenticación. Reemplazar por el authorId
 // derivado de un JWT verificado (gateway / discordia-users) cuando esa
 // integración esté lista. Hoy confía en que quien llama manda este header.
-const AUTHOR_ID_HEADER = "x-user-id";
+const AUTHOR_ID_HEADER = 'x-user-id';
 
 interface ErrorBody {
   error: { message: string; code: string };
 }
 
-const sendError = (
-  res: Response,
-  status: number,
-  code: string,
-  message: string,
-): void => {
+const sendError = (res: Response, status: number, code: string, message: string): void => {
   const body: ErrorBody = { error: { message, code } };
   res.status(status).json(body);
 };
 
 const extractAuthorId = (req: Request): string | undefined => {
   const header = req.header(AUTHOR_ID_HEADER);
-  return typeof header === "string" && header.length > 0 ? header : undefined;
+  return typeof header === 'string' && header.length > 0 ? header : undefined;
 };
 
 /**
@@ -73,18 +54,14 @@ const serverIdField = (serverId: string | undefined): { serverId?: string } =>
   serverId ? { serverId } : {};
 
 const isValidContent = (content: unknown): content is string =>
-  typeof content === "string" && content.length >= 1 && content.length <= 2000;
+  typeof content === 'string' && content.length >= 1 && content.length <= 2000;
 
 const isValidEmoji = (emoji: unknown): emoji is string =>
-  typeof emoji === "string" && emoji.length >= 1 && emoji.length <= 64;
+  typeof emoji === 'string' && emoji.length >= 1 && emoji.length <= 64;
 
-const requestLogger = (
-  req: Request,
-  res: Response,
-  next: NextFunction,
-): void => {
+const requestLogger = (req: Request, res: Response, next: NextFunction): void => {
   const start = process.hrtime.bigint();
-  res.on("finish", () => {
+  res.on('finish', () => {
     const durationMs = Number(process.hrtime.bigint() - start) / 1e6;
     logger.info(
       {
@@ -93,7 +70,7 @@ const requestLogger = (
         statusCode: res.statusCode,
         durationMs,
       },
-      "request completed",
+      'request completed',
     );
   });
   next();
@@ -105,167 +82,138 @@ type HistoryQuery = Record<string, string | undefined>;
 
 export const createApp = (): Express => {
   const app = express();
-  app.disable("x-powered-by");
+  app.disable('x-powered-by');
   app.use(express.json());
   app.use(requestLogger);
 
-  app.post(
-    "/channels/:channelId/messages",
-    async (req: Request<ChannelParams>, res: Response) => {
-      const { channelId } = req.params;
-      const authorId = extractAuthorId(req);
-      if (!authorId) {
+  app.post('/channels/:channelId/messages', async (req: Request<ChannelParams>, res: Response) => {
+    const { channelId } = req.params;
+    const authorId = extractAuthorId(req);
+    if (!authorId) {
+      sendError(res, 400, 'missing_author', `missing ${AUTHOR_ID_HEADER} header`);
+      return;
+    }
+    if (!UUID_RE.test(channelId)) {
+      sendError(res, 400, 'invalid_channel_id', 'channelId must be a uuid');
+      return;
+    }
+
+    const { clientMsgId, content } = req.body as {
+      clientMsgId?: unknown;
+      content?: unknown;
+    };
+    if (typeof clientMsgId !== 'string' || clientMsgId.length === 0) {
+      sendError(res, 400, 'invalid_client_msg_id', 'clientMsgId is required');
+      return;
+    }
+    if (!isValidContent(content)) {
+      sendError(res, 400, 'invalid_content', 'content must be between 1 and 2000 characters');
+      return;
+    }
+
+    try {
+      const isDeleted = await isChannelDeleted(channelId);
+      if (isDeleted) {
+        sendError(res, 404, 'channel_deleted', 'channel has been deleted');
+        return;
+      }
+
+      const membership = await checkChannelMembership(authorId, channelId);
+      if (!membership.allowed) {
         sendError(
           res,
-          400,
-          "missing_author",
-          `missing ${AUTHOR_ID_HEADER} header`,
+          403,
+          'forbidden',
+          `user ${authorId} is not a member of channel ${channelId}`,
         );
         return;
       }
-      if (!UUID_RE.test(channelId)) {
-        sendError(res, 400, "invalid_channel_id", "channelId must be a uuid");
-        return;
-      }
 
-      const { clientMsgId, content } = req.body as {
-        clientMsgId?: unknown;
-        content?: unknown;
-      };
-      if (typeof clientMsgId !== "string" || clientMsgId.length === 0) {
-        sendError(res, 400, "invalid_client_msg_id", "clientMsgId is required");
-        return;
-      }
-      if (!isValidContent(content)) {
-        sendError(
-          res,
-          400,
-          "invalid_content",
-          "content must be between 1 and 2000 characters",
-        );
-        return;
-      }
+      // Validación server-side de menciones (CA1 usuarios, CA2 roles): el cliente
+      // no decide a quién menciona. Sin serverId (servers sin actualizar o
+      // SKIP_MEMBERSHIP_CHECK) no hay contra qué validar, así que quedan vacías.
+      // resolveMentions es fail-soft: nunca lanza, devuelve listas vacías.
+      const userCandidates = extractMentionedUserIds(content, authorId);
+      const roleCandidates = extractMentionedRoleIds(content);
+      const resolved =
+        (userCandidates.length > 0 || roleCandidates.length > 0) && membership.serverId
+          ? await resolveMentions(membership.serverId, authorId, {
+              userIds: userCandidates,
+              roleIds: roleCandidates,
+            })
+          : { userIds: [], roleIds: [] };
 
-      try {
-        const isDeleted = await isChannelDeleted(channelId);
-        if (isDeleted) {
-          sendError(res, 404, "channel_deleted", "channel has been deleted");
-          return;
-        }
+      const { message, wasReplayed } = await sendMessage({
+        channelId,
+        authorId,
+        content,
+        clientMsgId,
+        mentions: resolved.userIds,
+        mentionedRoles: resolved.roleIds,
+      });
 
-        const membership = await checkChannelMembership(authorId, channelId);
-        if (!membership.allowed) {
-          sendError(
-            res,
-            403,
-            "forbidden",
-            `user ${authorId} is not a member of channel ${channelId}`,
+      if (!wasReplayed) {
+        try {
+          const payload: MessageCreatedEventPayload = {
+            channelId: message.channelId,
+            bucket: bucketForMessageId(message.messageId),
+            messageId: message.messageId,
+            authorId: message.authorId,
+            content: message.content,
+            mentions: message.mentions,
+            mentionedRoles: message.mentionedRoles,
+            edited: message.edited,
+            deleted: message.deleted,
+            createdAt: message.createdAt,
+            clientMsgId,
+            ...serverIdField(membership.serverId),
+          };
+          await publishEvent('message.created', payload);
+        } catch (publishError) {
+          // Cassandra ya persistió el mensaje (fuente de verdad); un fallo al
+          // publicar (ej. RabbitMQ caído) NO debe tumbar la respuesta HTTP.
+          logger.error(
+            { err: publishError, channelId, messageId: message.messageId },
+            'failed to publish message.created event',
           );
-          return;
         }
-
-        // Validación server-side de menciones (CA1 usuarios, CA2 roles): el cliente
-        // no decide a quién menciona. Sin serverId (servers sin actualizar o
-        // SKIP_MEMBERSHIP_CHECK) no hay contra qué validar, así que quedan vacías.
-        // resolveMentions es fail-soft: nunca lanza, devuelve listas vacías.
-        const userCandidates = extractMentionedUserIds(content, authorId);
-        const roleCandidates = extractMentionedRoleIds(content);
-        const resolved =
-          (userCandidates.length > 0 || roleCandidates.length > 0) &&
-          membership.serverId
-            ? await resolveMentions(membership.serverId, authorId, {
-                userIds: userCandidates,
-                roleIds: roleCandidates,
-              })
-            : { userIds: [], roleIds: [] };
-
-        const { message, wasReplayed } = await sendMessage({
-          channelId,
-          authorId,
-          content,
-          clientMsgId,
-          mentions: resolved.userIds,
-          mentionedRoles: resolved.roleIds,
-        });
-
-        if (!wasReplayed) {
-          try {
-            const payload: MessageCreatedEventPayload = {
-              channelId: message.channelId,
-              bucket: bucketForMessageId(message.messageId),
-              messageId: message.messageId,
-              authorId: message.authorId,
-              content: message.content,
-              mentions: message.mentions,
-              mentionedRoles: message.mentionedRoles,
-              edited: message.edited,
-              deleted: message.deleted,
-              createdAt: message.createdAt,
-              clientMsgId,
-              ...serverIdField(membership.serverId),
-            };
-            await publishEvent("message.created", payload);
-          } catch (publishError) {
-            // Cassandra ya persistió el mensaje (fuente de verdad); un fallo al
-            // publicar (ej. RabbitMQ caído) NO debe tumbar la respuesta HTTP.
-            logger.error(
-              { err: publishError, channelId, messageId: message.messageId },
-              "failed to publish message.created event",
-            );
-          }
-        }
-
-        res.status(wasReplayed ? 200 : 201).json(message);
-      } catch (error) {
-        logger.error({ err: error, channelId, authorId }, "sendMessage failed");
-        sendError(
-          res,
-          500,
-          "internal_error",
-          "unexpected error sending message",
-        );
       }
-    },
-  );
+
+      res.status(wasReplayed ? 200 : 201).json(message);
+    } catch (error) {
+      logger.error({ err: error, channelId, authorId }, 'sendMessage failed');
+      sendError(res, 500, 'internal_error', 'unexpected error sending message');
+    }
+  });
 
   app.patch(
-    "/channels/:channelId/messages/:messageId",
+    '/channels/:channelId/messages/:messageId',
     async (req: Request<MessageParams>, res: Response) => {
       const { channelId, messageId } = req.params;
       const authorId = extractAuthorId(req);
       if (!authorId) {
-        sendError(
-          res,
-          400,
-          "missing_author",
-          `missing ${AUTHOR_ID_HEADER} header`,
-        );
+        sendError(res, 400, 'missing_author', `missing ${AUTHOR_ID_HEADER} header`);
         return;
       }
       if (!UUID_RE.test(channelId)) {
-        sendError(res, 400, "invalid_channel_id", "channelId must be a uuid");
+        sendError(res, 400, 'invalid_channel_id', 'channelId must be a uuid');
         return;
       }
       if (!UUID_RE.test(messageId)) {
-        sendError(res, 400, "invalid_message_id", "messageId must be a uuid");
+        sendError(res, 400, 'invalid_message_id', 'messageId must be a uuid');
         return;
       }
 
       const { content } = req.body as { content?: unknown };
       if (!isValidContent(content)) {
-        sendError(
-          res,
-          400,
-          "invalid_content",
-          "content must be between 1 and 2000 characters",
-        );
+        sendError(res, 400, 'invalid_content', 'content must be between 1 and 2000 characters');
         return;
       }
 
       try {
         const isDeleted = await isChannelDeleted(channelId);
         if (isDeleted) {
-          sendError(res, 404, "channel_deleted", "channel has been deleted");
+          sendError(res, 404, 'channel_deleted', 'channel has been deleted');
           return;
         }
 
@@ -274,7 +222,7 @@ export const createApp = (): Express => {
           sendError(
             res,
             403,
-            "forbidden",
+            'forbidden',
             `user ${authorId} is not a member of channel ${channelId}`,
           );
           return;
@@ -286,7 +234,7 @@ export const createApp = (): Express => {
           newContent: content,
         });
         if (!updated || updated.channelId !== channelId) {
-          sendError(res, 404, "not_found", "message not found");
+          sendError(res, 404, 'not_found', 'message not found');
           return;
         }
 
@@ -302,55 +250,42 @@ export const createApp = (): Express => {
             createdAt: updated.createdAt,
             ...serverIdField(membership.serverId),
           };
-          await publishEvent("message.updated", payload);
+          await publishEvent('message.updated', payload);
         } catch (publishError) {
           // Ídem sendMessage: el edit ya está en Cassandra, no rompemos el 200.
           logger.error(
             { err: publishError, channelId, messageId },
-            "failed to publish message.updated event",
+            'failed to publish message.updated event',
           );
         }
 
         res.status(200).json(updated);
       } catch (error) {
         if (error instanceof ForbiddenMessageActionError) {
-          sendError(res, 403, "forbidden", error.message);
+          sendError(res, 403, 'forbidden', error.message);
           return;
         }
-        logger.error(
-          { err: error, channelId, messageId, authorId },
-          "editMessage failed",
-        );
-        sendError(
-          res,
-          500,
-          "internal_error",
-          "unexpected error editing message",
-        );
+        logger.error({ err: error, channelId, messageId, authorId }, 'editMessage failed');
+        sendError(res, 500, 'internal_error', 'unexpected error editing message');
       }
     },
   );
 
   app.delete(
-    "/channels/:channelId/messages/:messageId",
+    '/channels/:channelId/messages/:messageId',
     async (req: Request<MessageParams>, res: Response) => {
       const { channelId, messageId } = req.params;
       const authorId = extractAuthorId(req);
       if (!authorId) {
-        sendError(
-          res,
-          400,
-          "missing_author",
-          `missing ${AUTHOR_ID_HEADER} header`,
-        );
+        sendError(res, 400, 'missing_author', `missing ${AUTHOR_ID_HEADER} header`);
         return;
       }
       if (!UUID_RE.test(channelId)) {
-        sendError(res, 400, "invalid_channel_id", "channelId must be a uuid");
+        sendError(res, 400, 'invalid_channel_id', 'channelId must be a uuid');
         return;
       }
       if (!UUID_RE.test(messageId)) {
-        sendError(res, 400, "invalid_message_id", "messageId must be a uuid");
+        sendError(res, 400, 'invalid_message_id', 'messageId must be a uuid');
         return;
       }
 
@@ -363,7 +298,7 @@ export const createApp = (): Express => {
         // moderador queda pendiente de que discordia-servers exponga rol.
         const isDeleted = await isChannelDeleted(channelId);
         if (isDeleted) {
-          sendError(res, 404, "channel_deleted", "channel has been deleted");
+          sendError(res, 404, 'channel_deleted', 'channel has been deleted');
           return;
         }
 
@@ -372,7 +307,7 @@ export const createApp = (): Express => {
           sendError(
             res,
             403,
-            "forbidden",
+            'forbidden',
             `user ${authorId} is not a member of channel ${channelId}`,
           );
           return;
@@ -380,7 +315,7 @@ export const createApp = (): Express => {
 
         const result = await deleteMessage({ messageId, authorId });
         if (!result || result.channelId !== channelId) {
-          sendError(res, 404, "not_found", "message not found");
+          sendError(res, 404, 'not_found', 'message not found');
           return;
         }
 
@@ -396,54 +331,38 @@ export const createApp = (): Express => {
             createdAt: createdAtForMessageId(messageId),
             ...serverIdField(membership.serverId),
           };
-          await publishEvent("message.deleted", payload);
+          await publishEvent('message.deleted', payload);
         } catch (publishError) {
           // Ídem: el soft delete ya está en Cassandra, no rompemos el 204.
           logger.error(
             { err: publishError, channelId, messageId },
-            "failed to publish message.deleted event",
+            'failed to publish message.deleted event',
           );
         }
 
         res.status(204).send();
       } catch (error) {
         if (error instanceof ForbiddenMessageActionError) {
-          sendError(res, 403, "forbidden", error.message);
+          sendError(res, 403, 'forbidden', error.message);
           return;
         }
-        logger.error(
-          { err: error, channelId, messageId, authorId },
-          "deleteMessage failed",
-        );
-        sendError(
-          res,
-          500,
-          "internal_error",
-          "unexpected error deleting message",
-        );
+        logger.error({ err: error, channelId, messageId, authorId }, 'deleteMessage failed');
+        sendError(res, 500, 'internal_error', 'unexpected error deleting message');
       }
     },
   );
 
   app.get(
-    "/channels/:channelId/messages",
-    async (
-      req: Request<ChannelParams, unknown, unknown, HistoryQuery>,
-      res: Response,
-    ) => {
+    '/channels/:channelId/messages',
+    async (req: Request<ChannelParams, unknown, unknown, HistoryQuery>, res: Response) => {
       const { channelId } = req.params;
       const authorId = extractAuthorId(req);
       if (!authorId) {
-        sendError(
-          res,
-          400,
-          "missing_author",
-          `missing ${AUTHOR_ID_HEADER} header`,
-        );
+        sendError(res, 400, 'missing_author', `missing ${AUTHOR_ID_HEADER} header`);
         return;
       }
       if (!UUID_RE.test(channelId)) {
-        sendError(res, 400, "invalid_channel_id", "channelId must be a uuid");
+        sendError(res, 400, 'invalid_channel_id', 'channelId must be a uuid');
         return;
       }
 
@@ -452,26 +371,16 @@ export const createApp = (): Express => {
       if (rawLimit !== undefined) {
         limit = Number.parseInt(rawLimit, 10);
         if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
-          sendError(
-            res,
-            400,
-            "invalid_limit",
-            "limit must be an integer between 1 and 100",
-          );
+          sendError(res, 400, 'invalid_limit', 'limit must be an integer between 1 and 100');
           return;
         }
       }
 
-      let direction: HistoryDirection = "before";
+      let direction: HistoryDirection = 'before';
       const rawDirection = req.query.direction;
       if (rawDirection !== undefined) {
-        if (rawDirection !== "before" && rawDirection !== "after") {
-          sendError(
-            res,
-            400,
-            "invalid_direction",
-            "direction must be 'before' or 'after'",
-          );
+        if (rawDirection !== 'before' && rawDirection !== 'after') {
+          sendError(res, 400, 'invalid_direction', "direction must be 'before' or 'after'");
           return;
         }
         direction = rawDirection;
@@ -480,7 +389,7 @@ export const createApp = (): Express => {
       try {
         const isDeleted = await isChannelDeleted(channelId);
         if (isDeleted) {
-          sendError(res, 404, "channel_deleted", "channel has been deleted");
+          sendError(res, 404, 'channel_deleted', 'channel has been deleted');
           return;
         }
 
@@ -489,7 +398,7 @@ export const createApp = (): Express => {
           sendError(
             res,
             403,
-            "forbidden",
+            'forbidden',
             `user ${authorId} is not a member of channel ${channelId}`,
           );
           return;
@@ -504,48 +413,33 @@ export const createApp = (): Express => {
         res.status(200).json(page);
       } catch (error) {
         if (error instanceof InvalidCursorError) {
-          sendError(res, 400, "invalid_cursor", error.message);
+          sendError(res, 400, 'invalid_cursor', error.message);
           return;
         }
-        logger.error({ err: error, channelId, authorId }, "getMessages failed");
-        sendError(
-          res,
-          500,
-          "internal_error",
-          "unexpected error fetching messages",
-        );
+        logger.error({ err: error, channelId, authorId }, 'getMessages failed');
+        sendError(res, 500, 'internal_error', 'unexpected error fetching messages');
       }
     },
   );
 
   app.put(
-    "/channels/:channelId/messages/:messageId/reactions/:emoji",
+    '/channels/:channelId/messages/:messageId/reactions/:emoji',
     async (req: Request<MessageParams & { emoji: string }>, res: Response) => {
       const { channelId, messageId, emoji } = req.params;
       const userId = extractAuthorId(req);
       if (!userId) {
-        sendError(
-          res,
-          400,
-          "missing_author",
-          `missing ${AUTHOR_ID_HEADER} header`,
-        );
+        sendError(res, 400, 'missing_author', `missing ${AUTHOR_ID_HEADER} header`);
         return;
       }
       if (!isValidEmoji(emoji)) {
-        sendError(
-          res,
-          400,
-          "invalid_emoji",
-          "emoji must be a non-empty emoji string",
-        );
+        sendError(res, 400, 'invalid_emoji', 'emoji must be a non-empty emoji string');
         return;
       }
 
       try {
         const isDeleted = await isChannelDeleted(channelId);
         if (isDeleted) {
-          sendError(res, 404, "channel_deleted", "channel has been deleted");
+          sendError(res, 404, 'channel_deleted', 'channel has been deleted');
           return;
         }
 
@@ -554,7 +448,7 @@ export const createApp = (): Express => {
           sendError(
             res,
             403,
-            "forbidden",
+            'forbidden',
             `user ${userId} is not a member of channel ${channelId}`,
           );
           return;
@@ -567,7 +461,7 @@ export const createApp = (): Express => {
           emoji,
         });
         if (!result) {
-          sendError(res, 404, "not_found", "message not found or deleted");
+          sendError(res, 404, 'not_found', 'message not found or deleted');
           return;
         }
 
@@ -579,59 +473,41 @@ export const createApp = (): Express => {
               userId,
               emoji,
             };
-            await publishEvent("reaction.added", payload);
+            await publishEvent('reaction.added', payload);
           } catch (publishError) {
             logger.error(
               { err: publishError, channelId, messageId },
-              "failed to publish reaction.added",
+              'failed to publish reaction.added',
             );
           }
         }
 
         res.status(result.added ? 201 : 200).send();
       } catch (error) {
-        logger.error(
-          { err: error, channelId, messageId },
-          "addReaction failed",
-        );
-        sendError(
-          res,
-          500,
-          "internal_error",
-          "unexpected error adding reaction",
-        );
+        logger.error({ err: error, channelId, messageId }, 'addReaction failed');
+        sendError(res, 500, 'internal_error', 'unexpected error adding reaction');
       }
     },
   );
 
   app.delete(
-    "/channels/:channelId/messages/:messageId/reactions/:emoji",
+    '/channels/:channelId/messages/:messageId/reactions/:emoji',
     async (req: Request<MessageParams & { emoji: string }>, res: Response) => {
       const { channelId, messageId, emoji } = req.params;
       const userId = extractAuthorId(req);
       if (!userId) {
-        sendError(
-          res,
-          400,
-          "missing_author",
-          `missing ${AUTHOR_ID_HEADER} header`,
-        );
+        sendError(res, 400, 'missing_author', `missing ${AUTHOR_ID_HEADER} header`);
         return;
       }
       if (!isValidEmoji(emoji)) {
-        sendError(
-          res,
-          400,
-          "invalid_emoji",
-          "emoji must be a non-empty emoji string",
-        );
+        sendError(res, 400, 'invalid_emoji', 'emoji must be a non-empty emoji string');
         return;
       }
 
       try {
         const isDeleted = await isChannelDeleted(channelId);
         if (isDeleted) {
-          sendError(res, 404, "channel_deleted", "channel has been deleted");
+          sendError(res, 404, 'channel_deleted', 'channel has been deleted');
           return;
         }
 
@@ -640,7 +516,7 @@ export const createApp = (): Express => {
           sendError(
             res,
             403,
-            "forbidden",
+            'forbidden',
             `user ${userId} is not a member of channel ${channelId}`,
           );
           return;
@@ -653,7 +529,7 @@ export const createApp = (): Express => {
           emoji,
         });
         if (!result) {
-          sendError(res, 404, "not_found", "message not found or deleted");
+          sendError(res, 404, 'not_found', 'message not found or deleted');
           return;
         }
 
@@ -665,109 +541,83 @@ export const createApp = (): Express => {
               userId,
               emoji,
             };
-            await publishEvent("reaction.removed", payload);
+            await publishEvent('reaction.removed', payload);
           } catch (publishError) {
             logger.error(
               { err: publishError, channelId, messageId },
-              "failed to publish reaction.removed",
+              'failed to publish reaction.removed',
             );
           }
         }
 
         res.status(204).send();
       } catch (error) {
-        logger.error(
-          { err: error, channelId, messageId },
-          "removeReaction failed",
-        );
-        sendError(
-          res,
-          500,
-          "internal_error",
-          "unexpected error removing reaction",
-        );
+        logger.error({ err: error, channelId, messageId }, 'removeReaction failed');
+        sendError(res, 500, 'internal_error', 'unexpected error removing reaction');
       }
     },
   );
 
   app.get(
-    "/messages/:messageId/reactions",
+    '/messages/:messageId/reactions',
     async (req: Request<{ messageId: string }>, res: Response) => {
       const { messageId } = req.params;
       const userId = extractAuthorId(req);
       if (!userId) {
-        sendError(
-          res,
-          400,
-          "missing_author",
-          `missing ${AUTHOR_ID_HEADER} header`,
-        );
+        sendError(res, 400, 'missing_author', `missing ${AUTHOR_ID_HEADER} header`);
         return;
       }
 
       try {
         const reactionSummary = await getReactions(messageId);
         if (!reactionSummary) {
-          sendError(res, 404, "not_found", "message not found or deleted");
+          sendError(res, 404, 'not_found', 'message not found or deleted');
           return;
         }
 
         const isDeleted = await isChannelDeleted(reactionSummary.channelId);
         if (isDeleted) {
-          sendError(res, 404, "channel_deleted", "channel has been deleted");
+          sendError(res, 404, 'channel_deleted', 'channel has been deleted');
           return;
         }
 
-        const isMember = await requireMembership(
-          userId,
-          reactionSummary.channelId,
-        );
+        const isMember = await requireMembership(userId, reactionSummary.channelId);
         if (!isMember) {
           sendError(
             res,
             403,
-            "forbidden",
+            'forbidden',
             `user ${userId} is not a member of channel ${reactionSummary.channelId}`,
           );
           return;
         }
 
-        res
-          .status(200)
-          .json({
-            channelId: reactionSummary.channelId,
-            reactions: reactionSummary.reactions,
-          });
+        res.status(200).json({
+          channelId: reactionSummary.channelId,
+          reactions: reactionSummary.reactions,
+        });
       } catch (error) {
-        logger.error({ err: error, messageId }, "getReactions failed");
-        sendError(
-          res,
-          500,
-          "internal_error",
-          "unexpected error fetching reactions",
-        );
+        logger.error({ err: error, messageId }, 'getReactions failed');
+        sendError(res, 500, 'internal_error', 'unexpected error fetching reactions');
       }
     },
   );
 
   app.use((req: Request, res: Response) => {
-    sendError(res, 404, "not_found", "route not found");
+    sendError(res, 404, 'not_found', 'route not found');
   });
 
   // Express identifica el error handler por su aridad (4 parámetros): _next
   // debe seguir declarado aunque no se use.
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
-    const isBodyParseError = err instanceof SyntaxError && "body" in err;
+    const isBodyParseError = err instanceof SyntaxError && 'body' in err;
     if (isBodyParseError) {
-      sendError(res, 400, "invalid_json", "malformed JSON body");
+      sendError(res, 400, 'invalid_json', 'malformed JSON body');
       return;
     }
-    logger.error(
-      { err, method: req.method, path: req.path },
-      "unhandled error",
-    );
-    sendError(res, 500, "internal_error", "unexpected error");
+    logger.error({ err, method: req.method, path: req.path }, 'unhandled error');
+    sendError(res, 500, 'internal_error', 'unexpected error');
   });
 
   return app;

@@ -1,16 +1,16 @@
-import { config } from "./config/index.js";
-import { createHealthServer } from "./http/health.js";
-import { createApp } from "./http/server.js";
-import { initCassandraClient } from "./infra/cassandra.js";
-import { closeRabbitMQ, initRabbitMQ } from "./infra/rabbitmq.js";
-import { closeRedisClients, initRedisClients } from "./infra/redis.js";
-import { loggerFor } from "./logging/logger.js";
-import { initChannelDeletedConsumer } from "./ws/channel-deleted-consumer.js";
-import { initMembershipRevokedConsumer } from "./ws/membership-consumer.js";
-import { initWsFanoutConsumer } from "./ws/rabbitmq-consumer.js";
-import { createSocketServer } from "./ws/server.js";
+import { config } from './config/index.js';
+import { createHealthServer } from './http/health.js';
+import { createApp } from './http/server.js';
+import { initCassandraClient } from './infra/cassandra.js';
+import { closeRabbitMQ, initRabbitMQ } from './infra/rabbitmq.js';
+import { closeRedisClients, initRedisClients } from './infra/redis.js';
+import { loggerFor } from './logging/logger.js';
+import { initChannelDeletedConsumer } from './ws/channel-deleted-consumer.js';
+import { initMembershipRevokedConsumer } from './ws/membership-consumer.js';
+import { initWsFanoutConsumer } from './ws/rabbitmq-consumer.js';
+import { createSocketServer } from './ws/server.js';
 
-const logger = loggerFor("bootstrap");
+const logger = loggerFor('bootstrap');
 
 const main = async (): Promise<void> => {
   await initCassandraClient();
@@ -19,10 +19,7 @@ const main = async (): Promise<void> => {
 
   const app = createApp();
   const server = app.listen(config.port, () => {
-    logger.info(
-      { nodeEnv: config.nodeEnv, port: config.port },
-      "HTTP API listening",
-    );
+    logger.info({ nodeEnv: config.nodeEnv, port: config.port }, 'HTTP API listening');
   });
 
   const io = createSocketServer(server);
@@ -32,11 +29,11 @@ const main = async (): Promise<void> => {
 
   const healthServer = createHealthServer();
   healthServer.listen(config.healthPort, () => {
-    logger.info({ healthPort: config.healthPort }, "health server listening");
+    logger.info({ healthPort: config.healthPort }, 'health server listening');
   });
 
   const shutdown = (signal: NodeJS.Signals): void => {
-    logger.info({ signal }, "shutting down");
+    logger.info({ signal }, 'shutting down');
     // io.close() también cierra el http.Server subyacente (el mismo que
     // devolvió app.listen()): no llamamos server.close() aparte, cerraría
     // el mismo server dos veces.
@@ -47,21 +44,18 @@ const main = async (): Promise<void> => {
         // activos, así que cerrarlos antes rompería ese apagado.
         Promise.all([closeRabbitMQ(), closeRedisClients()])
           .catch((error: unknown) => {
-            logger.error(
-              { err: error },
-              "error closing RabbitMQ/Redis during shutdown",
-            );
+            logger.error({ err: error }, 'error closing RabbitMQ/Redis during shutdown');
           })
           .finally(() => process.exit(0));
       });
     });
   };
 
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
 };
 
 main().catch((error: unknown) => {
-  logger.error({ err: error }, "fatal error during bootstrap");
+  logger.error({ err: error }, 'fatal error during bootstrap');
   process.exit(1);
 });
