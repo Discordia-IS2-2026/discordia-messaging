@@ -4,7 +4,12 @@ import { config } from '../config/index.js';
 import { getCassandraClient } from '../infra/cassandra.js';
 import { loggerFor } from '../logging/logger.js';
 import { currentBucket } from './bucket.js';
-import { bucketForMessageId, createdAtForMessageId, type Message } from './messages.js';
+import {
+  bucketForMessageId,
+  createdAtForMessageId,
+  toUuidStringArray,
+  type Message,
+} from './messages.js';
 
 const logger = loggerFor('history');
 const KEYSPACE = config.cassandra.keyspace;
@@ -60,12 +65,13 @@ interface RawMessage {
   messageId: types.Uuid;
   authorId: types.Uuid;
   content: string;
+  mentions: string[];
   edited: boolean;
   deleted: boolean;
 }
 
 const SELECT_MESSAGES_BASE = `
-  SELECT message_id, author_id, content, edited, deleted
+  SELECT message_id, author_id, content, mentions, edited, deleted
   FROM ${KEYSPACE}.messages_by_channel
   WHERE channel_id = ? AND bucket = ?
 `;
@@ -98,6 +104,7 @@ const fetchBucketPage = async (
     messageId: row.get('message_id') as types.Uuid,
     authorId: row.get('author_id') as types.Uuid,
     content: row.get('content') as string,
+    mentions: toUuidStringArray(row.get('mentions')),
     edited: row.get('edited') as boolean,
     deleted: row.get('deleted') as boolean,
   }));
@@ -138,6 +145,7 @@ const toWireMessage = (raw: RawMessage, channelId: string, reactionsCount: numbe
       edited: raw.edited,
       deleted: true,
       content: '',
+      mentions: [],
       createdAt,
       reactionsCount: 0,
     };
@@ -147,6 +155,7 @@ const toWireMessage = (raw: RawMessage, channelId: string, reactionsCount: numbe
     channelId,
     authorId: raw.authorId.toString(),
     content: raw.content,
+    mentions: raw.mentions,
     edited: raw.edited,
     deleted: false,
     createdAt,
