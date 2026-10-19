@@ -29,6 +29,7 @@ import type {
 import { loggerFor } from '../logging/logger.js';
 import { UUID_RE } from '../validation.js';
 import { createDirectRouter } from './direct.js';
+import { createSearchRouter } from './search.js';
 
 const logger = loggerFor('http');
 
@@ -86,6 +87,7 @@ export const createApp = (): Express => {
   app.use(express.json());
   app.use(requestLogger);
   app.use(createDirectRouter());
+  app.use(createSearchRouter());
 
   app.post('/channels/:channelId/messages', async (req: Request<ChannelParams>, res: Response) => {
     const { channelId } = req.params;
