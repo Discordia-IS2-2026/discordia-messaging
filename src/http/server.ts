@@ -4,7 +4,11 @@ import type { Express, NextFunction, Request, Response } from 'express';
 import { isChannelDeleted } from '../data/channels.js';
 import { addReaction, getReactions, removeReaction } from '../data/reactions.js';
 import { InvalidCursorError, getMessages, type HistoryDirection } from '../data/history.js';
-import { extractMentionedRoleIds, extractMentionedUserIds } from '../data/mentions.js';
+import {
+  extractMentionedRoleIds,
+  extractMentionedUserIds,
+  extractMentionsEveryone,
+} from '../data/mentions.js';
 import {
   bucketForMessageId,
   createdAtForMessageId,
@@ -129,19 +133,22 @@ export const createApp = (): Express => {
         return;
       }
 
-      // Validación server-side de menciones (CA1 usuarios, CA2 roles): el cliente
-      // no decide a quién menciona. Sin serverId (servers sin actualizar o
-      // SKIP_MEMBERSHIP_CHECK) no hay contra qué validar, así que quedan vacías.
-      // resolveMentions es fail-soft: nunca lanza, devuelve listas vacías.
+      // Validación server-side de menciones (CA1 usuarios, CA2 roles, CA3
+      // @everyone): el cliente no decide a quién menciona. Sin serverId (servers
+      // sin actualizar o SKIP_MEMBERSHIP_CHECK) no hay contra qué validar, así
+      // que quedan vacías. resolveMentions es fail-soft: nunca lanza.
       const userCandidates = extractMentionedUserIds(content, authorId);
       const roleCandidates = extractMentionedRoleIds(content);
+      const everyoneCandidate = extractMentionsEveryone(content);
       const resolved =
-        (userCandidates.length > 0 || roleCandidates.length > 0) && membership.serverId
+        (userCandidates.length > 0 || roleCandidates.length > 0 || everyoneCandidate) &&
+        membership.serverId
           ? await resolveMentions(membership.serverId, authorId, {
               userIds: userCandidates,
               roleIds: roleCandidates,
+              everyone: everyoneCandidate,
             })
-          : { userIds: [], roleIds: [] };
+          : { userIds: [], roleIds: [], everyone: false };
 
       const { message, wasReplayed } = await sendMessage({
         channelId,
@@ -150,6 +157,7 @@ export const createApp = (): Express => {
         clientMsgId,
         mentions: resolved.userIds,
         mentionedRoles: resolved.roleIds,
+        mentionsEveryone: resolved.everyone,
       });
 
       if (!wasReplayed) {
@@ -162,6 +170,7 @@ export const createApp = (): Express => {
             content: message.content,
             mentions: message.mentions,
             mentionedRoles: message.mentionedRoles,
+            mentionsEveryone: message.mentionsEveryone,
             edited: message.edited,
             deleted: message.deleted,
             createdAt: message.createdAt,

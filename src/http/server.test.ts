@@ -216,6 +216,7 @@ const createdMessage = {
   content: 'hola',
   mentions: [] as string[],
   mentionedRoles: [] as string[],
+  mentionsEveryone: false,
   edited: false,
   deleted: false,
   createdAt: '2026-09-15T00:00:00.000Z',
@@ -235,7 +236,7 @@ describe('POST /channels/:channelId/messages', () => {
     mocks.checkChannelMembership.mockResolvedValue({ allowed: true });
     mocks.requireMembership.mockReset();
     mocks.resolveMentions.mockReset();
-    mocks.resolveMentions.mockResolvedValue({ userIds: [], roleIds: [] });
+    mocks.resolveMentions.mockResolvedValue({ userIds: [], roleIds: [], everyone: false });
   });
 
   it('crea el mensaje y publica message.created', async () => {
@@ -259,6 +260,7 @@ describe('POST /channels/:channelId/messages', () => {
       content: 'hola',
       mentions: [],
       mentionedRoles: [],
+      mentionsEveryone: false,
       edited: false,
       deleted: false,
       createdAt: createdMessage.createdAt,
@@ -314,6 +316,7 @@ describe('POST /channels/:channelId/messages', () => {
     mocks.resolveMentions.mockResolvedValue({
       userIds: [MENTIONED],
       roleIds: [],
+      everyone: false,
     });
     mocks.sendMessage.mockResolvedValue({
       message: messageWith([MENTIONED]),
@@ -329,6 +332,7 @@ describe('POST /channels/:channelId/messages', () => {
     expect(mocks.resolveMentions).toHaveBeenCalledWith(SERVER_ID, AUTHOR, {
       userIds: [MENTIONED],
       roleIds: [],
+      everyone: false,
     });
     expect(mocks.sendMessage).toHaveBeenCalledWith(
       expect.objectContaining({ mentions: [MENTIONED], mentionedRoles: [] }),
@@ -347,6 +351,7 @@ describe('POST /channels/:channelId/messages', () => {
     mocks.resolveMentions.mockResolvedValue({
       userIds: [MENTIONED],
       roleIds: [ROLE],
+      everyone: false,
     });
     mocks.sendMessage.mockResolvedValue({
       message: {
@@ -366,6 +371,7 @@ describe('POST /channels/:channelId/messages', () => {
     expect(mocks.resolveMentions).toHaveBeenCalledWith(SERVER_ID, AUTHOR, {
       userIds: [],
       roleIds: [ROLE],
+      everyone: false,
     });
     expect(mocks.sendMessage).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -387,6 +393,7 @@ describe('POST /channels/:channelId/messages', () => {
     mocks.resolveMentions.mockResolvedValue({
       userIds: [MENTIONED],
       roleIds: [ROLE],
+      everyone: false,
     });
     mocks.sendMessage.mockResolvedValue({
       message: {
@@ -409,6 +416,7 @@ describe('POST /channels/:channelId/messages', () => {
     expect(mocks.resolveMentions).toHaveBeenCalledWith(SERVER_ID, AUTHOR, {
       userIds: [MENTIONED],
       roleIds: [ROLE],
+      everyone: false,
     });
   });
 
@@ -417,7 +425,7 @@ describe('POST /channels/:channelId/messages', () => {
       allowed: true,
       serverId: SERVER_ID,
     });
-    mocks.resolveMentions.mockResolvedValue({ userIds: [], roleIds: [] });
+    mocks.resolveMentions.mockResolvedValue({ userIds: [], roleIds: [], everyone: false });
     mocks.sendMessage.mockResolvedValue({
       message: createdMessage,
       wasReplayed: false,
@@ -434,6 +442,7 @@ describe('POST /channels/:channelId/messages', () => {
     expect(mocks.resolveMentions).toHaveBeenCalledWith(SERVER_ID, AUTHOR, {
       userIds: [MENTIONED],
       roleIds: [ROLE],
+      everyone: false,
     });
     expect(mocks.sendMessage).toHaveBeenCalledWith(
       expect.objectContaining({ mentions: [], mentionedRoles: [] }),
@@ -469,7 +478,7 @@ describe('POST /channels/:channelId/messages', () => {
     });
   });
 
-  it('no llama a servers sin menciones, con solo auto-mención o @everyone', async () => {
+  it('no llama a servers sin menciones ni con solo auto-mención', async () => {
     mocks.checkChannelMembership.mockResolvedValue({
       allowed: true,
       serverId: SERVER_ID,
@@ -489,12 +498,77 @@ describe('POST /channels/:channelId/messages', () => {
       .set('x-user-id', AUTHOR)
       .send({ clientMsgId: 'client-2', content: `<@${AUTHOR}>` });
 
+    expect(mocks.resolveMentions).not.toHaveBeenCalled();
+  });
+
+  it('resuelve @everyone, persiste el flag y publica todos los miembros (CA3)', async () => {
+    mocks.checkChannelMembership.mockResolvedValue({
+      allowed: true,
+      serverId: SERVER_ID,
+    });
+    mocks.resolveMentions.mockResolvedValue({
+      userIds: [MENTIONED],
+      roleIds: [],
+      everyone: true,
+    });
+    mocks.sendMessage.mockResolvedValue({
+      message: { ...createdMessage, mentions: [MENTIONED], mentionsEveryone: true },
+      wasReplayed: false,
+    });
+
+    const res = await request(app)
+      .post(`/channels/${CHANNEL}/messages`)
+      .set('x-user-id', AUTHOR)
+      .send({ clientMsgId: 'client-1', content: 'hola @everyone' });
+
+    expect(res.status).toBe(201);
+    expect(mocks.resolveMentions).toHaveBeenCalledWith(SERVER_ID, AUTHOR, {
+      userIds: [],
+      roleIds: [],
+      everyone: true,
+    });
+    expect(mocks.sendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mentions: [MENTIONED],
+        mentionedRoles: [],
+        mentionsEveryone: true,
+      }),
+    );
+    expect(publishedPayload()).toMatchObject({
+      mentions: [MENTIONED],
+      mentionedRoles: [],
+      mentionsEveryone: true,
+    });
+  });
+
+  it('deja @everyone como texto si servers no lo acepta', async () => {
+    mocks.checkChannelMembership.mockResolvedValue({
+      allowed: true,
+      serverId: SERVER_ID,
+    });
+    mocks.resolveMentions.mockResolvedValue({
+      userIds: [],
+      roleIds: [],
+      everyone: false,
+    });
+    mocks.sendMessage.mockResolvedValue({
+      message: createdMessage,
+      wasReplayed: false,
+    });
+
     await request(app)
       .post(`/channels/${CHANNEL}/messages`)
       .set('x-user-id', AUTHOR)
-      .send({ clientMsgId: 'client-3', content: '@everyone' });
+      .send({ clientMsgId: 'client-1', content: 'hola @everyone' });
 
-    expect(mocks.resolveMentions).not.toHaveBeenCalled();
+    expect(mocks.resolveMentions).toHaveBeenCalledWith(SERVER_ID, AUTHOR, {
+      userIds: [],
+      roleIds: [],
+      everyone: true,
+    });
+    expect(mocks.sendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ mentionsEveryone: false }),
+    );
   });
 
   it('no publica evento al reenviar (dedupe)', async () => {

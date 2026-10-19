@@ -66,12 +66,13 @@ interface RawMessage {
   content: string;
   mentions: string[];
   mentionedRoles: string[];
+  mentionsEveryone: boolean;
   edited: boolean;
   deleted: boolean;
 }
 
 const SELECT_MESSAGES_BASE = `
-  SELECT message_id, author_id, content, mentions, mentioned_roles, edited, deleted
+  SELECT message_id, author_id, content, mentions, mentioned_roles, mentions_everyone, edited, deleted
   FROM ${KEYSPACE}.messages_by_channel
   WHERE channel_id = ? AND bucket = ?
 `;
@@ -108,6 +109,7 @@ const fetchBucketPage = async (
     content: row.get('content') as string,
     mentions: toUuidStringArray(row.get('mentions')),
     mentionedRoles: toUuidStringArray(row.get('mentioned_roles')),
+    mentionsEveryone: row.get('mentions_everyone') === true,
     edited: row.get('edited') as boolean,
     deleted: row.get('deleted') as boolean,
   }));
@@ -150,6 +152,7 @@ const toWireMessage = (raw: RawMessage, channelId: string, reactionsCount: numbe
       content: '',
       mentions: [],
       mentionedRoles: [],
+      mentionsEveryone: false,
       createdAt,
       reactionsCount: 0,
     };
@@ -161,6 +164,7 @@ const toWireMessage = (raw: RawMessage, channelId: string, reactionsCount: numbe
     content: raw.content,
     mentions: raw.mentions,
     mentionedRoles: raw.mentionedRoles,
+    mentionsEveryone: raw.mentionsEveryone,
     edited: raw.edited,
     deleted: false,
     createdAt,

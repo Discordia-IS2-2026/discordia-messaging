@@ -15,9 +15,9 @@ const USER_B = '66666666-7777-8888-9999-000000000000';
 const ROLE_A = 'aaaaaaaa-1111-4111-8111-111111111111';
 const ROLE_B = 'bbbbbbbb-2222-4222-8222-222222222222';
 
-const empty = { userIds: [], roleIds: [] };
+const empty = { userIds: [], roleIds: [], everyone: false };
 
-const usersOnly = (userIds: string[]) => ({ userIds, roleIds: [] });
+const usersOnly = (userIds: string[]) => ({ userIds, roleIds: [], everyone: false });
 
 describe('resolveMentions', () => {
   const fetchMock = vi.fn<typeof fetch>();
@@ -36,7 +36,7 @@ describe('resolveMentions', () => {
         userIds: [USER_B],
         roleIds: [ROLE_A],
       }),
-    ).resolves.toEqual({ userIds: [USER_A, USER_B], roleIds: [ROLE_A] });
+    ).resolves.toEqual({ userIds: [USER_A, USER_B], roleIds: [ROLE_A], everyone: false });
   });
 
   it('filtra ids que no son UUID válidos en la respuesta', async () => {
@@ -48,7 +48,7 @@ describe('resolveMentions', () => {
         userIds: [USER_A],
         roleIds: [ROLE_A],
       }),
-    ).resolves.toEqual({ userIds: [USER_A], roleIds: [ROLE_A] });
+    ).resolves.toEqual({ userIds: [USER_A], roleIds: [ROLE_A], everyone: false });
   });
 
   it('descarta roles que no se pidieron', async () => {
@@ -58,7 +58,7 @@ describe('resolveMentions', () => {
         userIds: [USER_A],
         roleIds: [ROLE_B],
       }),
-    ).resolves.toEqual({ userIds: [USER_A], roleIds: [ROLE_B] });
+    ).resolves.toEqual({ userIds: [USER_A], roleIds: [ROLE_B], everyone: false });
   });
 
   it('no llama a la red si no hay candidatos', async () => {
@@ -126,6 +126,35 @@ describe('resolveMentions', () => {
       `http://servers:8080/internal/servers/${SERVER_ID}/mentions?roleIds=${ROLE_A}`,
       expect.anything(),
     );
+  });
+
+  it('manda everyone=true y acepta la confirmación de servers (CA3)', async () => {
+    fetchMock.mockResolvedValueOnce(
+      ok({ userIds: [USER_A, USER_B], roleIds: [], everyone: true }),
+    );
+    await expect(
+      resolveMentions(SERVER_ID, USER_A, {
+        userIds: [],
+        roleIds: [],
+        everyone: true,
+      }),
+    ).resolves.toEqual({ userIds: [USER_A, USER_B], roleIds: [], everyone: true });
+    expect(fetchMock).toHaveBeenCalledWith(
+      `http://servers:8080/internal/servers/${SERVER_ID}/mentions?everyone=true`,
+      expect.objectContaining({ headers: { 'x-user-id': USER_A } }),
+    );
+  });
+
+  it('no acepta everyone si servers no lo confirma o no se pidió', async () => {
+    fetchMock.mockResolvedValueOnce(ok({ userIds: [USER_A], roleIds: [], everyone: true }));
+    await expect(
+      resolveMentions(SERVER_ID, USER_A, { userIds: [USER_A], roleIds: [] }),
+    ).resolves.toEqual({ userIds: [USER_A], roleIds: [], everyone: false });
+
+    fetchMock.mockResolvedValueOnce(ok({ userIds: [], roleIds: [], everyone: false }));
+    await expect(
+      resolveMentions(SERVER_ID, USER_A, { userIds: [], roleIds: [], everyone: true }),
+    ).resolves.toEqual({ userIds: [], roleIds: [], everyone: false });
   });
 
   it('no manda x-user-id si no hay autor', async () => {

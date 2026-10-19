@@ -10,6 +10,8 @@ export interface ResolvedMentions {
   userIds: string[];
   /** Roles aceptados (`<@&roleId>`): existen en el servidor y el autor puede mencionarlos. */
   roleIds: string[];
+  /** `true` si `@everyone` fue aceptado (CA3). */
+  everyone: boolean;
 }
 
 export interface MentionCandidates {
@@ -17,9 +19,11 @@ export interface MentionCandidates {
   userIds: string[];
   /** Ids de `<@&roleId>` extraídos del content (CA2). */
   roleIds: string[];
+  /** `true` si el content contiene `@everyone` (CA3). */
+  everyone?: boolean;
 }
 
-const EMPTY: ResolvedMentions = { userIds: [], roleIds: [] };
+const EMPTY: ResolvedMentions = { userIds: [], roleIds: [], everyone: false };
 
 const filterUuids = (value: unknown): string[] =>
   Array.isArray(value)
@@ -32,8 +36,10 @@ const filterUuids = (value: unknown): string[] =>
  *
  * - `userIds`: intersección con los miembros reales del servidor.
  * - `roleIds`: roles que servers acepta (pertenecen al servidor y el autor tiene
- *   MENTION_ROLES) y que además se expanden a sus miembros en `userIds`. El autor
- *   viaja en `x-user-id` para que servers evalúe el permiso.
+ *   MENTION_ROLES) y que además se expanden a sus miembros en `userIds`.
+ * - `everyone`: `true` si el author tiene MENTION_EVERYONE; servers expande todos
+ *   los miembros del servidor en `userIds`. El autor viaja en `x-user-id` para
+ *   que servers evalúe ambos permisos.
  *
  * Fail-soft: ante cualquier fallo (URL sin configurar, timeout, error de red,
  * status != 200 o body inválido) devuelve listas vacías. Un fallo de validación
@@ -45,7 +51,7 @@ export const resolveMentions = async (
   authorId: string | undefined,
   candidates: MentionCandidates,
 ): Promise<ResolvedMentions> => {
-  if (candidates.userIds.length === 0 && candidates.roleIds.length === 0) {
+  if (candidates.userIds.length === 0 && candidates.roleIds.length === 0 && !candidates.everyone) {
     return EMPTY;
   }
   if (!config.serversServiceUrl) {
@@ -56,6 +62,7 @@ export const resolveMentions = async (
   const query = new URLSearchParams();
   if (candidates.userIds.length > 0) query.set('userIds', candidates.userIds.join(','));
   if (candidates.roleIds.length > 0) query.set('roleIds', candidates.roleIds.join(','));
+  if (candidates.everyone) query.set('everyone', 'true');
   const url =
     `${config.serversServiceUrl}/internal/servers/${encodeURIComponent(serverId)}` +
     `/mentions?${query.toString()}`;
@@ -76,12 +83,15 @@ export const resolveMentions = async (
     const body = (await response.json()) as {
       userIds?: unknown;
       roleIds?: unknown;
+      everyone?: unknown;
     };
     const requestedRoles = new Set(candidates.roleIds);
     return {
       userIds: filterUuids(body.userIds),
       // Defensa: servers solo debería devolver roles pedidos.
       roleIds: filterUuids(body.roleIds).filter((roleId) => requestedRoles.has(roleId)),
+      // Defensa: no aceptamos @everyone si no lo pedimos.
+      everyone: Boolean(candidates.everyone) && body.everyone === true,
     };
   } catch (error) {
     logger.error({ err: error, serverId }, 'mention resolution failed; dropping mentions');

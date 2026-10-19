@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 
-import { MAX_MENTIONS, extractMentionedRoleIds, extractMentionedUserIds } from './mentions.js';
+import {
+  MAX_MENTIONS,
+  extractMentionedRoleIds,
+  extractMentionedUserIds,
+  extractMentionsEveryone,
+} from './mentions.js';
 
 const AUTHOR = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
 const USER_A = '11111111-2222-3333-4444-555555555555';
@@ -90,5 +95,23 @@ describe('extractMentionedRoleIds', () => {
     );
     const content = ids.map((id) => `<@&${id}>`).join(' ');
     expect(extractMentionedRoleIds(content)).toHaveLength(MAX_MENTIONS);
+  });
+});
+
+describe('extractMentionsEveryone', () => {
+  it('detecta @everyone como palabra completa', () => {
+    expect(extractMentionsEveryone('hola @everyone')).toBe(true);
+    expect(extractMentionsEveryone('@everyone')).toBe(true);
+    expect(extractMentionsEveryone('(@everyone)')).toBe(true);
+    expect(extractMentionsEveryone('@Everyone!')).toBe(true);
+    expect(extractMentionsEveryone('hola @everyone, mirá')).toBe(true);
+  });
+
+  it('no matchea texto pegado ni variantes incompletas', () => {
+    expect(extractMentionsEveryone('hola @everyonefoo')).toBe(false);
+    expect(extractMentionsEveryone('foo@everyone')).toBe(false);
+    expect(extractMentionsEveryone('hola @every')).toBe(false);
+    expect(extractMentionsEveryone('hola mundo')).toBe(false);
+    expect(extractMentionsEveryone('')).toBe(false);
   });
 });

@@ -144,6 +144,8 @@ export interface MessageCreatedEventPayload {
   mentions: string[];
   /** Ids de roles mencionados (`<@&roleId>`), validados server-side (CA2). */
   mentionedRoles: string[];
+  /** `true` si `@everyone` fue aceptado server-side (CA3). */
+  mentionsEveryone: boolean;
   edited: boolean;
   deleted: boolean;
   createdAt: string;

@@ -13,9 +13,9 @@ export const MAX_MENTIONS = 100;
  * repetidos y sin el autor (auto-mención). Ver docs/contracts/mensajeria.contract.md
  * ("Menciones").
  *
- * El token es `<@userId>`; cualquier otro `<@...>` (p. ej. `<@&roleId>`) y
- * `@everyone` se ignoran sin romper el parseo. No valida contra el servidor: eso
- * lo hace `resolveMentions()` en `src/infra/mentions.ts`.
+ * El token es `<@userId>`; cualquier otro `<@...>` (p. ej. `<@&roleId>`) se
+ * ignora sin romper el parseo. `@everyone` se detecta aparte (CA3). No valida
+ * contra el servidor: eso lo hace `resolveMentions()` en `src/infra/mentions.ts`.
  */
 export const extractMentionedUserIds = (content: string, authorId: string): string[] => {
   const author = authorId.toLowerCase();
@@ -44,7 +44,7 @@ export const extractMentionedUserIds = (content: string, authorId: string): stri
 
 /**
  * Extrae los roleIds de los tokens `<@&roleId>` (CA2), en orden de aparición y
- * sin repetidos. `@everyone` queda reservado (CA3) y no se parsea acá: es texto.
+ * sin repetidos.
  *
  * Igual que `extractMentionedUserIds`, no valida contra el servidor ni el permiso
  * del autor: eso lo resuelve `resolveMentions()` contra `discordia-servers`.
@@ -71,3 +71,10 @@ export const extractMentionedRoleIds = (content: string): string[] => {
 
   return ids;
 };
+
+/**
+ * Detecta el token `@everyone` (CA3) como palabra completa. No distingue
+ * mayúsculas y exige que no esté pegado a un carácter alfanumérico previo (así
+ * `foo@everyone` no cuenta). No valida el permiso: eso lo resuelve Servers.
+ */
+export const extractMentionsEveryone = (content: string): boolean => /\B@everyone\b/i.test(content);

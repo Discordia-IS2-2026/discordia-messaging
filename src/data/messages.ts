@@ -19,6 +19,8 @@ export interface Message {
   mentions: string[];
   /** Ids de roles mencionados (`<@&roleId>`), ya validados (CA2). */
   mentionedRoles: string[];
+  /** `true` si `@everyone` fue validado (CA3). */
+  mentionsEveryone: boolean;
   edited: boolean;
   deleted: boolean;
   createdAt: string;
@@ -64,6 +66,7 @@ const redactIfDeleted = (message: Message): Message =>
         content: '',
         mentions: [],
         mentionedRoles: [],
+        mentionsEveryone: false,
         reactionsCount: 0,
       }
     : message;
@@ -93,8 +96,8 @@ const INSERT_IDEMPOTENCY_CQL = `
 
 const INSERT_MESSAGE_BY_CHANNEL_CQL = `
   INSERT INTO ${KEYSPACE}.messages_by_channel
-    (channel_id, bucket, message_id, author_id, content, mentions, mentioned_roles, edited, deleted)
-  VALUES (?, ?, ?, ?, ?, ?, ?, false, false)
+    (channel_id, bucket, message_id, author_id, content, mentions, mentioned_roles, mentions_everyone, edited, deleted)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, false, false)
 `;
 
 const INSERT_MESSAGE_BY_ID_CQL = `
@@ -103,7 +106,7 @@ const INSERT_MESSAGE_BY_ID_CQL = `
 `;
 
 const SELECT_MESSAGE_BY_CHANNEL_CQL = `
-  SELECT author_id, content, mentions, mentioned_roles, edited, deleted
+  SELECT author_id, content, mentions, mentioned_roles, mentions_everyone, edited, deleted
   FROM ${KEYSPACE}.messages_by_channel
   WHERE channel_id = ? AND bucket = ? AND message_id = ?
 `;
@@ -139,6 +142,8 @@ export interface SendMessageInput {
   mentions: string[];
   /** Ids de roles mencionados (`<@&roleId>`), ya validados (CA2). */
   mentionedRoles?: string[];
+  /** `true` si `@everyone` fue validado (CA3); default false. */
+  mentionsEveryone?: boolean;
 }
 
 export interface SendMessageResult {
@@ -154,6 +159,7 @@ export const sendMessage = async ({
   clientMsgId,
   mentions,
   mentionedRoles = [],
+  mentionsEveryone = false,
 }: SendMessageInput): Promise<SendMessageResult> => {
   const client = getCassandraClient();
   const now = new Date();
@@ -215,6 +221,7 @@ export const sendMessage = async ({
         content: row.get('content') as string,
         mentions: toUuidStringArray(row.get('mentions')),
         mentionedRoles: toUuidStringArray(row.get('mentioned_roles')),
+        mentionsEveryone: (row.get('mentions_everyone') as boolean | null) === true,
         edited: row.get('edited') as boolean,
         deleted: row.get('deleted') as boolean,
         createdAt: TimeUuid.fromString(existing.messageId).getDate().toISOString(),
@@ -230,7 +237,7 @@ export const sendMessage = async ({
   await Promise.all([
     client.execute(
       INSERT_MESSAGE_BY_CHANNEL_CQL,
-      [channelId, bucket, messageId, authorId, content, mentions, mentionedRoles],
+      [channelId, bucket, messageId, authorId, content, mentions, mentionedRoles, mentionsEveryone],
       { prepare: true },
     ),
     client.execute(INSERT_MESSAGE_BY_ID_CQL, [messageId, channelId, bucket, authorId], {
@@ -248,6 +255,7 @@ export const sendMessage = async ({
       content,
       mentions,
       mentionedRoles,
+      mentionsEveryone,
       edited: false,
       deleted: false,
       createdAt: messageId.getDate().toISOString(),
@@ -301,6 +309,7 @@ export const editMessage = async ({
   // se devuelven las persistidas tal cual.
   const mentions = currentRow ? toUuidStringArray(currentRow.get('mentions')) : [];
   const mentionedRoles = currentRow ? toUuidStringArray(currentRow.get('mentioned_roles')) : [];
+  const mentionsEveryone = currentRow ? currentRow.get('mentions_everyone') === true : false;
 
   await client.execute(UPDATE_MESSAGE_CONTENT_CQL, [newContent, channelId, bucket, messageId], {
     prepare: true,
@@ -325,6 +334,7 @@ export const editMessage = async ({
     content: newContent,
     mentions,
     mentionedRoles,
+    mentionsEveryone,
     edited: true,
     deleted,
     createdAt: TimeUuid.fromString(messageId).getDate().toISOString(),
