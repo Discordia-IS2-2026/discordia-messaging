@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS messages_by_channel (
     message_id   timeuuid,     -- ordena cronológicamente y es único
     author_id    uuid,
     content      text,
+    mentions     set<uuid>,    -- ids de usuarios mencionados, validados server-side
     edited       boolean,
     deleted      boolean,
     PRIMARY KEY ((channel_id, bucket), message_id)
