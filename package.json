@@ -15,7 +15,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
-    "db:migrate": "docker compose exec -T cassandra cqlsh -f /db/schema.cql"
+    "db:migrate": "docker compose exec -T cassandra cqlsh -f /db/schema.cql",
+    "search:backfill": "tsx src/jobs/backfill-search.ts"
   },
   "dependencies": {
     "@socket.io/redis-adapter": "^8.3.0",
