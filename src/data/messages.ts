@@ -1,11 +1,11 @@
-import { types } from 'cassandra-driver';
+import { types } from "cassandra-driver";
 
-import { config } from '../config/index.js';
-import { getCassandraClient } from '../infra/cassandra.js';
-import { loggerFor } from '../logging/logger.js';
-import { bucketFor } from './bucket.js';
+import { config } from "../config/index.js";
+import { getCassandraClient } from "../infra/cassandra.js";
+import { loggerFor } from "../logging/logger.js";
+import { bucketFor } from "./bucket.js";
 
-const logger = loggerFor('messages');
+const logger = loggerFor("messages");
 const { TimeUuid } = types;
 const KEYSPACE = config.cassandra.keyspace;
 
@@ -17,6 +17,8 @@ export interface Message {
   content: string;
   /** Ids de usuarios mencionados, ya validados contra los miembros del servidor. */
   mentions: string[];
+  /** Ids de roles mencionados (`<@&roleId>`), ya validados (CA2). */
+  mentionedRoles: string[];
   edited: boolean;
   deleted: boolean;
   createdAt: string;
@@ -33,17 +35,17 @@ export interface Message {
 export class ForbiddenMessageActionError extends Error {
   constructor(message: string) {
     super(message);
-    this.name = 'ForbiddenMessageActionError';
+    this.name = "ForbiddenMessageActionError";
   }
 }
 
 /** Forma del JSON guardado en idempotency_store.context (ver ADR-0002). */
 interface IdempotencyContext {
-  type: 'message.send';
+  type: "message.send";
   channelId: string;
   bucket: number;
   messageId: string;
-  status: 'persisted';
+  status: "persisted";
 }
 
 const parseIdempotencyContext = (raw: string): IdempotencyContext =>
@@ -56,14 +58,23 @@ const parseIdempotencyContext = (raw: string): IdempotencyContext =>
  * delgada").
  */
 const redactIfDeleted = (message: Message): Message =>
-  message.deleted ? { ...message, content: '', mentions: [], reactionsCount: 0 } : message;
+  message.deleted
+    ? {
+        ...message,
+        content: "",
+        mentions: [],
+        mentionedRoles: [],
+        reactionsCount: 0,
+      }
+    : message;
 
 /** Normaliza la columna set<uuid> (array o Set; null/ausente) a string[]. */
 export const toUuidStringArray = (value: unknown): string[] => {
   if (value === null || value === undefined) {
     return [];
   }
-  const items = value instanceof Set ? [...value] : Array.isArray(value) ? value : [];
+  const items =
+    value instanceof Set ? [...value] : Array.isArray(value) ? value : [];
   return items.map((item) => String(item));
 };
 
@@ -83,8 +94,8 @@ const INSERT_IDEMPOTENCY_CQL = `
 
 const INSERT_MESSAGE_BY_CHANNEL_CQL = `
   INSERT INTO ${KEYSPACE}.messages_by_channel
-    (channel_id, bucket, message_id, author_id, content, mentions, edited, deleted)
-  VALUES (?, ?, ?, ?, ?, ?, false, false)
+    (channel_id, bucket, message_id, author_id, content, mentions, mentioned_roles, edited, deleted)
+  VALUES (?, ?, ?, ?, ?, ?, ?, false, false)
 `;
 
 const INSERT_MESSAGE_BY_ID_CQL = `
@@ -93,7 +104,7 @@ const INSERT_MESSAGE_BY_ID_CQL = `
 `;
 
 const SELECT_MESSAGE_BY_CHANNEL_CQL = `
-  SELECT author_id, content, mentions, edited, deleted
+  SELECT author_id, content, mentions, mentioned_roles, edited, deleted
   FROM ${KEYSPACE}.messages_by_channel
   WHERE channel_id = ? AND bucket = ? AND message_id = ?
 `;
@@ -127,6 +138,8 @@ export interface SendMessageInput {
   clientMsgId: string;
   /** Ids de usuarios mencionados, ya validados (src/infra/mentions.ts). */
   mentions: string[];
+  /** Ids de roles mencionados (`<@&roleId>`), ya validados (CA2). */
+  mentionedRoles?: string[];
 }
 
 export interface SendMessageResult {
@@ -141,6 +154,7 @@ export const sendMessage = async ({
   content,
   clientMsgId,
   mentions,
+  mentionedRoles = [],
 }: SendMessageInput): Promise<SendMessageResult> => {
   const client = getCassandraClient();
   const now = new Date();
@@ -150,11 +164,11 @@ export const sendMessage = async ({
   const bucket = bucketFor(now);
 
   const context: IdempotencyContext = {
-    type: 'message.send',
+    type: "message.send",
     channelId,
     bucket,
     messageId: messageId.toString(),
-    status: 'persisted',
+    status: "persisted",
   };
 
   const idempotencyResult = await client.execute(
@@ -170,7 +184,8 @@ export const sendMessage = async ({
   );
 
   if (!idempotencyResult.wasApplied()) {
-    const existingRaw = idempotencyResult.first()?.get('context') as string | undefined;
+    const existingRaw = idempotencyResult.first()?.get("context") as
+      string | undefined;
     if (!existingRaw) {
       throw new Error(
         `idempotency_store row for clientMsgId=${clientMsgId} has no context; data may be corrupt`,
@@ -178,7 +193,10 @@ export const sendMessage = async ({
     }
     const existing = parseIdempotencyContext(existingRaw);
 
-    logger.info({ clientMsgId, messageId: existing.messageId }, 'sendMessage: idempotent replay');
+    logger.info(
+      { clientMsgId, messageId: existing.messageId },
+      "sendMessage: idempotent replay",
+    );
 
     const row = (
       await client.execute(
@@ -198,12 +216,15 @@ export const sendMessage = async ({
       message: redactIfDeleted({
         messageId: existing.messageId,
         channelId: existing.channelId,
-        authorId: (row.get('author_id') as types.Uuid).toString(),
-        content: row.get('content') as string,
-        mentions: toUuidStringArray(row.get('mentions')),
-        edited: row.get('edited') as boolean,
-        deleted: row.get('deleted') as boolean,
-        createdAt: TimeUuid.fromString(existing.messageId).getDate().toISOString(),
+        authorId: (row.get("author_id") as types.Uuid).toString(),
+        content: row.get("content") as string,
+        mentions: toUuidStringArray(row.get("mentions")),
+        mentionedRoles: toUuidStringArray(row.get("mentioned_roles")),
+        edited: row.get("edited") as boolean,
+        deleted: row.get("deleted") as boolean,
+        createdAt: TimeUuid.fromString(existing.messageId)
+          .getDate()
+          .toISOString(),
         reactionsCount: 0,
         clientMsgId,
       }),
@@ -216,15 +237,30 @@ export const sendMessage = async ({
   await Promise.all([
     client.execute(
       INSERT_MESSAGE_BY_CHANNEL_CQL,
-      [channelId, bucket, messageId, authorId, content, mentions],
+      [
+        channelId,
+        bucket,
+        messageId,
+        authorId,
+        content,
+        mentions,
+        mentionedRoles,
+      ],
       { prepare: true },
     ),
-    client.execute(INSERT_MESSAGE_BY_ID_CQL, [messageId, channelId, bucket, authorId], {
-      prepare: true,
-    }),
+    client.execute(
+      INSERT_MESSAGE_BY_ID_CQL,
+      [messageId, channelId, bucket, authorId],
+      {
+        prepare: true,
+      },
+    ),
   ]);
 
-  logger.info({ clientMsgId, messageId: messageId.toString(), channelId }, 'message sent');
+  logger.info(
+    { clientMsgId, messageId: messageId.toString(), channelId },
+    "message sent",
+  );
 
   return {
     message: {
@@ -233,6 +269,7 @@ export const sendMessage = async ({
       authorId,
       content,
       mentions,
+      mentionedRoles,
       edited: false,
       deleted: false,
       createdAt: messageId.getDate().toISOString(),
@@ -257,16 +294,18 @@ export const editMessage = async ({
   const client = getCassandraClient();
 
   const indexRow = (
-    await client.execute(SELECT_MESSAGE_INDEX_CQL, [messageId], { prepare: true })
+    await client.execute(SELECT_MESSAGE_INDEX_CQL, [messageId], {
+      prepare: true,
+    })
   ).first();
 
   if (!indexRow) {
     return null;
   }
 
-  const channelId = (indexRow.get('channel_id') as types.Uuid).toString();
-  const bucket = indexRow.get('bucket') as number;
-  const realAuthorId = (indexRow.get('author_id') as types.Uuid).toString();
+  const channelId = (indexRow.get("channel_id") as types.Uuid).toString();
+  const bucket = indexRow.get("bucket") as number;
+  const realAuthorId = (indexRow.get("author_id") as types.Uuid).toString();
 
   if (realAuthorId !== authorId) {
     throw new ForbiddenMessageActionError(
@@ -275,27 +314,40 @@ export const editMessage = async ({
   }
 
   const currentRow = (
-    await client.execute(SELECT_MESSAGE_BY_CHANNEL_CQL, [channelId, bucket, messageId], {
-      prepare: true,
-    })
+    await client.execute(
+      SELECT_MESSAGE_BY_CHANNEL_CQL,
+      [channelId, bucket, messageId],
+      {
+        prepare: true,
+      },
+    )
   ).first();
-  const deleted = currentRow ? (currentRow.get('deleted') as boolean) : false;
+  const deleted = currentRow ? (currentRow.get("deleted") as boolean) : false;
   // Editar no recalcula menciones (fuera de alcance re-notificar por edición):
   // se devuelven las persistidas tal cual.
-  const mentions = currentRow ? toUuidStringArray(currentRow.get('mentions')) : [];
+  const mentions = currentRow
+    ? toUuidStringArray(currentRow.get("mentions"))
+    : [];
+  const mentionedRoles = currentRow
+    ? toUuidStringArray(currentRow.get("mentioned_roles"))
+    : [];
 
-  await client.execute(UPDATE_MESSAGE_CONTENT_CQL, [newContent, channelId, bucket, messageId], {
-    prepare: true,
-  });
+  await client.execute(
+    UPDATE_MESSAGE_CONTENT_CQL,
+    [newContent, channelId, bucket, messageId],
+    {
+      prepare: true,
+    },
+  );
 
   const reactionsCountRow = (
     await client.execute(COUNT_REACTIONS_CQL, [messageId], { prepare: true })
   ).first();
   const reactionsCount = reactionsCountRow
-    ? (reactionsCountRow.get('count') as types.Long).toNumber()
+    ? (reactionsCountRow.get("count") as types.Long).toNumber()
     : 0;
 
-  logger.info({ messageId, channelId, authorId }, 'message edited');
+  logger.info({ messageId, channelId, authorId }, "message edited");
 
   // Decisión: no se bloquea editar un mensaje ya borrado (el contrato no lo
   // menciona) — se permite la escritura y se redacta la respuesta con el
@@ -306,6 +358,7 @@ export const editMessage = async ({
     authorId: realAuthorId,
     content: newContent,
     mentions,
+    mentionedRoles,
     edited: true,
     deleted,
     createdAt: TimeUuid.fromString(messageId).getDate().toISOString(),
@@ -331,16 +384,18 @@ export const deleteMessage = async ({
   const client = getCassandraClient();
 
   const indexRow = (
-    await client.execute(SELECT_MESSAGE_INDEX_CQL, [messageId], { prepare: true })
+    await client.execute(SELECT_MESSAGE_INDEX_CQL, [messageId], {
+      prepare: true,
+    })
   ).first();
 
   if (!indexRow) {
     return null;
   }
 
-  const channelId = (indexRow.get('channel_id') as types.Uuid).toString();
-  const bucket = indexRow.get('bucket') as number;
-  const realAuthorId = (indexRow.get('author_id') as types.Uuid).toString();
+  const channelId = (indexRow.get("channel_id") as types.Uuid).toString();
+  const bucket = indexRow.get("bucket") as number;
+  const realAuthorId = (indexRow.get("author_id") as types.Uuid).toString();
 
   if (realAuthorId !== authorId) {
     throw new ForbiddenMessageActionError(
@@ -349,18 +404,26 @@ export const deleteMessage = async ({
   }
 
   const currentRow = (
-    await client.execute(SELECT_MESSAGE_BY_CHANNEL_CQL, [channelId, bucket, messageId], {
-      prepare: true,
-    })
+    await client.execute(
+      SELECT_MESSAGE_BY_CHANNEL_CQL,
+      [channelId, bucket, messageId],
+      {
+        prepare: true,
+      },
+    )
   ).first();
-  const content = currentRow ? (currentRow.get('content') as string) : '';
-  const edited = currentRow ? (currentRow.get('edited') as boolean) : false;
+  const content = currentRow ? (currentRow.get("content") as string) : "";
+  const edited = currentRow ? (currentRow.get("edited") as boolean) : false;
 
-  await client.execute(UPDATE_MESSAGE_DELETED_CQL, [channelId, bucket, messageId], {
-    prepare: true,
-  });
+  await client.execute(
+    UPDATE_MESSAGE_DELETED_CQL,
+    [channelId, bucket, messageId],
+    {
+      prepare: true,
+    },
+  );
 
-  logger.info({ messageId, channelId, authorId }, 'message deleted (soft)');
+  logger.info({ messageId, channelId, authorId }, "message deleted (soft)");
 
   return { channelId, content, edited };
 };

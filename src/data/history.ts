@@ -1,23 +1,23 @@
-import type { types } from 'cassandra-driver';
+import type { types } from "cassandra-driver";
 
-import { config } from '../config/index.js';
-import { getCassandraClient } from '../infra/cassandra.js';
-import { loggerFor } from '../logging/logger.js';
-import { currentBucket } from './bucket.js';
+import { config } from "../config/index.js";
+import { getCassandraClient } from "../infra/cassandra.js";
+import { loggerFor } from "../logging/logger.js";
+import { currentBucket } from "./bucket.js";
 import {
   bucketForMessageId,
   createdAtForMessageId,
   toUuidStringArray,
   type Message,
-} from './messages.js';
+} from "./messages.js";
 
-const logger = loggerFor('history');
+const logger = loggerFor("history");
 const KEYSPACE = config.cassandra.keyspace;
 
 const MAX_BUCKETS_TRAVERSED = 2;
 const MAX_PAGE_SIZE = 100;
 
-export type HistoryDirection = 'before' | 'after';
+export type HistoryDirection = "before" | "after";
 
 export interface DecodedCursor {
   bucket: number;
@@ -27,7 +27,7 @@ export interface DecodedCursor {
 export class InvalidCursorError extends Error {
   constructor(message: string) {
     super(message);
-    this.name = 'InvalidCursorError';
+    this.name = "InvalidCursorError";
   }
 }
 
@@ -41,7 +41,7 @@ export const decodeMessageCursor = (raw: string): DecodedCursor => {
   // de resume como el último message_id recibido). El bucket se puede derivar
   // del timestamp embebido del timeuuid porque sendMessage inserta con el
   // mismo Date para messageId y bucket.
-  const sep = raw.indexOf(':');
+  const sep = raw.indexOf(":");
   if (sep > 0 && sep < raw.length - 1) {
     const bucket = Number.parseInt(raw.slice(0, sep), 10);
     const messageId = raw.slice(sep + 1);
@@ -66,20 +66,21 @@ interface RawMessage {
   authorId: types.Uuid;
   content: string;
   mentions: string[];
+  mentionedRoles: string[];
   edited: boolean;
   deleted: boolean;
 }
 
 const SELECT_MESSAGES_BASE = `
-  SELECT message_id, author_id, content, mentions, edited, deleted
+  SELECT message_id, author_id, content, mentions, mentioned_roles, edited, deleted
   FROM ${KEYSPACE}.messages_by_channel
   WHERE channel_id = ? AND bucket = ?
 `;
 
-const selectMessagesCql = (bound: 'lt' | 'gt' | null): string =>
-  bound === 'lt'
+const selectMessagesCql = (bound: "lt" | "gt" | null): string =>
+  bound === "lt"
     ? `${SELECT_MESSAGES_BASE} AND message_id < ? LIMIT ?`
-    : bound === 'gt'
+    : bound === "gt"
       ? `${SELECT_MESSAGES_BASE} AND message_id > ? LIMIT ?`
       : `${SELECT_MESSAGES_BASE} LIMIT ?`;
 
@@ -89,7 +90,7 @@ const fetchBucketPage = async (
   opts: { before?: string; after?: string; limit: number },
 ): Promise<{ rows: RawMessage[]; pageFull: boolean }> => {
   const client = getCassandraClient();
-  const bound = opts.before ? 'lt' : opts.after ? 'gt' : null;
+  const bound = opts.before ? "lt" : opts.after ? "gt" : null;
   const params: (string | number)[] = [channelId, bucket];
   if (opts.before) {
     params.push(opts.before);
@@ -99,14 +100,17 @@ const fetchBucketPage = async (
   }
   params.push(opts.limit);
 
-  const result = await client.execute(selectMessagesCql(bound), params, { prepare: true });
+  const result = await client.execute(selectMessagesCql(bound), params, {
+    prepare: true,
+  });
   const rows: RawMessage[] = result.rows.map((row) => ({
-    messageId: row.get('message_id') as types.Uuid,
-    authorId: row.get('author_id') as types.Uuid,
-    content: row.get('content') as string,
-    mentions: toUuidStringArray(row.get('mentions')),
-    edited: row.get('edited') as boolean,
-    deleted: row.get('deleted') as boolean,
+    messageId: row.get("message_id") as types.Uuid,
+    authorId: row.get("author_id") as types.Uuid,
+    content: row.get("content") as string,
+    mentions: toUuidStringArray(row.get("mentions")),
+    mentionedRoles: toUuidStringArray(row.get("mentioned_roles")),
+    edited: row.get("edited") as boolean,
+    deleted: row.get("deleted") as boolean,
   }));
   return { rows, pageFull: rows.length >= opts.limit };
 };
@@ -118,23 +122,33 @@ const SELECT_REACTION_COUNTS_CQL = `
   GROUP BY message_id
 `;
 
-const reactionCountsByIds = async (messageIds: string[]): Promise<Map<string, number>> => {
+const reactionCountsByIds = async (
+  messageIds: string[],
+): Promise<Map<string, number>> => {
   if (messageIds.length === 0) {
     return new Map();
   }
   const client = getCassandraClient();
-  const result = await client.execute(SELECT_REACTION_COUNTS_CQL, [messageIds], { prepare: true });
+  const result = await client.execute(
+    SELECT_REACTION_COUNTS_CQL,
+    [messageIds],
+    { prepare: true },
+  );
   const counts = new Map<string, number>();
   for (const row of result.rows) {
     counts.set(
-      (row.get('message_id') as types.Uuid).toString(),
-      (row.get('count') as types.Long).toNumber(),
+      (row.get("message_id") as types.Uuid).toString(),
+      (row.get("count") as types.Long).toNumber(),
     );
   }
   return counts;
 };
 
-const toWireMessage = (raw: RawMessage, channelId: string, reactionsCount: number): Message => {
+const toWireMessage = (
+  raw: RawMessage,
+  channelId: string,
+  reactionsCount: number,
+): Message => {
   const messageId = raw.messageId.toString();
   const createdAt = createdAtForMessageId(messageId);
   if (raw.deleted) {
@@ -144,8 +158,9 @@ const toWireMessage = (raw: RawMessage, channelId: string, reactionsCount: numbe
       authorId: raw.authorId.toString(),
       edited: raw.edited,
       deleted: true,
-      content: '',
+      content: "",
       mentions: [],
+      mentionedRoles: [],
       createdAt,
       reactionsCount: 0,
     };
@@ -156,6 +171,7 @@ const toWireMessage = (raw: RawMessage, channelId: string, reactionsCount: numbe
     authorId: raw.authorId.toString(),
     content: raw.content,
     mentions: raw.mentions,
+    mentionedRoles: raw.mentionedRoles,
     edited: raw.edited,
     deleted: false,
     createdAt,
@@ -179,14 +195,16 @@ export interface HistoryPage {
 export const getMessages = async ({
   channelId,
   cursor = null,
-  direction = 'before',
+  direction = "before",
   limit = 50,
 }: GetMessagesInput): Promise<HistoryPage> => {
   const pageSize = Math.min(Math.max(limit, 1), MAX_PAGE_SIZE);
   const decoded = cursor ? decodeMessageCursor(cursor) : null;
 
-  if (direction === 'after' && decoded === null) {
-    throw new InvalidCursorError('direction=after requires a cursor (last received message id)');
+  if (direction === "after" && decoded === null) {
+    throw new InvalidCursorError(
+      "direction=after requires a cursor (last received message id)",
+    );
   }
 
   const raw: RawMessage[] = [];
@@ -194,34 +212,45 @@ export const getMessages = async ({
   let bound: { before?: string; after?: string } =
     decoded === null
       ? {}
-      : direction === 'before'
+      : direction === "before"
         ? { before: decoded.messageId }
         : { after: decoded.messageId };
   let remaining = pageSize;
 
-  for (let traversed = 0; traversed < MAX_BUCKETS_TRAVERSED && remaining > 0; traversed += 1) {
-    const { rows, pageFull } = await fetchBucketPage(channelId, bucket, { ...bound, limit: remaining });
+  for (
+    let traversed = 0;
+    traversed < MAX_BUCKETS_TRAVERSED && remaining > 0;
+    traversed += 1
+  ) {
+    const { rows, pageFull } = await fetchBucketPage(channelId, bucket, {
+      ...bound,
+      limit: remaining,
+    });
     raw.push(...rows);
     remaining -= rows.length;
     if (pageFull) {
       break;
     }
-    bucket += direction === 'before' ? -1 : 1;
+    bucket += direction === "before" ? -1 : 1;
     bound = {};
   }
 
   if (raw.length === 0) {
-    logger.info({ channelId, direction }, 'history: no messages found');
+    logger.info({ channelId, direction }, "history: no messages found");
     return { items: [], nextCursor: null, prevCursor: null };
   }
 
-  const counts = await reactionCountsByIds(raw.map((r) => r.messageId.toString()));
+  const counts = await reactionCountsByIds(
+    raw.map((r) => r.messageId.toString()),
+  );
 
   // El clustering es DESC; se revierte para entregar la página cronológica ascendente (CA3).
   raw.reverse();
-  const items = raw.map((r) => toWireMessage(r, channelId, counts.get(r.messageId.toString()) ?? 0));
+  const items = raw.map((r) =>
+    toWireMessage(r, channelId, counts.get(r.messageId.toString()) ?? 0),
+  );
 
-  if (direction === 'after') {
+  if (direction === "after") {
     return { items, nextCursor: null, prevCursor: null };
   }
 

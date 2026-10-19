@@ -1,25 +1,25 @@
-import type { Server as HttpServer } from 'node:http';
+import type { Server as HttpServer } from "node:http";
 
-import { createAdapter } from '@socket.io/redis-adapter';
-import jwt from 'jsonwebtoken';
-import { Server } from 'socket.io';
-import type { Socket } from 'socket.io';
+import { createAdapter } from "@socket.io/redis-adapter";
+import jwt from "jsonwebtoken";
+import { Server } from "socket.io";
+import type { Socket } from "socket.io";
 
-import { config } from '../config/index.js';
-import { isChannelDeleted } from '../data/channels.js';
-import { requireMembership } from '../infra/membership.js';
-import { getRedisPubClient, getRedisSubClient } from '../infra/redis.js';
-import { isTokenRevoked } from '../infra/revocation.js';
-import { loggerFor } from '../logging/logger.js';
-import { UUID_RE } from '../validation.js';
-import { userRoom } from './rooms.js';
+import { config } from "../config/index.js";
+import { isChannelDeleted } from "../data/channels.js";
+import { requireMembership } from "../infra/membership.js";
+import { getRedisPubClient, getRedisSubClient } from "../infra/redis.js";
+import { isTokenRevoked } from "../infra/revocation.js";
+import { loggerFor } from "../logging/logger.js";
+import { UUID_RE } from "../validation.js";
+import { userRoom } from "./rooms.js";
 
-const logger = loggerFor('ws');
+const logger = loggerFor("ws");
 
 interface AccessTokenPayload {
   sub: string;
-  rol: 'user' | 'staff';
-  type: 'access' | 'refresh';
+  rol: "user" | "staff";
+  type: "access" | "refresh";
   iat?: number;
 }
 
@@ -27,17 +27,24 @@ interface AccessTokenPayload {
 // y lo verifica con JWT_SECRET, el mismo secreto que comparte con discordia-gateway y discordia-users.
 // Si la firma no es valida, o el JWT es de tipo "refresh" (no deberia
 // usarse para autenticar nada mas que /auth/refresh), se rechaza.
-const verifyAccessToken = (socket: Socket): { userId: string; issuedAt?: number } | undefined => {
+const verifyAccessToken = (
+  socket: Socket,
+): { userId: string; issuedAt?: number } | undefined => {
   const token: unknown = socket.handshake.auth?.token;
-  if (typeof token !== 'string' || token.length === 0) {
+  if (typeof token !== "string" || token.length === 0) {
     return undefined;
   }
 
   try {
     const payload = jwt.verify(token, config.jwtSecret) as AccessTokenPayload;
-    return payload.type === 'access' ? { userId: payload.sub, issuedAt: payload.iat } : undefined;
+    return payload.type === "access"
+      ? { userId: payload.sub, issuedAt: payload.iat }
+      : undefined;
   } catch (error) {
-    logger.warn({ err: error, socketId: socket.id }, 'invalid or expired access token in handshake');
+    logger.warn(
+      { err: error, socketId: socket.id },
+      "invalid or expired access token in handshake",
+    );
     return undefined;
   }
 };
@@ -45,7 +52,7 @@ const verifyAccessToken = (socket: Socket): { userId: string; issuedAt?: number 
 const extractChannelId = (socket: Socket): string | undefined => {
   const raw = socket.handshake.query.channelId;
   const value = Array.isArray(raw) ? raw[0] : raw;
-  return typeof value === 'string' && value.length > 0 ? value : undefined;
+  return typeof value === "string" && value.length > 0 ? value : undefined;
 };
 
 /**
@@ -61,8 +68,8 @@ const extractChannelId = (socket: Socket): string | undefined => {
 export const createSocketServer = (httpServer: HttpServer): Server => {
   if (!config.skipMembershipCheck && !config.serversServiceUrl) {
     logger.warn(
-      'SERVERS_SERVICE_URL no está configurada y SKIP_MEMBERSHIP_CHECK es false: ' +
-        'TODAS las conexiones WebSocket van a ser rechazadas hasta que se configure una de las dos',
+      "SERVERS_SERVICE_URL no está configurada y SKIP_MEMBERSHIP_CHECK es false: " +
+        "TODAS las conexiones WebSocket van a ser rechazadas hasta que se configure una de las dos",
     );
   }
 
@@ -74,22 +81,25 @@ export const createSocketServer = (httpServer: HttpServer): Server => {
   io.use((socket, next) => {
     const identity = verifyAccessToken(socket);
     if (!identity) {
-      next(new Error('missing or invalid access token in handshake auth'));
+      next(new Error("missing or invalid access token in handshake auth"));
       return;
     }
 
     isTokenRevoked(identity.userId, identity.issuedAt)
       .then((revoked) => {
         if (revoked) {
-          next(new Error('access token has been revoked'));
+          next(new Error("access token has been revoked"));
           return;
         }
         socket.data.authenticatedUserId = identity.userId;
         next();
       })
       .catch((error: unknown) => {
-        logger.error({ err: error, userId: identity.userId }, 'revocation check failed');
-        next(new Error('revocation check failed'));
+        logger.error(
+          { err: error, userId: identity.userId },
+          "revocation check failed",
+        );
+        next(new Error("revocation check failed"));
       });
   });
 
@@ -99,25 +109,25 @@ export const createSocketServer = (httpServer: HttpServer): Server => {
 
     const channelId = extractChannelId(socket);
     if (!channelId) {
-      next(new Error('missing channelId in handshake query'));
+      next(new Error("missing channelId in handshake query"));
       return;
     }
     if (!UUID_RE.test(channelId)) {
-      next(new Error('invalid channelId format'));
+      next(new Error("invalid channelId format"));
       return;
     }
 
     isChannelDeleted(channelId)
       .then((deleted) => {
         if (deleted) {
-          next(new Error('channel has been deleted'));
+          next(new Error("channel has been deleted"));
           return;
         }
 
         if (config.skipMembershipCheck) {
           logger.warn(
             { userId, channelId, socketId: socket.id },
-            'membership check skipped — dev mode',
+            "membership check skipped — dev mode",
           );
           socket.data.userId = userId;
           socket.data.channelId = channelId;
@@ -128,7 +138,11 @@ export const createSocketServer = (httpServer: HttpServer): Server => {
         requireMembership(userId, channelId)
           .then((allowed) => {
             if (!allowed) {
-              next(new Error(`user ${userId} does not have access to channel ${channelId}`));
+              next(
+                new Error(
+                  `user ${userId} does not have access to channel ${channelId}`,
+                ),
+              );
               return;
             }
             socket.data.userId = userId;
@@ -136,30 +150,39 @@ export const createSocketServer = (httpServer: HttpServer): Server => {
             next();
           })
           .catch((error: unknown) => {
-            logger.error({ err: error, userId, channelId }, 'membership check failed');
-            next(new Error('membership check failed'));
+            logger.error(
+              { err: error, userId, channelId },
+              "membership check failed",
+            );
+            next(new Error("membership check failed"));
           });
       })
       .catch((error: unknown) => {
-        logger.error({ err: error, userId, channelId }, 'channel deletion check failed');
-        next(new Error('channel deletion check failed'));
+        logger.error(
+          { err: error, userId, channelId },
+          "channel deletion check failed",
+        );
+        next(new Error("channel deletion check failed"));
       });
   });
 
-  io.on('connection', (socket) => {
+  io.on("connection", (socket) => {
     const userId = socket.data.userId as string;
     const channelId = socket.data.channelId as string;
 
     socket.join(channelId);
     socket.join(userRoom(userId));
-    logger.info({ socketId: socket.id, userId, channelId }, 'socket connected');
+    logger.info({ socketId: socket.id, userId, channelId }, "socket connected");
 
-    socket.on('disconnect', (reason) => {
-      logger.info({ socketId: socket.id, userId, channelId, reason }, 'socket disconnected');
+    socket.on("disconnect", (reason) => {
+      logger.info(
+        { socketId: socket.id, userId, channelId, reason },
+        "socket disconnected",
+      );
     });
   });
 
-  logger.info('Socket.IO server attached');
+  logger.info("Socket.IO server attached");
 
   return io;
 };

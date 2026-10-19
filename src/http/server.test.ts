@@ -1,22 +1,22 @@
-import request from 'supertest';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import request from "supertest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { ForbiddenMessageActionError } from '../data/messages.js';
-import { InvalidCursorError } from '../data/history.js';
-import { MembershipCheckError } from '../infra/membership.js';
-import type * as ChannelsModule from '../data/channels.js';
-import type * as HistoryModule from '../data/history.js';
-import type * as MembershipModule from '../infra/membership.js';
-import type * as MessagesModule from '../data/messages.js';
-import type * as ReactionsModule from '../data/reactions.js';
+import { ForbiddenMessageActionError } from "../data/messages.js";
+import { InvalidCursorError } from "../data/history.js";
+import { MembershipCheckError } from "../infra/membership.js";
+import type * as ChannelsModule from "../data/channels.js";
+import type * as HistoryModule from "../data/history.js";
+import type * as MembershipModule from "../infra/membership.js";
+import type * as MessagesModule from "../data/messages.js";
+import type * as ReactionsModule from "../data/reactions.js";
 
-const MESSAGE_ID = '22222222-3333-4444-5555-666666666666';
+const MESSAGE_ID = "22222222-3333-4444-5555-666666666666";
 
 const mocks = vi.hoisted(() => ({
   isChannelDeleted: vi.fn(),
   requireMembership: vi.fn(),
   checkChannelMembership: vi.fn(),
-  resolveMentionedMembers: vi.fn(),
+  resolveMentions: vi.fn(),
   getMessages: vi.fn(),
   sendMessage: vi.fn(),
   editMessage: vi.fn(),
@@ -27,17 +27,17 @@ const mocks = vi.hoisted(() => ({
   publishEvent: vi.fn(),
 }));
 
-vi.mock('../data/channels.js', async (importOriginal) => {
+vi.mock("../data/channels.js", async (importOriginal) => {
   const actual = await importOriginal<typeof ChannelsModule>();
   return { ...actual, isChannelDeleted: mocks.isChannelDeleted };
 });
 
-vi.mock('../data/history.js', async (importOriginal) => {
+vi.mock("../data/history.js", async (importOriginal) => {
   const actual = await importOriginal<typeof HistoryModule>();
   return { ...actual, getMessages: mocks.getMessages };
 });
 
-vi.mock('../infra/membership.js', async (importOriginal) => {
+vi.mock("../infra/membership.js", async (importOriginal) => {
   const actual = await importOriginal<typeof MembershipModule>();
   return {
     ...actual,
@@ -46,11 +46,11 @@ vi.mock('../infra/membership.js', async (importOriginal) => {
   };
 });
 
-vi.mock('../infra/mentions.js', () => ({
-  resolveMentionedMembers: mocks.resolveMentionedMembers,
+vi.mock("../infra/mentions.js", () => ({
+  resolveMentions: mocks.resolveMentions,
 }));
 
-vi.mock('../data/messages.js', async (importOriginal) => {
+vi.mock("../data/messages.js", async (importOriginal) => {
   const actual = await importOriginal<typeof MessagesModule>();
   return {
     ...actual,
@@ -60,7 +60,7 @@ vi.mock('../data/messages.js', async (importOriginal) => {
   };
 });
 
-vi.mock('../data/reactions.js', async (importOriginal) => {
+vi.mock("../data/reactions.js", async (importOriginal) => {
   const actual = await importOriginal<typeof ReactionsModule>();
   return {
     ...actual,
@@ -70,26 +70,27 @@ vi.mock('../data/reactions.js', async (importOriginal) => {
   };
 });
 
-vi.mock('../infra/rabbitmq.js', () => ({
+vi.mock("../infra/rabbitmq.js", () => ({
   publishEvent: mocks.publishEvent,
 }));
 
-import { createApp } from './server.js';
+import { createApp } from "./server.js";
 
-const CHANNEL = '11111111-2222-3333-4444-555555555555';
-const SERVER_ID = '99999999-8888-4777-8666-555555555555';
-const MENTIONED = 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff';
+const CHANNEL = "11111111-2222-3333-4444-555555555555";
+const SERVER_ID = "99999999-8888-4777-8666-555555555555";
+const MENTIONED = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff";
+const ROLE = "dddddddd-eeee-ffff-0000-111111111111";
 
 /** Payload (2º argumento) de la única llamada a publishEvent. */
 const publishedPayload = (): Record<string, unknown> => {
   expect(mocks.publishEvent).toHaveBeenCalledTimes(1);
   return mocks.publishEvent.mock.calls[0]![1] as Record<string, unknown>;
 };
-const AUTHOR = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+const AUTHOR = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 
 const app = createApp();
 
-describe('GET /channels/:channelId/messages', () => {
+describe("GET /channels/:channelId/messages", () => {
   beforeEach(() => {
     mocks.getMessages.mockReset();
     mocks.sendMessage.mockReset();
@@ -102,116 +103,121 @@ describe('GET /channels/:channelId/messages', () => {
     mocks.requireMembership.mockResolvedValue(true);
   });
 
-  it('devuelve 200 con la página del historial', async () => {
+  it("devuelve 200 con la página del historial", async () => {
     const page = { items: [], nextCursor: null, prevCursor: null };
     mocks.getMessages.mockResolvedValue(page);
 
     const res = await request(app)
       .get(`/channels/${CHANNEL}/messages`)
-      .set('x-user-id', AUTHOR);
+      .set("x-user-id", AUTHOR);
 
     expect(res.status).toBe(200);
     expect(res.body).toEqual(page);
     expect(mocks.getMessages).toHaveBeenCalledWith({
       channelId: CHANNEL,
       cursor: null,
-      direction: 'before',
+      direction: "before",
       limit: 50,
     });
   });
 
-  it.each([
-    ['channelId que no es uuid', 'not-a-uuid'],
-  ])('rechaza con 400: %s', async (_name, channelId) => {
-    const res = await request(app)
-      .get(`/channels/${channelId ?? CHANNEL}/messages`)
-      .set('x-user-id', AUTHOR);
+  it.each([["channelId que no es uuid", "not-a-uuid"]])(
+    "rechaza con 400: %s",
+    async (_name, channelId) => {
+      const res = await request(app)
+        .get(`/channels/${channelId ?? CHANNEL}/messages`)
+        .set("x-user-id", AUTHOR);
 
-    expect(res.status).toBe(400);
-    expect(res.body.error.code).toBe('invalid_channel_id');
-    expect(mocks.getMessages).not.toHaveBeenCalled();
-  });
+      expect(res.status).toBe(400);
+      expect(res.body.error.code).toBe("invalid_channel_id");
+      expect(mocks.getMessages).not.toHaveBeenCalled();
+    },
+  );
 
-  it('rechaza limit fuera de rango con 400', async () => {
-    for (const limit of ['0', '101', 'abc']) {
+  it("rechaza limit fuera de rango con 400", async () => {
+    for (const limit of ["0", "101", "abc"]) {
       const res = await request(app)
         .get(`/channels/${CHANNEL}/messages?limit=${limit}`)
-        .set('x-user-id', AUTHOR);
+        .set("x-user-id", AUTHOR);
       expect(res.status).toBe(400);
-      expect(res.body.error.code).toBe('invalid_limit');
+      expect(res.body.error.code).toBe("invalid_limit");
     }
   });
 
-  it('rechaza direction inválida con 400', async () => {
+  it("rechaza direction inválida con 400", async () => {
     const res = await request(app)
       .get(`/channels/${CHANNEL}/messages?direction=sideways`)
-      .set('x-user-id', AUTHOR);
+      .set("x-user-id", AUTHOR);
     expect(res.status).toBe(400);
-    expect(res.body.error.code).toBe('invalid_direction');
+    expect(res.body.error.code).toBe("invalid_direction");
   });
 
-  it('pasando el header faltante devuelve missing_author', async () => {
+  it("pasando el header faltante devuelve missing_author", async () => {
     const res = await request(app).get(`/channels/${CHANNEL}/messages`);
     expect(res.status).toBe(400);
-    expect(res.body.error.code).toBe('missing_author');
+    expect(res.body.error.code).toBe("missing_author");
   });
 
-  it('devuelve 404 channel_deleted si el canal está borrado', async () => {
+  it("devuelve 404 channel_deleted si el canal está borrado", async () => {
     mocks.isChannelDeleted.mockResolvedValue(true);
 
     const res = await request(app)
       .get(`/channels/${CHANNEL}/messages`)
-      .set('x-user-id', AUTHOR);
+      .set("x-user-id", AUTHOR);
 
     expect(res.status).toBe(404);
-    expect(res.body.error.code).toBe('channel_deleted');
+    expect(res.body.error.code).toBe("channel_deleted");
     expect(mocks.requireMembership).not.toHaveBeenCalled();
     expect(mocks.getMessages).not.toHaveBeenCalled();
   });
 
-  it('devuelve 403 si el usuario no es miembro', async () => {
+  it("devuelve 403 si el usuario no es miembro", async () => {
     mocks.requireMembership.mockResolvedValue(false);
 
     const res = await request(app)
       .get(`/channels/${CHANNEL}/messages`)
-      .set('x-user-id', AUTHOR);
+      .set("x-user-id", AUTHOR);
 
     expect(res.status).toBe(403);
-    expect(res.body.error.code).toBe('forbidden');
+    expect(res.body.error.code).toBe("forbidden");
     expect(mocks.getMessages).not.toHaveBeenCalled();
   });
 
-  it('mapea un cursor inválido a 400 invalid_cursor', async () => {
-    mocks.getMessages.mockRejectedValue(new InvalidCursorError('invalid cursor'));
+  it("mapea un cursor inválido a 400 invalid_cursor", async () => {
+    mocks.getMessages.mockRejectedValue(
+      new InvalidCursorError("invalid cursor"),
+    );
 
     const res = await request(app)
       .get(`/channels/${CHANNEL}/messages?cursor=bogus`)
-      .set('x-user-id', AUTHOR);
+      .set("x-user-id", AUTHOR);
 
     expect(res.status).toBe(400);
-    expect(res.body.error.code).toBe('invalid_cursor');
+    expect(res.body.error.code).toBe("invalid_cursor");
   });
 
-  it('falla cerrado con 500 ante un error de membresía', async () => {
-    mocks.requireMembership.mockRejectedValue(new MembershipCheckError('SERVERS_SERVICE_URL is not configured'));
+  it("falla cerrado con 500 ante un error de membresía", async () => {
+    mocks.requireMembership.mockRejectedValue(
+      new MembershipCheckError("SERVERS_SERVICE_URL is not configured"),
+    );
 
     const res = await request(app)
       .get(`/channels/${CHANNEL}/messages`)
-      .set('x-user-id', AUTHOR);
+      .set("x-user-id", AUTHOR);
 
     expect(res.status).toBe(500);
-    expect(res.body.error.code).toBe('internal_error');
+    expect(res.body.error.code).toBe("internal_error");
   });
 
-  it('falla con 500 ante un error inesperado del historial', async () => {
-    mocks.getMessages.mockRejectedValue(new Error('boom'));
+  it("falla con 500 ante un error inesperado del historial", async () => {
+    mocks.getMessages.mockRejectedValue(new Error("boom"));
 
     const res = await request(app)
       .get(`/channels/${CHANNEL}/messages`)
-      .set('x-user-id', AUTHOR);
+      .set("x-user-id", AUTHOR);
 
     expect(res.status).toBe(500);
-    expect(res.body.error.code).toBe('internal_error');
+    expect(res.body.error.code).toBe("internal_error");
   });
 });
 
@@ -219,18 +225,19 @@ const createdMessage = {
   messageId: MESSAGE_ID,
   channelId: CHANNEL,
   authorId: AUTHOR,
-  content: 'hola',
+  content: "hola",
   mentions: [] as string[],
+  mentionedRoles: [] as string[],
   edited: false,
   deleted: false,
-  createdAt: '2026-09-15T00:00:00.000Z',
+  createdAt: "2026-09-15T00:00:00.000Z",
   reactionsCount: 0,
-  clientMsgId: 'client-1',
+  clientMsgId: "client-1",
 };
 
 const messageWith = (mentions: string[]) => ({ ...createdMessage, mentions });
 
-describe('POST /channels/:channelId/messages', () => {
+describe("POST /channels/:channelId/messages", () => {
   beforeEach(() => {
     mocks.sendMessage.mockReset();
     mocks.publishEvent.mockReset();
@@ -239,219 +246,395 @@ describe('POST /channels/:channelId/messages', () => {
     mocks.checkChannelMembership.mockReset();
     mocks.checkChannelMembership.mockResolvedValue({ allowed: true });
     mocks.requireMembership.mockReset();
-    mocks.resolveMentionedMembers.mockReset();
-    mocks.resolveMentionedMembers.mockResolvedValue([]);
+    mocks.resolveMentions.mockReset();
+    mocks.resolveMentions.mockResolvedValue({ userIds: [], roleIds: [] });
   });
 
-  it('crea el mensaje y publica message.created', async () => {
-    mocks.sendMessage.mockResolvedValue({ message: createdMessage, wasReplayed: false });
+  it("crea el mensaje y publica message.created", async () => {
+    mocks.sendMessage.mockResolvedValue({
+      message: createdMessage,
+      wasReplayed: false,
+    });
 
     const res = await request(app)
       .post(`/channels/${CHANNEL}/messages`)
-      .set('x-user-id', AUTHOR)
-      .send({ clientMsgId: 'client-1', content: 'hola' });
+      .set("x-user-id", AUTHOR)
+      .send({ clientMsgId: "client-1", content: "hola" });
 
     expect(res.status).toBe(201);
     expect(res.body).toEqual(createdMessage);
-    expect(mocks.publishEvent).toHaveBeenCalledWith('message.created', {
+    expect(mocks.publishEvent).toHaveBeenCalledWith("message.created", {
       channelId: CHANNEL,
       bucket: expect.any(Number),
       messageId: MESSAGE_ID,
       authorId: AUTHOR,
-      content: 'hola',
+      content: "hola",
       mentions: [],
+      mentionedRoles: [],
       edited: false,
       deleted: false,
       createdAt: createdMessage.createdAt,
-      clientMsgId: 'client-1',
+      clientMsgId: "client-1",
     });
   });
 
-  it('incluye serverId en message.created cuando check-membership lo devuelve', async () => {
-    mocks.checkChannelMembership.mockResolvedValue({ allowed: true, serverId: SERVER_ID });
-    mocks.sendMessage.mockResolvedValue({ message: createdMessage, wasReplayed: false });
+  it("incluye serverId en message.created cuando check-membership lo devuelve", async () => {
+    mocks.checkChannelMembership.mockResolvedValue({
+      allowed: true,
+      serverId: SERVER_ID,
+    });
+    mocks.sendMessage.mockResolvedValue({
+      message: createdMessage,
+      wasReplayed: false,
+    });
 
     const res = await request(app)
       .post(`/channels/${CHANNEL}/messages`)
-      .set('x-user-id', AUTHOR)
-      .send({ clientMsgId: 'client-1', content: 'hola' });
+      .set("x-user-id", AUTHOR)
+      .send({ clientMsgId: "client-1", content: "hola" });
 
     expect(res.status).toBe(201);
     expect(res.body).toEqual(createdMessage);
-    expect(publishedPayload()).toMatchObject({ channelId: CHANNEL, serverId: SERVER_ID });
+    expect(publishedPayload()).toMatchObject({
+      channelId: CHANNEL,
+      serverId: SERVER_ID,
+    });
     expect(mocks.checkChannelMembership).toHaveBeenCalledTimes(1);
     expect(mocks.checkChannelMembership).toHaveBeenCalledWith(AUTHOR, CHANNEL);
     expect(mocks.requireMembership).not.toHaveBeenCalled();
   });
 
-  it('publica message.created sin el campo serverId cuando no viene', async () => {
-    mocks.sendMessage.mockResolvedValue({ message: createdMessage, wasReplayed: false });
+  it("publica message.created sin el campo serverId cuando no viene", async () => {
+    mocks.sendMessage.mockResolvedValue({
+      message: createdMessage,
+      wasReplayed: false,
+    });
 
     await request(app)
       .post(`/channels/${CHANNEL}/messages`)
-      .set('x-user-id', AUTHOR)
-      .send({ clientMsgId: 'client-1', content: 'hola' });
+      .set("x-user-id", AUTHOR)
+      .send({ clientMsgId: "client-1", content: "hola" });
 
-    expect('serverId' in publishedPayload()).toBe(false);
+    expect("serverId" in publishedPayload()).toBe(false);
   });
 
-  it('resuelve las menciones del content contra servers y las publica', async () => {
-    mocks.checkChannelMembership.mockResolvedValue({ allowed: true, serverId: SERVER_ID });
-    mocks.resolveMentionedMembers.mockResolvedValue([MENTIONED]);
-    mocks.sendMessage.mockResolvedValue({ message: messageWith([MENTIONED]), wasReplayed: false });
+  it("resuelve las menciones de usuario del content contra servers y las publica", async () => {
+    mocks.checkChannelMembership.mockResolvedValue({
+      allowed: true,
+      serverId: SERVER_ID,
+    });
+    mocks.resolveMentions.mockResolvedValue({
+      userIds: [MENTIONED],
+      roleIds: [],
+    });
+    mocks.sendMessage.mockResolvedValue({
+      message: messageWith([MENTIONED]),
+      wasReplayed: false,
+    });
 
     const res = await request(app)
       .post(`/channels/${CHANNEL}/messages`)
-      .set('x-user-id', AUTHOR)
-      .send({ clientMsgId: 'client-1', content: `hola <@${MENTIONED}>` });
+      .set("x-user-id", AUTHOR)
+      .send({ clientMsgId: "client-1", content: `hola <@${MENTIONED}>` });
 
     expect(res.status).toBe(201);
-    expect(mocks.resolveMentionedMembers).toHaveBeenCalledWith(SERVER_ID, [MENTIONED]);
+    expect(mocks.resolveMentions).toHaveBeenCalledWith(SERVER_ID, AUTHOR, {
+      userIds: [MENTIONED],
+      roleIds: [],
+    });
     expect(mocks.sendMessage).toHaveBeenCalledWith(
-      expect.objectContaining({ mentions: [MENTIONED] }),
+      expect.objectContaining({ mentions: [MENTIONED], mentionedRoles: [] }),
     );
-    expect(publishedPayload()).toMatchObject({ mentions: [MENTIONED] });
+    expect(publishedPayload()).toMatchObject({
+      mentions: [MENTIONED],
+      mentionedRoles: [],
+    });
   });
 
-  it('descarta las menciones que servers no confirma como miembros', async () => {
-    mocks.checkChannelMembership.mockResolvedValue({ allowed: true, serverId: SERVER_ID });
-    mocks.resolveMentionedMembers.mockResolvedValue([]);
-    mocks.sendMessage.mockResolvedValue({ message: createdMessage, wasReplayed: false });
-
-    await request(app)
-      .post(`/channels/${CHANNEL}/messages`)
-      .set('x-user-id', AUTHOR)
-      .send({ clientMsgId: 'client-1', content: `<@${MENTIONED}>` });
-
-    expect(mocks.resolveMentionedMembers).toHaveBeenCalledWith(SERVER_ID, [MENTIONED]);
-    expect(publishedPayload()).toMatchObject({ mentions: [] });
-  });
-
-  it('sin serverId no valida menciones y publica mentions vacío', async () => {
-    mocks.checkChannelMembership.mockResolvedValue({ allowed: true });
-    mocks.sendMessage.mockResolvedValue({ message: createdMessage, wasReplayed: false });
-
-    await request(app)
-      .post(`/channels/${CHANNEL}/messages`)
-      .set('x-user-id', AUTHOR)
-      .send({ clientMsgId: 'client-1', content: `<@${MENTIONED}>` });
-
-    expect(mocks.resolveMentionedMembers).not.toHaveBeenCalled();
-    expect(publishedPayload()).toMatchObject({ mentions: [] });
-  });
-
-  it('no llama a servers sin menciones o con solo auto-mención', async () => {
-    mocks.checkChannelMembership.mockResolvedValue({ allowed: true, serverId: SERVER_ID });
-    mocks.sendMessage.mockResolvedValue({ message: createdMessage, wasReplayed: false });
-
-    await request(app)
-      .post(`/channels/${CHANNEL}/messages`)
-      .set('x-user-id', AUTHOR)
-      .send({ clientMsgId: 'client-1', content: 'hola mundo' });
-
-    await request(app)
-      .post(`/channels/${CHANNEL}/messages`)
-      .set('x-user-id', AUTHOR)
-      .send({ clientMsgId: 'client-2', content: `<@${AUTHOR}>` });
-
-    expect(mocks.resolveMentionedMembers).not.toHaveBeenCalled();
-  });
-
-  it('no publica evento al reenviar (dedupe)', async () => {
-    mocks.sendMessage.mockResolvedValue({ message: createdMessage, wasReplayed: true });
+  it("resuelve las menciones a roles y publica los miembros expandidos", async () => {
+    mocks.checkChannelMembership.mockResolvedValue({
+      allowed: true,
+      serverId: SERVER_ID,
+    });
+    mocks.resolveMentions.mockResolvedValue({
+      userIds: [MENTIONED],
+      roleIds: [ROLE],
+    });
+    mocks.sendMessage.mockResolvedValue({
+      message: {
+        ...createdMessage,
+        mentions: [MENTIONED],
+        mentionedRoles: [ROLE],
+      },
+      wasReplayed: false,
+    });
 
     const res = await request(app)
       .post(`/channels/${CHANNEL}/messages`)
-      .set('x-user-id', AUTHOR)
-      .send({ clientMsgId: 'client-1', content: 'hola' });
+      .set("x-user-id", AUTHOR)
+      .send({ clientMsgId: "client-1", content: `hola <@&${ROLE}>` });
+
+    expect(res.status).toBe(201);
+    expect(mocks.resolveMentions).toHaveBeenCalledWith(SERVER_ID, AUTHOR, {
+      userIds: [],
+      roleIds: [ROLE],
+    });
+    expect(mocks.sendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mentions: [MENTIONED],
+        mentionedRoles: [ROLE],
+      }),
+    );
+    expect(publishedPayload()).toMatchObject({
+      mentions: [MENTIONED],
+      mentionedRoles: [ROLE],
+    });
+  });
+
+  it("resuelve usuarios y roles juntos en una sola llamada", async () => {
+    mocks.checkChannelMembership.mockResolvedValue({
+      allowed: true,
+      serverId: SERVER_ID,
+    });
+    mocks.resolveMentions.mockResolvedValue({
+      userIds: [MENTIONED],
+      roleIds: [ROLE],
+    });
+    mocks.sendMessage.mockResolvedValue({
+      message: {
+        ...createdMessage,
+        mentions: [MENTIONED],
+        mentionedRoles: [ROLE],
+      },
+      wasReplayed: false,
+    });
+
+    await request(app)
+      .post(`/channels/${CHANNEL}/messages`)
+      .set("x-user-id", AUTHOR)
+      .send({
+        clientMsgId: "client-1",
+        content: `<@${MENTIONED}> <@&${ROLE}>`,
+      });
+
+    expect(mocks.resolveMentions).toHaveBeenCalledTimes(1);
+    expect(mocks.resolveMentions).toHaveBeenCalledWith(SERVER_ID, AUTHOR, {
+      userIds: [MENTIONED],
+      roleIds: [ROLE],
+    });
+  });
+
+  it("descarta las menciones que servers no confirma", async () => {
+    mocks.checkChannelMembership.mockResolvedValue({
+      allowed: true,
+      serverId: SERVER_ID,
+    });
+    mocks.resolveMentions.mockResolvedValue({ userIds: [], roleIds: [] });
+    mocks.sendMessage.mockResolvedValue({
+      message: createdMessage,
+      wasReplayed: false,
+    });
+
+    await request(app)
+      .post(`/channels/${CHANNEL}/messages`)
+      .set("x-user-id", AUTHOR)
+      .send({
+        clientMsgId: "client-1",
+        content: `<@${MENTIONED}> <@&${ROLE}>`,
+      });
+
+    expect(mocks.resolveMentions).toHaveBeenCalledWith(SERVER_ID, AUTHOR, {
+      userIds: [MENTIONED],
+      roleIds: [ROLE],
+    });
+    expect(mocks.sendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ mentions: [], mentionedRoles: [] }),
+    );
+    expect(publishedPayload()).toMatchObject({
+      mentions: [],
+      mentionedRoles: [],
+    });
+  });
+
+  it("sin serverId no valida menciones (usuarios ni roles) y las deja vacías", async () => {
+    mocks.checkChannelMembership.mockResolvedValue({ allowed: true });
+    mocks.sendMessage.mockResolvedValue({
+      message: createdMessage,
+      wasReplayed: false,
+    });
+
+    await request(app)
+      .post(`/channels/${CHANNEL}/messages`)
+      .set("x-user-id", AUTHOR)
+      .send({
+        clientMsgId: "client-1",
+        content: `<@${MENTIONED}> <@&${ROLE}>`,
+      });
+
+    expect(mocks.resolveMentions).not.toHaveBeenCalled();
+    expect(mocks.sendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ mentions: [], mentionedRoles: [] }),
+    );
+    expect(publishedPayload()).toMatchObject({
+      mentions: [],
+      mentionedRoles: [],
+    });
+  });
+
+  it("no llama a servers sin menciones, con solo auto-mención o @everyone", async () => {
+    mocks.checkChannelMembership.mockResolvedValue({
+      allowed: true,
+      serverId: SERVER_ID,
+    });
+    mocks.sendMessage.mockResolvedValue({
+      message: createdMessage,
+      wasReplayed: false,
+    });
+
+    await request(app)
+      .post(`/channels/${CHANNEL}/messages`)
+      .set("x-user-id", AUTHOR)
+      .send({ clientMsgId: "client-1", content: "hola mundo" });
+
+    await request(app)
+      .post(`/channels/${CHANNEL}/messages`)
+      .set("x-user-id", AUTHOR)
+      .send({ clientMsgId: "client-2", content: `<@${AUTHOR}>` });
+
+    await request(app)
+      .post(`/channels/${CHANNEL}/messages`)
+      .set("x-user-id", AUTHOR)
+      .send({ clientMsgId: "client-3", content: "@everyone" });
+
+    expect(mocks.resolveMentions).not.toHaveBeenCalled();
+  });
+
+  it("no publica evento al reenviar (dedupe)", async () => {
+    mocks.sendMessage.mockResolvedValue({
+      message: createdMessage,
+      wasReplayed: true,
+    });
+
+    const res = await request(app)
+      .post(`/channels/${CHANNEL}/messages`)
+      .set("x-user-id", AUTHOR)
+      .send({ clientMsgId: "client-1", content: "hola" });
 
     expect(res.status).toBe(200);
     expect(res.body).toEqual(createdMessage);
     expect(mocks.publishEvent).not.toHaveBeenCalled();
   });
 
-  it('devuelve 201 aunque falle la publicación del evento', async () => {
-    mocks.sendMessage.mockResolvedValue({ message: createdMessage, wasReplayed: false });
-    mocks.publishEvent.mockRejectedValue(new Error('rabbit down'));
+  it("devuelve 201 aunque falle la publicación del evento", async () => {
+    mocks.sendMessage.mockResolvedValue({
+      message: createdMessage,
+      wasReplayed: false,
+    });
+    mocks.publishEvent.mockRejectedValue(new Error("rabbit down"));
 
     const res = await request(app)
       .post(`/channels/${CHANNEL}/messages`)
-      .set('x-user-id', AUTHOR)
-      .send({ clientMsgId: 'client-1', content: 'hola' });
+      .set("x-user-id", AUTHOR)
+      .send({ clientMsgId: "client-1", content: "hola" });
 
     expect(res.status).toBe(201);
   });
 
   it.each([
-    ['header faltante', true, { clientMsgId: 'client-1', content: 'hola' }, 'missing_author'],
-    ['clientMsgId faltante', false, { content: 'hola' }, 'invalid_client_msg_id'],
-    ['clientMsgId vacío', false, { clientMsgId: '', content: 'hola' }, 'invalid_client_msg_id'],
-    ['content inválido', false, { clientMsgId: 'client-1', content: '' }, 'invalid_content'],
-    ['content > 2000', false, { clientMsgId: 'client-1', content: 'a'.repeat(2001) }, 'invalid_content'],
-  ])('rechaza con 400: %s', async (_name, omitHeader, body, code) => {
+    [
+      "header faltante",
+      true,
+      { clientMsgId: "client-1", content: "hola" },
+      "missing_author",
+    ],
+    [
+      "clientMsgId faltante",
+      false,
+      { content: "hola" },
+      "invalid_client_msg_id",
+    ],
+    [
+      "clientMsgId vacío",
+      false,
+      { clientMsgId: "", content: "hola" },
+      "invalid_client_msg_id",
+    ],
+    [
+      "content inválido",
+      false,
+      { clientMsgId: "client-1", content: "" },
+      "invalid_content",
+    ],
+    [
+      "content > 2000",
+      false,
+      { clientMsgId: "client-1", content: "a".repeat(2001) },
+      "invalid_content",
+    ],
+  ])("rechaza con 400: %s", async (_name, omitHeader, body, code) => {
     const req = request(app).post(`/channels/${CHANNEL}/messages`);
-    if (!omitHeader) req.set('x-user-id', AUTHOR);
+    if (!omitHeader) req.set("x-user-id", AUTHOR);
     const res = await req.send(body);
     expect(res.status).toBe(400);
     expect(res.body.error.code).toBe(code);
     expect(mocks.sendMessage).not.toHaveBeenCalled();
   });
 
-  it.each([['channelId que no es uuid', 'not-a-uuid']])(
-    'rechaza con 400: %s',
+  it.each([["channelId que no es uuid", "not-a-uuid"]])(
+    "rechaza con 400: %s",
     async (_name, channelId) => {
       const res = await request(app)
         .post(`/channels/${channelId}/messages`)
-        .set('x-user-id', AUTHOR)
-        .send({ clientMsgId: 'client-1', content: 'hola' });
+        .set("x-user-id", AUTHOR)
+        .send({ clientMsgId: "client-1", content: "hola" });
 
       expect(res.status).toBe(400);
-      expect(res.body.error.code).toBe('invalid_channel_id');
+      expect(res.body.error.code).toBe("invalid_channel_id");
       expect(mocks.sendMessage).not.toHaveBeenCalled();
     },
   );
 
-  it('devuelve 404 channel_deleted si el canal está borrado', async () => {
+  it("devuelve 404 channel_deleted si el canal está borrado", async () => {
     mocks.isChannelDeleted.mockResolvedValue(true);
 
     const res = await request(app)
       .post(`/channels/${CHANNEL}/messages`)
-      .set('x-user-id', AUTHOR)
-      .send({ clientMsgId: 'client-1', content: 'hola' });
+      .set("x-user-id", AUTHOR)
+      .send({ clientMsgId: "client-1", content: "hola" });
 
     expect(res.status).toBe(404);
-    expect(res.body.error.code).toBe('channel_deleted');
+    expect(res.body.error.code).toBe("channel_deleted");
     expect(mocks.checkChannelMembership).not.toHaveBeenCalled();
     expect(mocks.sendMessage).not.toHaveBeenCalled();
   });
 
-  it('rechaza con 403 si el usuario no es miembro del canal', async () => {
+  it("rechaza con 403 si el usuario no es miembro del canal", async () => {
     mocks.checkChannelMembership.mockResolvedValue({ allowed: false });
 
     const res = await request(app)
       .post(`/channels/${CHANNEL}/messages`)
-      .set('x-user-id', AUTHOR)
-      .send({ clientMsgId: 'client-1', content: 'hola' });
+      .set("x-user-id", AUTHOR)
+      .send({ clientMsgId: "client-1", content: "hola" });
 
     expect(res.status).toBe(403);
-    expect(res.body.error.code).toBe('forbidden');
+    expect(res.body.error.code).toBe("forbidden");
     expect(mocks.sendMessage).not.toHaveBeenCalled();
   });
 
-  it('falla con 500 ante un error inesperado de sendMessage', async () => {
-    mocks.sendMessage.mockRejectedValue(new Error('boom'));
+  it("falla con 500 ante un error inesperado de sendMessage", async () => {
+    mocks.sendMessage.mockRejectedValue(new Error("boom"));
 
     const res = await request(app)
       .post(`/channels/${CHANNEL}/messages`)
-      .set('x-user-id', AUTHOR)
-      .send({ clientMsgId: 'client-1', content: 'hola' });
+      .set("x-user-id", AUTHOR)
+      .send({ clientMsgId: "client-1", content: "hola" });
 
     expect(res.status).toBe(500);
-    expect(res.body.error.code).toBe('internal_error');
+    expect(res.body.error.code).toBe("internal_error");
   });
 });
 
-describe('PATCH /channels/:channelId/messages/:messageId', () => {
+describe("PATCH /channels/:channelId/messages/:messageId", () => {
   beforeEach(() => {
     mocks.editMessage.mockReset();
     mocks.publishEvent.mockReset();
@@ -462,12 +645,12 @@ describe('PATCH /channels/:channelId/messages/:messageId', () => {
     mocks.requireMembership.mockReset();
   });
 
-  it('edita y publica message.updated', async () => {
+  it("edita y publica message.updated", async () => {
     const updated = {
       messageId: MESSAGE_ID,
       channelId: CHANNEL,
       authorId: AUTHOR,
-      content: 'nuevo',
+      content: "nuevo",
       edited: true,
       deleted: false,
       createdAt: createdMessage.createdAt,
@@ -477,17 +660,17 @@ describe('PATCH /channels/:channelId/messages/:messageId', () => {
 
     const res = await request(app)
       .patch(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`)
-      .set('x-user-id', AUTHOR)
-      .send({ content: 'nuevo' });
+      .set("x-user-id", AUTHOR)
+      .send({ content: "nuevo" });
 
     expect(res.status).toBe(200);
     expect(res.body).toEqual(updated);
-    expect(mocks.publishEvent).toHaveBeenCalledWith('message.updated', {
+    expect(mocks.publishEvent).toHaveBeenCalledWith("message.updated", {
       channelId: CHANNEL,
       bucket: expect.any(Number),
       messageId: MESSAGE_ID,
       authorId: AUTHOR,
-      content: 'nuevo',
+      content: "nuevo",
       edited: true,
       deleted: false,
       createdAt: updated.createdAt,
@@ -495,137 +678,145 @@ describe('PATCH /channels/:channelId/messages/:messageId', () => {
   });
 
   it.each([
-    ['con serverId', { allowed: true, serverId: SERVER_ID }, SERVER_ID],
-    ['sin serverId', { allowed: true }, undefined],
-  ])('message.updated %s según check-membership', async (_name, membership, serverId) => {
-    mocks.checkChannelMembership.mockResolvedValue(membership);
-    mocks.editMessage.mockResolvedValue({
-      messageId: MESSAGE_ID,
-      channelId: CHANNEL,
-      authorId: AUTHOR,
-      content: 'nuevo',
-      edited: true,
-      deleted: false,
-      createdAt: createdMessage.createdAt,
-      reactionsCount: 0,
-    });
+    ["con serverId", { allowed: true, serverId: SERVER_ID }, SERVER_ID],
+    ["sin serverId", { allowed: true }, undefined],
+  ])(
+    "message.updated %s según check-membership",
+    async (_name, membership, serverId) => {
+      mocks.checkChannelMembership.mockResolvedValue(membership);
+      mocks.editMessage.mockResolvedValue({
+        messageId: MESSAGE_ID,
+        channelId: CHANNEL,
+        authorId: AUTHOR,
+        content: "nuevo",
+        edited: true,
+        deleted: false,
+        createdAt: createdMessage.createdAt,
+        reactionsCount: 0,
+      });
 
-    const res = await request(app)
-      .patch(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`)
-      .set('x-user-id', AUTHOR)
-      .send({ content: 'nuevo' });
+      const res = await request(app)
+        .patch(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`)
+        .set("x-user-id", AUTHOR)
+        .send({ content: "nuevo" });
 
-    expect(res.status).toBe(200);
-    const payload = publishedPayload();
-    expect('serverId' in payload).toBe(serverId !== undefined);
-    expect(payload.serverId).toBe(serverId);
-    expect(mocks.requireMembership).not.toHaveBeenCalled();
-  });
+      expect(res.status).toBe(200);
+      const payload = publishedPayload();
+      expect("serverId" in payload).toBe(serverId !== undefined);
+      expect(payload.serverId).toBe(serverId);
+      expect(mocks.requireMembership).not.toHaveBeenCalled();
+    },
+  );
 
-  it('devuelve 200 aunque falle la publicación del evento', async () => {
+  it("devuelve 200 aunque falle la publicación del evento", async () => {
     const updated = {
       messageId: MESSAGE_ID,
       channelId: CHANNEL,
       authorId: AUTHOR,
-      content: 'nuevo',
+      content: "nuevo",
       edited: true,
       deleted: false,
       createdAt: createdMessage.createdAt,
       reactionsCount: 2,
     };
     mocks.editMessage.mockResolvedValue(updated);
-    mocks.publishEvent.mockRejectedValue(new Error('rabbit down'));
+    mocks.publishEvent.mockRejectedValue(new Error("rabbit down"));
 
     const res = await request(app)
       .patch(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`)
-      .set('x-user-id', AUTHOR)
-      .send({ content: 'nuevo' });
+      .set("x-user-id", AUTHOR)
+      .send({ content: "nuevo" });
 
     expect(res.status).toBe(200);
   });
 
   it.each([
-    ['channelId que no es uuid', 'not-a-uuid', MESSAGE_ID, 'invalid_channel_id'],
-    ['messageId que no es uuid', CHANNEL, 'not-a-uuid', 'invalid_message_id'],
-  ])('rechaza con 400: %s', async (_name, channelId, messageId, code) => {
+    [
+      "channelId que no es uuid",
+      "not-a-uuid",
+      MESSAGE_ID,
+      "invalid_channel_id",
+    ],
+    ["messageId que no es uuid", CHANNEL, "not-a-uuid", "invalid_message_id"],
+  ])("rechaza con 400: %s", async (_name, channelId, messageId, code) => {
     const res = await request(app)
       .patch(`/channels/${channelId}/messages/${messageId}`)
-      .set('x-user-id', AUTHOR)
-      .send({ content: 'nuevo' });
+      .set("x-user-id", AUTHOR)
+      .send({ content: "nuevo" });
 
     expect(res.status).toBe(400);
     expect(res.body.error.code).toBe(code);
     expect(mocks.editMessage).not.toHaveBeenCalled();
   });
 
-  it('devuelve 404 si el mensaje no existe o pertenece a otro canal', async () => {
+  it("devuelve 404 si el mensaje no existe o pertenece a otro canal", async () => {
     mocks.editMessage.mockResolvedValue(null);
 
     const res = await request(app)
       .patch(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`)
-      .set('x-user-id', AUTHOR)
-      .send({ content: 'nuevo' });
+      .set("x-user-id", AUTHOR)
+      .send({ content: "nuevo" });
 
     expect(res.status).toBe(404);
-    expect(res.body.error.code).toBe('not_found');
+    expect(res.body.error.code).toBe("not_found");
     expect(mocks.publishEvent).not.toHaveBeenCalled();
   });
 
-  it('devuelve 404 channel_deleted si el canal está borrado', async () => {
+  it("devuelve 404 channel_deleted si el canal está borrado", async () => {
     mocks.isChannelDeleted.mockResolvedValue(true);
 
     const res = await request(app)
       .patch(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`)
-      .set('x-user-id', AUTHOR)
-      .send({ content: 'nuevo' });
+      .set("x-user-id", AUTHOR)
+      .send({ content: "nuevo" });
 
     expect(res.status).toBe(404);
-    expect(res.body.error.code).toBe('channel_deleted');
+    expect(res.body.error.code).toBe("channel_deleted");
     expect(mocks.checkChannelMembership).not.toHaveBeenCalled();
     expect(mocks.editMessage).not.toHaveBeenCalled();
   });
 
-  it('rechaza con 403 si el usuario no es miembro del canal', async () => {
+  it("rechaza con 403 si el usuario no es miembro del canal", async () => {
     mocks.checkChannelMembership.mockResolvedValue({ allowed: false });
 
     const res = await request(app)
       .patch(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`)
-      .set('x-user-id', AUTHOR)
-      .send({ content: 'nuevo' });
+      .set("x-user-id", AUTHOR)
+      .send({ content: "nuevo" });
 
     expect(res.status).toBe(403);
-    expect(res.body.error.code).toBe('forbidden');
+    expect(res.body.error.code).toBe("forbidden");
     expect(mocks.editMessage).not.toHaveBeenCalled();
   });
 
-  it('mapea el autor incorrecto a 403', async () => {
+  it("mapea el autor incorrecto a 403", async () => {
     mocks.editMessage.mockRejectedValue(
       new ForbiddenMessageActionError(`authorId ${AUTHOR} is not the author`),
     );
 
     const res = await request(app)
       .patch(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`)
-      .set('x-user-id', AUTHOR)
-      .send({ content: 'nuevo' });
+      .set("x-user-id", AUTHOR)
+      .send({ content: "nuevo" });
 
     expect(res.status).toBe(403);
-    expect(res.body.error.code).toBe('forbidden');
+    expect(res.body.error.code).toBe("forbidden");
   });
 
-  it('falla con 500 ante un error inesperado de editMessage', async () => {
-    mocks.editMessage.mockRejectedValue(new Error('boom'));
+  it("falla con 500 ante un error inesperado de editMessage", async () => {
+    mocks.editMessage.mockRejectedValue(new Error("boom"));
 
     const res = await request(app)
       .patch(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`)
-      .set('x-user-id', AUTHOR)
-      .send({ content: 'nuevo' });
+      .set("x-user-id", AUTHOR)
+      .send({ content: "nuevo" });
 
     expect(res.status).toBe(500);
-    expect(res.body.error.code).toBe('internal_error');
+    expect(res.body.error.code).toBe("internal_error");
   });
 });
 
-describe('DELETE /channels/:channelId/messages/:messageId', () => {
+describe("DELETE /channels/:channelId/messages/:messageId", () => {
   beforeEach(() => {
     mocks.deleteMessage.mockReset();
     mocks.publishEvent.mockReset();
@@ -636,20 +827,24 @@ describe('DELETE /channels/:channelId/messages/:messageId', () => {
     mocks.requireMembership.mockReset();
   });
 
-  it('hace soft delete y publica message.deleted', async () => {
-    mocks.deleteMessage.mockResolvedValue({ channelId: CHANNEL, content: 'hola', edited: false });
+  it("hace soft delete y publica message.deleted", async () => {
+    mocks.deleteMessage.mockResolvedValue({
+      channelId: CHANNEL,
+      content: "hola",
+      edited: false,
+    });
 
     const res = await request(app)
       .delete(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`)
-      .set('x-user-id', AUTHOR);
+      .set("x-user-id", AUTHOR);
 
     expect(res.status).toBe(204);
-    expect(mocks.publishEvent).toHaveBeenCalledWith('message.deleted', {
+    expect(mocks.publishEvent).toHaveBeenCalledWith("message.deleted", {
       channelId: CHANNEL,
       bucket: expect.any(Number),
       messageId: MESSAGE_ID,
       authorId: AUTHOR,
-      content: 'hola',
+      content: "hola",
       edited: false,
       deleted: true,
       createdAt: expect.any(String),
@@ -657,110 +852,126 @@ describe('DELETE /channels/:channelId/messages/:messageId', () => {
   });
 
   it.each([
-    ['con serverId', { allowed: true, serverId: SERVER_ID }, SERVER_ID],
-    ['sin serverId', { allowed: true }, undefined],
-  ])('message.deleted %s según check-membership', async (_name, membership, serverId) => {
-    mocks.checkChannelMembership.mockResolvedValue(membership);
-    mocks.deleteMessage.mockResolvedValue({ channelId: CHANNEL, content: 'hola', edited: false });
+    ["con serverId", { allowed: true, serverId: SERVER_ID }, SERVER_ID],
+    ["sin serverId", { allowed: true }, undefined],
+  ])(
+    "message.deleted %s según check-membership",
+    async (_name, membership, serverId) => {
+      mocks.checkChannelMembership.mockResolvedValue(membership);
+      mocks.deleteMessage.mockResolvedValue({
+        channelId: CHANNEL,
+        content: "hola",
+        edited: false,
+      });
+
+      const res = await request(app)
+        .delete(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`)
+        .set("x-user-id", AUTHOR);
+
+      expect(res.status).toBe(204);
+      const payload = publishedPayload();
+      expect("serverId" in payload).toBe(serverId !== undefined);
+      expect(payload.serverId).toBe(serverId);
+      expect(mocks.requireMembership).not.toHaveBeenCalled();
+    },
+  );
+
+  it("devuelve 204 aunque falle la publicación del evento", async () => {
+    mocks.deleteMessage.mockResolvedValue({
+      channelId: CHANNEL,
+      content: "hola",
+      edited: false,
+    });
+    mocks.publishEvent.mockRejectedValue(new Error("rabbit down"));
 
     const res = await request(app)
       .delete(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`)
-      .set('x-user-id', AUTHOR);
-
-    expect(res.status).toBe(204);
-    const payload = publishedPayload();
-    expect('serverId' in payload).toBe(serverId !== undefined);
-    expect(payload.serverId).toBe(serverId);
-    expect(mocks.requireMembership).not.toHaveBeenCalled();
-  });
-
-  it('devuelve 204 aunque falle la publicación del evento', async () => {
-    mocks.deleteMessage.mockResolvedValue({ channelId: CHANNEL, content: 'hola', edited: false });
-    mocks.publishEvent.mockRejectedValue(new Error('rabbit down'));
-
-    const res = await request(app)
-      .delete(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`)
-      .set('x-user-id', AUTHOR);
+      .set("x-user-id", AUTHOR);
 
     expect(res.status).toBe(204);
   });
 
   it.each([
-    ['channelId que no es uuid', 'not-a-uuid', MESSAGE_ID, 'invalid_channel_id'],
-    ['messageId que no es uuid', CHANNEL, 'not-a-uuid', 'invalid_message_id'],
-  ])('rechaza con 400: %s', async (_name, channelId, messageId, code) => {
+    [
+      "channelId que no es uuid",
+      "not-a-uuid",
+      MESSAGE_ID,
+      "invalid_channel_id",
+    ],
+    ["messageId que no es uuid", CHANNEL, "not-a-uuid", "invalid_message_id"],
+  ])("rechaza con 400: %s", async (_name, channelId, messageId, code) => {
     const res = await request(app)
       .delete(`/channels/${channelId}/messages/${messageId}`)
-      .set('x-user-id', AUTHOR);
+      .set("x-user-id", AUTHOR);
 
     expect(res.status).toBe(400);
     expect(res.body.error.code).toBe(code);
     expect(mocks.deleteMessage).not.toHaveBeenCalled();
   });
 
-  it('devuelve 404 si el mensaje no existe', async () => {
+  it("devuelve 404 si el mensaje no existe", async () => {
     mocks.deleteMessage.mockResolvedValue(null);
 
     const res = await request(app)
       .delete(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`)
-      .set('x-user-id', AUTHOR);
+      .set("x-user-id", AUTHOR);
 
     expect(res.status).toBe(404);
     expect(mocks.publishEvent).not.toHaveBeenCalled();
   });
 
-  it('devuelve 404 channel_deleted si el canal está borrado', async () => {
+  it("devuelve 404 channel_deleted si el canal está borrado", async () => {
     mocks.isChannelDeleted.mockResolvedValue(true);
 
     const res = await request(app)
       .delete(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`)
-      .set('x-user-id', AUTHOR);
+      .set("x-user-id", AUTHOR);
 
     expect(res.status).toBe(404);
-    expect(res.body.error.code).toBe('channel_deleted');
+    expect(res.body.error.code).toBe("channel_deleted");
     expect(mocks.checkChannelMembership).not.toHaveBeenCalled();
     expect(mocks.deleteMessage).not.toHaveBeenCalled();
   });
 
-  it('rechaza con 403 si el usuario no es miembro del canal', async () => {
+  it("rechaza con 403 si el usuario no es miembro del canal", async () => {
     mocks.checkChannelMembership.mockResolvedValue({ allowed: false });
 
     const res = await request(app)
       .delete(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`)
-      .set('x-user-id', AUTHOR);
+      .set("x-user-id", AUTHOR);
 
     expect(res.status).toBe(403);
-    expect(res.body.error.code).toBe('forbidden');
+    expect(res.body.error.code).toBe("forbidden");
     expect(mocks.deleteMessage).not.toHaveBeenCalled();
   });
 
-  it('mapea el autor incorrecto a 403', async () => {
+  it("mapea el autor incorrecto a 403", async () => {
     mocks.deleteMessage.mockRejectedValue(
       new ForbiddenMessageActionError(`authorId ${AUTHOR} is not the author`),
     );
 
     const res = await request(app)
       .delete(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`)
-      .set('x-user-id', AUTHOR);
+      .set("x-user-id", AUTHOR);
 
     expect(res.status).toBe(403);
-    expect(res.body.error.code).toBe('forbidden');
+    expect(res.body.error.code).toBe("forbidden");
   });
 
-  it('falla con 500 ante un error inesperado de deleteMessage', async () => {
-    mocks.deleteMessage.mockRejectedValue(new Error('boom'));
+  it("falla con 500 ante un error inesperado de deleteMessage", async () => {
+    mocks.deleteMessage.mockRejectedValue(new Error("boom"));
 
     const res = await request(app)
       .delete(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`)
-      .set('x-user-id', AUTHOR);
+      .set("x-user-id", AUTHOR);
 
     expect(res.status).toBe(500);
-    expect(res.body.error.code).toBe('internal_error');
+    expect(res.body.error.code).toBe("internal_error");
   });
 });
 
-describe('PUT /channels/:channelId/messages/:messageId/reactions/:emoji', () => {
-  const EMOJI = '👍';
+describe("PUT /channels/:channelId/messages/:messageId/reactions/:emoji", () => {
+  const EMOJI = "👍";
 
   beforeEach(() => {
     mocks.addReaction.mockReset();
@@ -771,7 +982,7 @@ describe('PUT /channels/:channelId/messages/:messageId/reactions/:emoji', () => 
     mocks.requireMembership.mockResolvedValue(true);
   });
 
-  it('añade la reacción y publica reaction.added con 201', async () => {
+  it("añade la reacción y publica reaction.added con 201", async () => {
     mocks.addReaction.mockResolvedValue({
       channelId: CHANNEL,
       messageId: MESSAGE_ID,
@@ -781,8 +992,10 @@ describe('PUT /channels/:channelId/messages/:messageId/reactions/:emoji', () => 
     });
 
     const res = await request(app)
-      .put(`/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(EMOJI)}`)
-      .set('x-user-id', AUTHOR);
+      .put(
+        `/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(EMOJI)}`,
+      )
+      .set("x-user-id", AUTHOR);
 
     expect(res.status).toBe(201);
     expect(mocks.addReaction).toHaveBeenCalledWith({
@@ -791,7 +1004,7 @@ describe('PUT /channels/:channelId/messages/:messageId/reactions/:emoji', () => 
       userId: AUTHOR,
       emoji: EMOJI,
     });
-    expect(mocks.publishEvent).toHaveBeenCalledWith('reaction.added', {
+    expect(mocks.publishEvent).toHaveBeenCalledWith("reaction.added", {
       channelId: CHANNEL,
       messageId: MESSAGE_ID,
       userId: AUTHOR,
@@ -799,7 +1012,7 @@ describe('PUT /channels/:channelId/messages/:messageId/reactions/:emoji', () => 
     });
   });
 
-  it('no publica evento si la reacción ya existía (200 idempotente)', async () => {
+  it("no publica evento si la reacción ya existía (200 idempotente)", async () => {
     mocks.addReaction.mockResolvedValue({
       channelId: CHANNEL,
       messageId: MESSAGE_ID,
@@ -809,77 +1022,89 @@ describe('PUT /channels/:channelId/messages/:messageId/reactions/:emoji', () => 
     });
 
     const res = await request(app)
-      .put(`/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(EMOJI)}`)
-      .set('x-user-id', AUTHOR);
+      .put(
+        `/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(EMOJI)}`,
+      )
+      .set("x-user-id", AUTHOR);
 
     expect(res.status).toBe(200);
     expect(mocks.publishEvent).not.toHaveBeenCalled();
   });
 
-  it('devuelve 404 si el mensaje no existe o pertenece a otro canal', async () => {
+  it("devuelve 404 si el mensaje no existe o pertenece a otro canal", async () => {
     mocks.addReaction.mockResolvedValue(null);
 
     const res = await request(app)
-      .put(`/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(EMOJI)}`)
-      .set('x-user-id', AUTHOR);
+      .put(
+        `/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(EMOJI)}`,
+      )
+      .set("x-user-id", AUTHOR);
 
     expect(res.status).toBe(404);
-    expect(res.body.error.code).toBe('not_found');
+    expect(res.body.error.code).toBe("not_found");
     expect(mocks.publishEvent).not.toHaveBeenCalled();
   });
 
-  it('devuelve 404 channel_deleted si el canal está borrado', async () => {
+  it("devuelve 404 channel_deleted si el canal está borrado", async () => {
     mocks.isChannelDeleted.mockResolvedValue(true);
 
     const res = await request(app)
-      .put(`/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(EMOJI)}`)
-      .set('x-user-id', AUTHOR);
+      .put(
+        `/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(EMOJI)}`,
+      )
+      .set("x-user-id", AUTHOR);
 
     expect(res.status).toBe(404);
-    expect(res.body.error.code).toBe('channel_deleted');
+    expect(res.body.error.code).toBe("channel_deleted");
     expect(mocks.requireMembership).not.toHaveBeenCalled();
     expect(mocks.addReaction).not.toHaveBeenCalled();
   });
 
   it.each([
-    ['sin header de autor', 'missing_author', '', EMOJI],
-    ['emoji inválido', 'invalid_emoji', AUTHOR, 'x'.repeat(65)],
-  ])('rechaza con 400: %s', async (_name, code, userId, emoji) => {
+    ["sin header de autor", "missing_author", "", EMOJI],
+    ["emoji inválido", "invalid_emoji", AUTHOR, "x".repeat(65)],
+  ])("rechaza con 400: %s", async (_name, code, userId, emoji) => {
     const res = await request(app)
-      .put(`/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(emoji)}`)
-      .set('x-user-id', userId);
+      .put(
+        `/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(emoji)}`,
+      )
+      .set("x-user-id", userId);
 
     expect(res.status).toBe(400);
     expect(res.body.error.code).toBe(code);
     expect(mocks.addReaction).not.toHaveBeenCalled();
   });
 
-  it('rechaza con 403 si el usuario no es miembro del canal', async () => {
+  it("rechaza con 403 si el usuario no es miembro del canal", async () => {
     mocks.requireMembership.mockResolvedValue(false);
 
     const res = await request(app)
-      .put(`/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(EMOJI)}`)
-      .set('x-user-id', AUTHOR);
+      .put(
+        `/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(EMOJI)}`,
+      )
+      .set("x-user-id", AUTHOR);
 
     expect(res.status).toBe(403);
-    expect(res.body.error.code).toBe('forbidden');
+    expect(res.body.error.code).toBe("forbidden");
     expect(mocks.addReaction).not.toHaveBeenCalled();
   });
 
-  it('falla con 500 ante un error inesperado de addReaction', async () => {
-    mocks.addReaction.mockRejectedValue(new Error('boom'));
+  it("falla con 500 ante un error inesperado de addReaction", async () => {
+    mocks.addReaction.mockRejectedValue(new Error("boom"));
 
     const res = await request(app)
-      .put(`/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(EMOJI)}`)
-      .set('x-user-id', AUTHOR);
+      .put(
+        `/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(EMOJI)}`,
+      )
+      .set("x-user-id", AUTHOR);
 
     expect(res.status).toBe(500);
-    expect(res.body.error.code).toBe('internal_error');
+    expect(res.body.error.code).toBe("internal_error");
   });
 });
 
-describe('DELETE /channels/:channelId/messages/:messageId/reactions/:emoji', () => {
-  const EMOJI = '👍';
+describe("DELETE /channels/:channelId/messages/:messageId/reactions/:emoji", () => {
+  const EMOJI = "👍";
 
   beforeEach(() => {
     mocks.removeReaction.mockReset();
@@ -890,7 +1115,7 @@ describe('DELETE /channels/:channelId/messages/:messageId/reactions/:emoji', () 
     mocks.requireMembership.mockResolvedValue(true);
   });
 
-  it('elimina la reacción y publica reaction.removed con 204', async () => {
+  it("elimina la reacción y publica reaction.removed con 204", async () => {
     mocks.removeReaction.mockResolvedValue({
       channelId: CHANNEL,
       messageId: MESSAGE_ID,
@@ -900,8 +1125,10 @@ describe('DELETE /channels/:channelId/messages/:messageId/reactions/:emoji', () 
     });
 
     const res = await request(app)
-      .delete(`/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(EMOJI)}`)
-      .set('x-user-id', AUTHOR);
+      .delete(
+        `/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(EMOJI)}`,
+      )
+      .set("x-user-id", AUTHOR);
 
     expect(res.status).toBe(204);
     expect(mocks.removeReaction).toHaveBeenCalledWith({
@@ -910,7 +1137,7 @@ describe('DELETE /channels/:channelId/messages/:messageId/reactions/:emoji', () 
       userId: AUTHOR,
       emoji: EMOJI,
     });
-    expect(mocks.publishEvent).toHaveBeenCalledWith('reaction.removed', {
+    expect(mocks.publishEvent).toHaveBeenCalledWith("reaction.removed", {
       channelId: CHANNEL,
       messageId: MESSAGE_ID,
       userId: AUTHOR,
@@ -918,7 +1145,7 @@ describe('DELETE /channels/:channelId/messages/:messageId/reactions/:emoji', () 
     });
   });
 
-  it('no publica evento si la reacción no existía (204 idempotente)', async () => {
+  it("no publica evento si la reacción no existía (204 idempotente)", async () => {
     mocks.removeReaction.mockResolvedValue({
       channelId: CHANNEL,
       messageId: MESSAGE_ID,
@@ -928,63 +1155,73 @@ describe('DELETE /channels/:channelId/messages/:messageId/reactions/:emoji', () 
     });
 
     const res = await request(app)
-      .delete(`/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(EMOJI)}`)
-      .set('x-user-id', AUTHOR);
+      .delete(
+        `/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(EMOJI)}`,
+      )
+      .set("x-user-id", AUTHOR);
 
     expect(res.status).toBe(204);
     expect(mocks.publishEvent).not.toHaveBeenCalled();
   });
 
-  it('devuelve 404 si el mensaje no existe o pertenece a otro canal', async () => {
+  it("devuelve 404 si el mensaje no existe o pertenece a otro canal", async () => {
     mocks.removeReaction.mockResolvedValue(null);
 
     const res = await request(app)
-      .delete(`/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(EMOJI)}`)
-      .set('x-user-id', AUTHOR);
+      .delete(
+        `/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(EMOJI)}`,
+      )
+      .set("x-user-id", AUTHOR);
 
     expect(res.status).toBe(404);
-    expect(res.body.error.code).toBe('not_found');
+    expect(res.body.error.code).toBe("not_found");
     expect(mocks.publishEvent).not.toHaveBeenCalled();
   });
 
-  it('devuelve 404 channel_deleted si el canal está borrado', async () => {
+  it("devuelve 404 channel_deleted si el canal está borrado", async () => {
     mocks.isChannelDeleted.mockResolvedValue(true);
 
     const res = await request(app)
-      .delete(`/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(EMOJI)}`)
-      .set('x-user-id', AUTHOR);
+      .delete(
+        `/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(EMOJI)}`,
+      )
+      .set("x-user-id", AUTHOR);
 
     expect(res.status).toBe(404);
-    expect(res.body.error.code).toBe('channel_deleted');
+    expect(res.body.error.code).toBe("channel_deleted");
     expect(mocks.requireMembership).not.toHaveBeenCalled();
     expect(mocks.removeReaction).not.toHaveBeenCalled();
   });
 
-  it('rechaza con 403 si el usuario no es miembro del canal', async () => {
+  it("rechaza con 403 si el usuario no es miembro del canal", async () => {
     mocks.requireMembership.mockResolvedValue(false);
 
     const res = await request(app)
-      .delete(`/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(EMOJI)}`)
-      .set('x-user-id', AUTHOR);
+      .delete(
+        `/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(EMOJI)}`,
+      )
+      .set("x-user-id", AUTHOR);
 
     expect(res.status).toBe(403);
-    expect(res.body.error.code).toBe('forbidden');
+    expect(res.body.error.code).toBe("forbidden");
     expect(mocks.removeReaction).not.toHaveBeenCalled();
   });
 
-  it('falla con 500 ante un error inesperado de removeReaction', async () => {
-    mocks.removeReaction.mockRejectedValue(new Error('boom'));
+  it("falla con 500 ante un error inesperado de removeReaction", async () => {
+    mocks.removeReaction.mockRejectedValue(new Error("boom"));
 
     const res = await request(app)
-      .delete(`/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(EMOJI)}`)
-      .set('x-user-id', AUTHOR);
+      .delete(
+        `/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(EMOJI)}`,
+      )
+      .set("x-user-id", AUTHOR);
 
     expect(res.status).toBe(500);
-    expect(res.body.error.code).toBe('internal_error');
+    expect(res.body.error.code).toBe("internal_error");
   });
 });
 
-describe('GET /messages/:messageId/reactions', () => {
+describe("GET /messages/:messageId/reactions", () => {
   beforeEach(() => {
     mocks.getReactions.mockReset();
     mocks.isChannelDeleted.mockReset();
@@ -993,93 +1230,101 @@ describe('GET /messages/:messageId/reactions', () => {
     mocks.requireMembership.mockResolvedValue(true);
   });
 
-  it('devuelve 200 con las reacciones agrupadas por emoji', async () => {
+  it("devuelve 200 con las reacciones agrupadas por emoji", async () => {
     mocks.getReactions.mockResolvedValue({
       channelId: CHANNEL,
       reactions: [
-        { emoji: '👍', count: 2, userIds: [AUTHOR, 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff'] },
-        { emoji: '❤️', count: 1, userIds: [AUTHOR] },
+        {
+          emoji: "👍",
+          count: 2,
+          userIds: [AUTHOR, "bbbbbbbb-cccc-dddd-eeee-ffffffffffff"],
+        },
+        { emoji: "❤️", count: 1, userIds: [AUTHOR] },
       ],
     });
 
     const res = await request(app)
       .get(`/messages/${MESSAGE_ID}/reactions`)
-      .set('x-user-id', AUTHOR);
+      .set("x-user-id", AUTHOR);
 
     expect(res.status).toBe(200);
     expect(res.body).toEqual({
       channelId: CHANNEL,
       reactions: [
-        { emoji: '👍', count: 2, userIds: [AUTHOR, 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff'] },
-        { emoji: '❤️', count: 1, userIds: [AUTHOR] },
+        {
+          emoji: "👍",
+          count: 2,
+          userIds: [AUTHOR, "bbbbbbbb-cccc-dddd-eeee-ffffffffffff"],
+        },
+        { emoji: "❤️", count: 1, userIds: [AUTHOR] },
       ],
     });
     expect(mocks.getReactions).toHaveBeenCalledWith(MESSAGE_ID);
   });
 
-  it('devuelve 200 con lista vacía si no hay reacciones', async () => {
+  it("devuelve 200 con lista vacía si no hay reacciones", async () => {
     mocks.getReactions.mockResolvedValue({ channelId: CHANNEL, reactions: [] });
 
     const res = await request(app)
       .get(`/messages/${MESSAGE_ID}/reactions`)
-      .set('x-user-id', AUTHOR);
+      .set("x-user-id", AUTHOR);
 
     expect(res.status).toBe(200);
     expect(res.body.reactions).toEqual([]);
   });
 
-  it('rechaza con 403 si el usuario no es miembro del canal', async () => {
+  it("rechaza con 403 si el usuario no es miembro del canal", async () => {
     mocks.getReactions.mockResolvedValue({ channelId: CHANNEL, reactions: [] });
     mocks.requireMembership.mockResolvedValue(false);
 
     const res = await request(app)
       .get(`/messages/${MESSAGE_ID}/reactions`)
-      .set('x-user-id', AUTHOR);
+      .set("x-user-id", AUTHOR);
 
     expect(res.status).toBe(403);
-    expect(res.body.error.code).toBe('forbidden');
+    expect(res.body.error.code).toBe("forbidden");
   });
 
-  it('devuelve 404 si el mensaje no existe o está eliminado', async () => {
+  it("devuelve 404 si el mensaje no existe o está eliminado", async () => {
     mocks.getReactions.mockResolvedValue(null);
 
     const res = await request(app)
       .get(`/messages/${MESSAGE_ID}/reactions`)
-      .set('x-user-id', AUTHOR);
+      .set("x-user-id", AUTHOR);
 
     expect(res.status).toBe(404);
-    expect(res.body.error.code).toBe('not_found');
+    expect(res.body.error.code).toBe("not_found");
   });
 
-  it('devuelve 404 channel_deleted si el canal del mensaje está borrado', async () => {
+  it("devuelve 404 channel_deleted si el canal del mensaje está borrado", async () => {
     mocks.getReactions.mockResolvedValue({ channelId: CHANNEL, reactions: [] });
     mocks.isChannelDeleted.mockResolvedValue(true);
 
     const res = await request(app)
       .get(`/messages/${MESSAGE_ID}/reactions`)
-      .set('x-user-id', AUTHOR);
+      .set("x-user-id", AUTHOR);
 
     expect(res.status).toBe(404);
-    expect(res.body.error.code).toBe('channel_deleted');
+    expect(res.body.error.code).toBe("channel_deleted");
     expect(mocks.requireMembership).not.toHaveBeenCalled();
   });
 
-  it('rechaza con 400 si falta el header de autor', async () => {
+  it("rechaza con 400 si falta el header de autor", async () => {
     const res = await request(app).get(`/messages/${MESSAGE_ID}/reactions`);
 
     expect(res.status).toBe(400);
-    expect(res.body.error.code).toBe('missing_author');
+    expect(res.body.error.code).toBe("missing_author");
     expect(mocks.getReactions).not.toHaveBeenCalled();
   });
 
-  it('falla con 500 ante un error inesperado de getReactions', async () => {
-    mocks.getReactions.mockRejectedValue(new Error('boom'));
+  it("falla con 500 ante un error inesperado de getReactions", async () => {
+    mocks.getReactions.mockRejectedValue(new Error("boom"));
 
     const res = await request(app)
       .get(`/messages/${MESSAGE_ID}/reactions`)
-      .set('x-user-id', AUTHOR);
+      .set("x-user-id", AUTHOR);
 
     expect(res.status).toBe(500);
-    expect(res.body.error.code).toBe('internal_error');
+    expect(res.body.error.code).toBe("internal_error");
   });
 });

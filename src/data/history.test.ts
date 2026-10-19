@@ -1,5 +1,5 @@
-import { types } from 'cassandra-driver';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { types } from "cassandra-driver";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const state = vi.hoisted(() => ({
   messageRows: [] as Array<Array<Record<string, unknown>>>,
@@ -7,14 +7,14 @@ const state = vi.hoisted(() => ({
   executed: [] as Array<{ cql: string; params: unknown[] }>,
 }));
 
-vi.mock('../infra/cassandra.js', () => ({
+vi.mock("../infra/cassandra.js", () => ({
   getCassandraClient: () => ({
     execute: vi.fn(async (cql: string, params: unknown[]) => {
       state.executed.push({ cql, params });
       const toRow = (raw: Record<string, unknown>) => ({
         get: (column: string) => raw[column],
       });
-      if (cql.includes('reactions_by_message')) {
+      if (cql.includes("reactions_by_message")) {
         return { rows: state.countRows.map(toRow) };
       }
       return { rows: (state.messageRows.shift() ?? []).map(toRow) };
@@ -22,47 +22,56 @@ vi.mock('../infra/cassandra.js', () => ({
   }),
 }));
 
-import { currentBucket } from './bucket.js';
-import { InvalidCursorError, decodeMessageCursor, getMessages } from './history.js';
+import { currentBucket } from "./bucket.js";
+import {
+  InvalidCursorError,
+  decodeMessageCursor,
+  getMessages,
+} from "./history.js";
 
-const CHANNEL = '11111111-2222-3333-4444-555555555555';
-const AUTHOR = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
-const MENTIONED = 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff';
+const CHANNEL = "11111111-2222-3333-4444-555555555555";
+const AUTHOR = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+const MENTIONED = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff";
 
 const uuidRow = (value: string): types.Uuid => types.Uuid.fromString(value);
 
 const uuidOf = (msec: number): types.Uuid =>
-  types.TimeUuid.fromDate(new Date('2026-09-15T12:00:00.000Z'), msec);
+  types.TimeUuid.fromDate(new Date("2026-09-15T12:00:00.000Z"), msec);
 
-const messageRow = (overrides: Partial<Record<string, unknown>> = {}): Record<string, unknown> => ({
+const messageRow = (
+  overrides: Partial<Record<string, unknown>> = {},
+): Record<string, unknown> => ({
   message_id: uuidOf(0),
   author_id: AUTHOR,
-  content: 'hola',
+  content: "hola",
   mentions: [],
   edited: false,
   deleted: false,
   ...overrides,
 });
 
-describe('decodeMessageCursor', () => {
-  it('acepta un message_id pelado y deriva el bucket del timeuuid', () => {
+describe("decodeMessageCursor", () => {
+  it("acepta un message_id pelado y deriva el bucket del timeuuid", () => {
     const id = uuidOf(0).toString();
     expect(decodeMessageCursor(id)).toEqual({ bucket: 202609, messageId: id });
   });
 
-  it('acepta el cursor opaco legacy bucket:messageId', () => {
+  it("acepta el cursor opaco legacy bucket:messageId", () => {
     const id = uuidOf(10).toString();
-    expect(decodeMessageCursor(`202609:${id}`)).toEqual({ bucket: 202609, messageId: id });
+    expect(decodeMessageCursor(`202609:${id}`)).toEqual({
+      bucket: 202609,
+      messageId: id,
+    });
   });
 
-  it('rechaza cursors inválidos', () => {
+  it("rechaza cursors inválidos", () => {
     const bad = [
-      '',
-      'no-soy-un-uuid',
-      '202609:no-soy-un-uuid',
-      '201012:11111111-2222-3333-4444-555555555555',
-      'abc:11111111-2222-3333-4444-555555555555',
-      '11111111-2222-4333-4444-555555555555', // uuid v4 (versión ≠ 1)
+      "",
+      "no-soy-un-uuid",
+      "202609:no-soy-un-uuid",
+      "201012:11111111-2222-3333-4444-555555555555",
+      "abc:11111111-2222-3333-4444-555555555555",
+      "11111111-2222-4333-4444-555555555555", // uuid v4 (versión ≠ 1)
     ];
     for (const cursor of bad) {
       expect(() => decodeMessageCursor(cursor)).toThrow(InvalidCursorError);
@@ -70,7 +79,7 @@ describe('decodeMessageCursor', () => {
   });
 });
 
-describe('getMessages', () => {
+describe("getMessages", () => {
   beforeEach(() => {
     state.messageRows = [];
     state.countRows = [];
@@ -80,16 +89,16 @@ describe('getMessages', () => {
   const firstQuery = () => state.executed[0];
   const firstParams = () => state.executed[0]?.params ?? [];
   const msgQueries = () =>
-    state.executed.filter(({ cql }) => !cql.includes('reactions_by_message'));
+    state.executed.filter(({ cql }) => !cql.includes("reactions_by_message"));
 
-  it('sin cursor: página inicial en el bucket actual con LIMIT por defecto y orden ascendente', async () => {
+  it("sin cursor: página inicial en el bucket actual con LIMIT por defecto y orden ascendente", async () => {
     const idViejo = uuidOf(10);
     const idNuevo = uuidOf(30);
     state.messageRows = [
       // clustering DESC → primero el más nuevo
       [
-        messageRow({ message_id: idNuevo, content: 'nuevo' }),
-        messageRow({ message_id: idViejo, content: 'viejo' }),
+        messageRow({ message_id: idNuevo, content: "nuevo" }),
+        messageRow({ message_id: idViejo, content: "viejo" }),
       ],
     ];
 
@@ -97,23 +106,25 @@ describe('getMessages', () => {
 
     expect(firstQuery()?.cql).toContain(`LIMIT ?`);
     expect(firstParams()).toEqual([CHANNEL, currentBucket(), 50]);
-    expect(page.items.map((m) => m.content)).toEqual(['viejo', 'nuevo']);
+    expect(page.items.map((m) => m.content)).toEqual(["viejo", "nuevo"]);
     expect(page.nextCursor).toBe(idViejo.toString());
     expect(page.prevCursor).toBeNull();
   });
 
-  it('aplica el count de reacciones del query IN + GROUP BY', async () => {
+  it("aplica el count de reacciones del query IN + GROUP BY", async () => {
     const id = uuidOf(10);
     state.messageRows = [[messageRow({ message_id: id })]];
     state.countRows = [{ message_id: id, count: types.Long.fromNumber(3) }];
 
     const page = await getMessages({ channelId: CHANNEL });
 
-    expect(state.executed.some(({ cql }) => cql.includes('reactions_by_message'))).toBe(true);
+    expect(
+      state.executed.some(({ cql }) => cql.includes("reactions_by_message")),
+    ).toBe(true);
     expect(page.items[0]?.reactionsCount).toBe(3);
   });
 
-  it('incluye las menciones validadas y normaliza el set<uuid> a string[]', async () => {
+  it("incluye las menciones validadas y normaliza el set<uuid> a string[]", async () => {
     const id = uuidOf(10);
     state.messageRows = [
       [messageRow({ message_id: id, mentions: [uuidRow(MENTIONED), AUTHOR] })],
@@ -125,18 +136,25 @@ describe('getMessages', () => {
     expect(page.items[0]?.mentions).toEqual([MENTIONED, AUTHOR]);
   });
 
-  it('direction=before con cursor: usa el bucket del cursor y bound lt', async () => {
+  it("direction=before con cursor: usa el bucket del cursor y bound lt", async () => {
     const cursor = uuidOf(200);
     state.messageRows = [[messageRow({ message_id: uuidOf(100) })]];
     state.countRows = [];
 
-    await getMessages({ channelId: CHANNEL, cursor: cursor.toString(), direction: 'before', limit: 2 });
+    await getMessages({
+      channelId: CHANNEL,
+      cursor: cursor.toString(),
+      direction: "before",
+      limit: 2,
+    });
 
     expect(firstParams()).toEqual([CHANNEL, 202609, cursor.toString(), 2]);
   });
 
-  it('no avanza de bucket si la página llega llena', async () => {
-    const rows = Array.from({ length: 2 }, (_, i) => messageRow({ message_id: uuidOf(i + 10) }));
+  it("no avanza de bucket si la página llega llena", async () => {
+    const rows = Array.from({ length: 2 }, (_, i) =>
+      messageRow({ message_id: uuidOf(i + 10) }),
+    );
     state.messageRows = [rows];
 
     await getMessages({ channelId: CHANNEL, limit: 2 });
@@ -144,8 +162,12 @@ describe('getMessages', () => {
     expect(msgQueries().length).toBe(1);
   });
 
-  it('avanza al bucket anterior cuando la página no llega llena (tope 2 buckets)', async () => {
-    state.messageRows = [[messageRow({ message_id: uuidOf(5) })], [messageRow({ message_id: uuidOf(3) })], []];
+  it("avanza al bucket anterior cuando la página no llega llena (tope 2 buckets)", async () => {
+    state.messageRows = [
+      [messageRow({ message_id: uuidOf(5) })],
+      [messageRow({ message_id: uuidOf(3) })],
+      [],
+    ];
     state.countRows = [];
 
     await getMessages({ channelId: CHANNEL, limit: 10 });
@@ -154,33 +176,36 @@ describe('getMessages', () => {
     expect(msgQueries()[1]?.params[1]).toBe(currentBucket() - 1);
   });
 
-  it('direction=after sin cursor: error', async () => {
-    await expect(getMessages({ channelId: CHANNEL, direction: 'after' })).rejects.toThrow(
-      InvalidCursorError,
-    );
+  it("direction=after sin cursor: error", async () => {
+    await expect(
+      getMessages({ channelId: CHANNEL, direction: "after" }),
+    ).rejects.toThrow(InvalidCursorError);
   });
 
-  it('direction=after con cursor: bound gt y ambos cursores null', async () => {
+  it("direction=after con cursor: bound gt y ambos cursores null", async () => {
     const cursor = uuidOf(50);
     state.messageRows = [
-      [messageRow({ message_id: uuidOf(60) }), messageRow({ message_id: uuidOf(80) })],
+      [
+        messageRow({ message_id: uuidOf(60) }),
+        messageRow({ message_id: uuidOf(80) }),
+      ],
     ];
     state.countRows = [];
 
     const page = await getMessages({
       channelId: CHANNEL,
       cursor: cursor.toString(),
-      direction: 'after',
+      direction: "after",
       limit: 10,
     });
 
     expect(firstParams()).toEqual([CHANNEL, 202609, cursor.toString(), 10]);
-    expect(page.items.map((m) => m.content)).toEqual(['hola', 'hola']);
+    expect(page.items.map((m) => m.content)).toEqual(["hola", "hola"]);
     expect(page.nextCursor).toBeNull();
     expect(page.prevCursor).toBeNull();
   });
 
-  it('clampa el limit a 1..100', async () => {
+  it("clampa el limit a 1..100", async () => {
     state.messageRows = [[messageRow()]];
     await getMessages({ channelId: CHANNEL, limit: 999 });
     expect(msgQueries()[0]?.params[2]).toBe(100);
@@ -191,10 +216,17 @@ describe('getMessages', () => {
     expect(msgQueries()[0]?.params[2]).toBe(1);
   });
 
-  it('un mensaje eliminado se entrega delgado', async () => {
+  it("un mensaje eliminado se entrega delgado", async () => {
     const id = uuidOf(10);
     state.messageRows = [
-      [messageRow({ message_id: id, deleted: true, content: 'contenido borrado', edited: true })],
+      [
+        messageRow({
+          message_id: id,
+          deleted: true,
+          content: "contenido borrado",
+          edited: true,
+        }),
+      ],
     ];
     state.countRows = [{ message_id: id, count: types.Long.fromNumber(7) }];
 
@@ -203,7 +235,7 @@ describe('getMessages', () => {
 
     expect(item).toMatchObject({
       deleted: true,
-      content: '',
+      content: "",
       mentions: [],
       reactionsCount: 0,
       edited: true,
@@ -212,7 +244,7 @@ describe('getMessages', () => {
     expect(item?.createdAt).toBeTruthy();
   });
 
-  it('sin mensajes: página vacía con cursores null', async () => {
+  it("sin mensajes: página vacía con cursores null", async () => {
     const page = await getMessages({ channelId: CHANNEL });
     expect(page).toEqual({ items: [], nextCursor: null, prevCursor: null });
   });

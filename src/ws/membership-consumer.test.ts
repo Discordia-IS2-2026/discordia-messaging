@@ -1,9 +1,9 @@
-import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ConsumeMessage } from 'amqplib';
-import type { Server as SocketIOServer } from 'socket.io';
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ConsumeMessage } from "amqplib";
+import type { Server as SocketIOServer } from "socket.io";
 
-import { config } from '../config/index.js';
-import type * as RabbitMqModule from '../infra/rabbitmq.js';
+import { config } from "../config/index.js";
+import type * as RabbitMqModule from "../infra/rabbitmq.js";
 
 const mocks = vi.hoisted(() => ({
   getRabbitMQChannel: vi.fn(),
@@ -11,7 +11,7 @@ const mocks = vi.hoisted(() => ({
   tryClaimEventId: vi.fn(),
 }));
 
-vi.mock('../infra/rabbitmq.js', async (importOriginal) => {
+vi.mock("../infra/rabbitmq.js", async (importOriginal) => {
   const actual = await importOriginal<typeof RabbitMqModule>();
   return {
     ...actual,
@@ -21,12 +21,12 @@ vi.mock('../infra/rabbitmq.js', async (importOriginal) => {
   };
 });
 
-import { initMembershipRevokedConsumer } from './membership-consumer.js';
+import { initMembershipRevokedConsumer } from "./membership-consumer.js";
 
-const EVENT_ID = 'event-1';
-const USER_ID = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+const EVENT_ID = "event-1";
+const USER_ID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 
-describe('membership-consumer', () => {
+describe("membership-consumer", () => {
   const channel = {
     assertQueue: vi.fn().mockResolvedValue(undefined),
     bindQueue: vi.fn().mockResolvedValue(undefined),
@@ -62,16 +62,19 @@ describe('membership-consumer', () => {
     mocks.tryClaimEventId.mockReset();
   });
 
-  it('bindea la cola al routing key y exchange correctos', () => {
-    expect(assertQueueArgs).toEqual(['discordia-messaging.membership-revoked', { durable: true }]);
+  it("bindea la cola al routing key y exchange correctos", () => {
+    expect(assertQueueArgs).toEqual([
+      "discordia-messaging.membership-revoked",
+      { durable: true },
+    ]);
     expect(bindQueueArgs).toEqual([
-      'discordia-messaging.membership-revoked',
+      "discordia-messaging.membership-revoked",
       config.rabbitmq.serversExchange,
-      'membership.revoked',
+      "membership.revoked",
     ]);
   });
 
-  it('descarta un mensaje malformado sin reencolar', async () => {
+  it("descarta un mensaje malformado sin reencolar", async () => {
     mocks.parseEventMessage.mockReturnValue(undefined);
     const msg = {} as ConsumeMessage;
 
@@ -82,7 +85,7 @@ describe('membership-consumer', () => {
     expect(channel.ack).not.toHaveBeenCalled();
   });
 
-  it('descarta si falta userId en el payload', async () => {
+  it("descarta si falta userId en el payload", async () => {
     mocks.parseEventMessage.mockReturnValue({ eventId: EVENT_ID, event: {} });
     const msg = {} as ConsumeMessage;
 
@@ -92,8 +95,11 @@ describe('membership-consumer', () => {
     expect(channel.nack).toHaveBeenCalledWith(msg, false, false);
   });
 
-  it('hace ack sin desconectar si el eventId ya se procesó', async () => {
-    mocks.parseEventMessage.mockReturnValue({ eventId: EVENT_ID, event: { userId: USER_ID } });
+  it("hace ack sin desconectar si el eventId ya se procesó", async () => {
+    mocks.parseEventMessage.mockReturnValue({
+      eventId: EVENT_ID,
+      event: { userId: USER_ID },
+    });
     mocks.tryClaimEventId.mockResolvedValue(false);
     const msg = {} as ConsumeMessage;
 
@@ -104,8 +110,11 @@ describe('membership-consumer', () => {
     expect(channel.ack).toHaveBeenCalledWith(msg);
   });
 
-  it('desconecta los sockets del usuario y hace ack', async () => {
-    mocks.parseEventMessage.mockReturnValue({ eventId: EVENT_ID, event: { userId: USER_ID } });
+  it("desconecta los sockets del usuario y hace ack", async () => {
+    mocks.parseEventMessage.mockReturnValue({
+      eventId: EVENT_ID,
+      event: { userId: USER_ID },
+    });
     mocks.tryClaimEventId.mockResolvedValue(true);
     const msg = {} as ConsumeMessage;
 
@@ -116,9 +125,12 @@ describe('membership-consumer', () => {
     expect(disconnectSockets).toHaveBeenCalledWith(true);
   });
 
-  it('reencola ante un error inesperado', async () => {
-    mocks.parseEventMessage.mockReturnValue({ eventId: EVENT_ID, event: { userId: USER_ID } });
-    mocks.tryClaimEventId.mockRejectedValue(new Error('cassandra down'));
+  it("reencola ante un error inesperado", async () => {
+    mocks.parseEventMessage.mockReturnValue({
+      eventId: EVENT_ID,
+      event: { userId: USER_ID },
+    });
+    mocks.tryClaimEventId.mockRejectedValue(new Error("cassandra down"));
     const msg = {} as ConsumeMessage;
 
     onMessage(msg);

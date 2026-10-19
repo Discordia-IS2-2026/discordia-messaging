@@ -1,13 +1,22 @@
-import { createServer } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 
-import type { ConsumeMessage } from 'amqplib';
-import { io as ioClient } from 'socket.io-client';
-import type { Socket as ClientSocket } from 'socket.io-client';
-import { Server as SocketIOServer } from 'socket.io';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ConsumeMessage } from "amqplib";
+import { io as ioClient } from "socket.io-client";
+import type { Socket as ClientSocket } from "socket.io-client";
+import { Server as SocketIOServer } from "socket.io";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 
-import type * as RabbitMqModule from '../infra/rabbitmq.js';
+import type * as RabbitMqModule from "../infra/rabbitmq.js";
 
 const mocks = vi.hoisted(() => ({
   getRabbitMQChannel: vi.fn(),
@@ -15,7 +24,7 @@ const mocks = vi.hoisted(() => ({
   tryClaimEventId: vi.fn(),
 }));
 
-vi.mock('../infra/rabbitmq.js', async (importOriginal) => {
+vi.mock("../infra/rabbitmq.js", async (importOriginal) => {
   const actual = await importOriginal<typeof RabbitMqModule>();
   return {
     ...actual,
@@ -25,15 +34,15 @@ vi.mock('../infra/rabbitmq.js', async (importOriginal) => {
   };
 });
 
-import { initWsFanoutConsumer } from './rabbitmq-consumer.js';
+import { initWsFanoutConsumer } from "./rabbitmq-consumer.js";
 
-const EVENT_ID = 'event-1';
-const CHANNEL_ID = '11111111-2222-3333-4444-555555555555';
+const EVENT_ID = "event-1";
+const CHANNEL_ID = "11111111-2222-3333-4444-555555555555";
 
 const msgWithRoutingKey = (routingKey: string): ConsumeMessage =>
   ({ fields: { routingKey } }) as ConsumeMessage;
 
-describe('initWsFanoutConsumer', () => {
+describe("initWsFanoutConsumer", () => {
   let httpServer: ReturnType<typeof createServer>;
   let io: SocketIOServer;
   let port: number;
@@ -53,7 +62,7 @@ describe('initWsFanoutConsumer', () => {
     // socket ya unido a la room del canal, para verificar la entrega real.
     httpServer = createServer();
     io = new SocketIOServer(httpServer);
-    io.on('connection', (socket) => {
+    io.on("connection", (socket) => {
       socket.join(CHANNEL_ID);
     });
     await new Promise<void>((resolve) => httpServer.listen(0, resolve));
@@ -97,40 +106,44 @@ describe('initWsFanoutConsumer', () => {
         forceNew: true,
       });
       clients.push(client);
-      client.once('connect', () => resolve(client));
-      client.once('connect_error', reject);
+      client.once("connect", () => resolve(client));
+      client.once("connect_error", reject);
     });
 
-  it('emite message.created por socket.io y un cliente conectado a la room lo recibe', async () => {
+  it("emite message.created por socket.io y un cliente conectado a la room lo recibe", async () => {
     const client = await connectToRoom();
-    const received = new Promise((resolve) => client.once('message.created', resolve));
+    const received = new Promise((resolve) =>
+      client.once("message.created", resolve),
+    );
 
-    const event = { eventId: EVENT_ID, channelId: CHANNEL_ID, content: 'hola' };
+    const event = { eventId: EVENT_ID, channelId: CHANNEL_ID, content: "hola" };
     mocks.parseEventMessage.mockReturnValue({ eventId: EVENT_ID, event });
     mocks.tryClaimEventId.mockResolvedValue(true);
 
-    onMessage(msgWithRoutingKey('message.created'));
+    onMessage(msgWithRoutingKey("message.created"));
 
     await expect(received).resolves.toEqual(event);
     expect(channel.ack).toHaveBeenCalled();
   });
 
-  it('no reemite un eventId duplicado', async () => {
+  it("no reemite un eventId duplicado", async () => {
     const client = await connectToRoom();
     const receivedEvents: unknown[] = [];
-    client.on('message.created', (payload: unknown) => receivedEvents.push(payload));
+    client.on("message.created", (payload: unknown) =>
+      receivedEvents.push(payload),
+    );
 
-    const event = { eventId: EVENT_ID, channelId: CHANNEL_ID, content: 'hola' };
+    const event = { eventId: EVENT_ID, channelId: CHANNEL_ID, content: "hola" };
     mocks.parseEventMessage.mockReturnValue({ eventId: EVENT_ID, event });
 
     // Primera entrega: eventId nuevo, se emite y se ackea.
     mocks.tryClaimEventId.mockResolvedValueOnce(true);
-    onMessage(msgWithRoutingKey('message.created'));
+    onMessage(msgWithRoutingKey("message.created"));
     await vi.waitFor(() => expect(receivedEvents).toHaveLength(1));
 
     // Redelivery (misma clave): ya visto, se ackea sin reprocesar.
     mocks.tryClaimEventId.mockResolvedValueOnce(false);
-    onMessage(msgWithRoutingKey('message.created'));
+    onMessage(msgWithRoutingKey("message.created"));
     await vi.waitFor(() => expect(channel.ack).toHaveBeenCalledTimes(2));
 
     expect(receivedEvents).toHaveLength(1);

@@ -1,23 +1,23 @@
-import type { Channel, ConsumeMessage } from 'amqplib';
-import type { Server as SocketIOServer } from 'socket.io';
+import type { Channel, ConsumeMessage } from "amqplib";
+import type { Server as SocketIOServer } from "socket.io";
 
 import {
   getRabbitMQChannel,
   MESSAGING_EXCHANGE,
   parseEventMessage,
   tryClaimEventId,
-} from '../infra/rabbitmq.js';
-import { loggerFor } from '../logging/logger.js';
+} from "../infra/rabbitmq.js";
+import { loggerFor } from "../logging/logger.js";
 
-const logger = loggerFor('ws-fanout');
+const logger = loggerFor("ws-fanout");
 
-const QUEUE = 'discordia-messaging.ws-fanout';
+const QUEUE = "discordia-messaging.ws-fanout";
 const ROUTING_KEYS = [
-  'message.created',
-  'message.updated',
-  'message.deleted',
-  'reaction.added',
-  'reaction.removed',
+  "message.created",
+  "message.updated",
+  "message.deleted",
+  "reaction.added",
+  "reaction.removed",
 ];
 
 const handleFanoutMessage = async (
@@ -27,15 +27,19 @@ const handleFanoutMessage = async (
 ): Promise<void> => {
   const parsed = parseEventMessage(msg);
   if (!parsed) {
-    logger.error('ws-fanout: malformed message or missing eventId, discarding');
+    logger.error("ws-fanout: malformed message or missing eventId, discarding");
     ch.nack(msg, false, false);
     return;
   }
   const { eventId, event } = parsed;
 
-  const channelId = typeof event.channelId === 'string' ? event.channelId : undefined;
+  const channelId =
+    typeof event.channelId === "string" ? event.channelId : undefined;
   if (!channelId) {
-    logger.error({ eventId, event }, 'ws-fanout: missing channelId in payload, discarding');
+    logger.error(
+      { eventId, event },
+      "ws-fanout: missing channelId in payload, discarding",
+    );
     ch.nack(msg, false, false);
     return;
   }
@@ -48,19 +52,25 @@ const handleFanoutMessage = async (
   try {
     const isNew = await tryClaimEventId(eventId);
     if (!isNew) {
-      logger.info({ eventId, type }, 'ws-fanout: duplicate eventId, ack without reprocessing');
+      logger.info(
+        { eventId, type },
+        "ws-fanout: duplicate eventId, ack without reprocessing",
+      );
       ch.ack(msg);
       return;
     }
 
     io.to(channelId).emit(type, event);
-    logger.info({ eventId, type, channelId }, 'ws-fanout: event emitted to room');
+    logger.info(
+      { eventId, type, channelId },
+      "ws-fanout: event emitted to room",
+    );
 
     ch.ack(msg);
   } catch (error) {
     logger.error(
       { err: error, eventId, type, channelId },
-      'ws-fanout: processing failed, requeueing',
+      "ws-fanout: processing failed, requeueing",
     );
     ch.nack(msg, false, true);
   }
@@ -74,7 +84,9 @@ let started = false;
  * Requiere que initRabbitMQ() ya haya corrido (usa el channel compartido) y
  * que exista el Server de socket.io (createSocketServer()).
  */
-export const initWsFanoutConsumer = async (io: SocketIOServer): Promise<void> => {
+export const initWsFanoutConsumer = async (
+  io: SocketIOServer,
+): Promise<void> => {
   if (started) {
     return;
   }
@@ -83,7 +95,9 @@ export const initWsFanoutConsumer = async (io: SocketIOServer): Promise<void> =>
   const ch = getRabbitMQChannel();
 
   await ch.assertQueue(QUEUE, { durable: true });
-  await Promise.all(ROUTING_KEYS.map((key) => ch.bindQueue(QUEUE, MESSAGING_EXCHANGE, key)));
+  await Promise.all(
+    ROUTING_KEYS.map((key) => ch.bindQueue(QUEUE, MESSAGING_EXCHANGE, key)),
+  );
 
   await ch.consume(
     QUEUE,
@@ -96,5 +110,8 @@ export const initWsFanoutConsumer = async (io: SocketIOServer): Promise<void> =>
     { noAck: false },
   );
 
-  logger.info({ queue: QUEUE, routingKeys: ROUTING_KEYS }, 'ws fanout consumer ready');
+  logger.info(
+    { queue: QUEUE, routingKeys: ROUTING_KEYS },
+    "ws fanout consumer ready",
+  );
 };

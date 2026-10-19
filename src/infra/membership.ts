@@ -1,13 +1,13 @@
-import { config } from '../config/index.js';
-import { loggerFor } from '../logging/logger.js';
-import { UUID_RE } from '../validation.js';
+import { config } from "../config/index.js";
+import { loggerFor } from "../logging/logger.js";
+import { UUID_RE } from "../validation.js";
 
-const logger = loggerFor('membership');
+const logger = loggerFor("membership");
 
 export class MembershipCheckError extends Error {
   constructor(message: string) {
     super(message);
-    this.name = 'MembershipCheckError';
+    this.name = "MembershipCheckError";
   }
 }
 
@@ -26,9 +26,12 @@ export interface MembershipCheckResult {
  * → allowed; 403 → no allowed; cualquier otra respuesta/timeout/error de red →
  * throw (fail-closed: la conexión o lectura se rechaza).
  */
-const checkMembership = async (userId: string, channelId: string): Promise<MembershipCheckResult> => {
+const checkMembership = async (
+  userId: string,
+  channelId: string,
+): Promise<MembershipCheckResult> => {
   if (!config.serversServiceUrl) {
-    throw new MembershipCheckError('SERVERS_SERVICE_URL is not configured');
+    throw new MembershipCheckError("SERVERS_SERVICE_URL is not configured");
   }
 
   const url =
@@ -41,12 +44,17 @@ const checkMembership = async (userId: string, channelId: string): Promise<Membe
     return { allowed: false };
   }
   if (response.status !== 200) {
-    throw new MembershipCheckError(`unexpected check-membership response: ${response.status}`);
+    throw new MembershipCheckError(
+      `unexpected check-membership response: ${response.status}`,
+    );
   }
 
-  const body = (await response.json()) as { allowed?: unknown; serverId?: unknown };
+  const body = (await response.json()) as {
+    allowed?: unknown;
+    serverId?: unknown;
+  };
   const allowed = body.allowed === true;
-  return typeof body.serverId === 'string' && UUID_RE.test(body.serverId)
+  return typeof body.serverId === "string" && UUID_RE.test(body.serverId)
     ? { allowed, serverId: body.serverId }
     : { allowed };
 };
@@ -70,9 +78,9 @@ export const checkChannelMembership = async (
   if (!config.serversServiceUrl) {
     logger.error(
       { userId, channelId },
-      'SERVERS_SERVICE_URL is not configured and SKIP_MEMBERSHIP_CHECK is false',
+      "SERVERS_SERVICE_URL is not configured and SKIP_MEMBERSHIP_CHECK is false",
     );
-    throw new MembershipCheckError('SERVERS_SERVICE_URL is not configured');
+    throw new MembershipCheckError("SERVERS_SERVICE_URL is not configured");
   }
 
   try {
@@ -81,8 +89,8 @@ export const checkChannelMembership = async (
     if (error instanceof MembershipCheckError) {
       throw error;
     }
-    logger.error({ err: error, userId, channelId }, 'membership check failed');
-    throw new MembershipCheckError('membership check failed');
+    logger.error({ err: error, userId, channelId }, "membership check failed");
+    throw new MembershipCheckError("membership check failed");
   }
 };
 
@@ -90,5 +98,8 @@ export const checkChannelMembership = async (
  * Misma puerta, solo el boolean: la usan el WebSocket (src/ws/server.ts), el
  * historial y las reacciones (src/http/server.ts), que no publican serverId.
  */
-export const requireMembership = async (userId: string, channelId: string): Promise<boolean> =>
+export const requireMembership = async (
+  userId: string,
+  channelId: string,
+): Promise<boolean> =>
   (await checkChannelMembership(userId, channelId)).allowed;

@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS messages_by_channel (
     author_id    uuid,
     content      text,
     mentions     set<uuid>,    -- ids de usuarios mencionados, validados server-side
+    mentioned_roles set<uuid>, -- ids de roles mencionados (CA2), validados server-side
     edited       boolean,
     deleted      boolean,
     PRIMARY KEY ((channel_id, bucket), message_id)
