@@ -12,6 +12,19 @@ docker compose up -d cassandra
 npm run db:migrate
 ```
 
+### Actualizar una keyspace existente (CA2)
+
+`db/schema.cql` usa `CREATE TABLE IF NOT EXISTS`: en una keyspace ya creada **no
+agrega columnas nuevas**. Si tu Cassandra es anterior a CA2, aplicá una vez el
+`ALTER` de `mentioned_roles`:
+
+```bash
+docker compose exec -T cassandra cqlsh -e \
+  "ALTER TABLE discordia_messaging.messages_by_channel ADD mentioned_roles set<uuid>;"
+```
+
+Sin esto, el historial falla con `Undefined column name mentioned_roles`.
+
 ## Tests
 
 Los tests usan [Vitest](https://vitest.dev) con mocks de memoria (no requieren Cassandra, RabbitMQ ni Redis corriendo).
