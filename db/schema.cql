@@ -136,3 +136,9 @@ CREATE TABLE IF NOT EXISTS message_search_postings (
     message_id text,
     PRIMARY KEY ((channel_id, bucket, search_key), created_at, message_id)
 ) WITH CLUSTERING ORDER BY (created_at DESC, message_id DESC);
+
+-- Successful historical backfills survive container recreation and restarts.
+CREATE TABLE IF NOT EXISTS message_search_jobs (
+    job text PRIMARY KEY,
+    completed_at timestamp
+);
