@@ -1,6 +1,8 @@
 import { types } from 'cassandra-driver';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+vi.mock('./search-index.js', () => ({ indexSearchDocument: vi.fn().mockResolvedValue(undefined) }));
+
 const state = vi.hoisted(() => ({
   idempotencyApplied: true as boolean,
   storedContextRaw: undefined as string | undefined,
@@ -51,6 +53,7 @@ import {
   editMessage,
   sendMessage,
 } from './messages.js';
+import { indexSearchDocument } from './search-index.js';
 
 const CHANNEL = '11111111-2222-3333-4444-555555555555';
 const AUTHOR = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
@@ -95,6 +98,8 @@ describe('sendMessage', () => {
     expect(state.executed.some((cql) => cql.includes('messages_by_channel'))).toBe(true);
     expect(state.executed.some((cql) => cql.includes('mentions'))).toBe(true);
     expect(state.executed.some((cql) => cql.includes('messages_by_id'))).toBe(true);
+    expect(indexSearchDocument).toHaveBeenLastCalledWith({ channelId: CHANNEL,
+      messageId: result.message.messageId, authorId: AUTHOR, content: 'hola' });
   });
 
   it('reproduce (wasReplayed=true) cuando el clientMsgId ya fue procesado', async () => {
@@ -124,6 +129,8 @@ describe('sendMessage', () => {
     });
 
     expect(result.wasReplayed).toBe(true);
+    expect(indexSearchDocument).toHaveBeenLastCalledWith({ channelId: CHANNEL,
+      messageId: MESSAGE_ID.toString(), authorId: AUTHOR, content: 'previo', deleted: false });
     expect(result.message).toMatchObject({
       messageId: MESSAGE_ID.toString(),
       channelId: CHANNEL,
@@ -242,6 +249,17 @@ describe('editMessage', () => {
       reactionsCount: 5,
     });
     expect(state.executed.some((cql) => cql.includes('UPDATE') && cql.includes('content'))).toBe(true);
+    expect(indexSearchDocument).toHaveBeenLastCalledWith({ channelId: CHANNEL,
+      messageId: MESSAGE_ID.toString(), authorId: AUTHOR, content: 'nuevo texto', deleted: false });
+  });
+
+  it('does not commit an edit when its new search postings cannot be persisted', async () => {
+    state.indexRow = { channel_id: uuidRow(CHANNEL), bucket: 202609, author_id: uuidRow(AUTHOR) };
+    state.currentRow = { deleted: false };
+    vi.mocked(indexSearchDocument).mockRejectedValueOnce(new Error('index unavailable'));
+    await expect(editMessage({ messageId: MESSAGE_ID.toString(), authorId: AUTHOR, newContent: 'nuevo' }))
+      .rejects.toThrow('index unavailable');
+    expect(state.executed.some((cql) => cql.includes('UPDATE') && cql.includes('content'))).toBe(false);
   });
 
   it('redacta la respuesta si el mensaje ya estaba deleted=true (permite editar igual)', async () => {

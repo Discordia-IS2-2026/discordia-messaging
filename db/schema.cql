@@ -63,3 +63,82 @@ CREATE TABLE IF NOT EXISTS deleted_channels (
     deleted_at   timestamp,
     PRIMARY KEY (channel_id)
 );
+
+-- Private conversations and messages have separate tables from server channels.
+-- Pair identity is a deterministic UUID v5; participants never change.
+CREATE TABLE IF NOT EXISTS direct_conversations (
+    conversation_id uuid PRIMARY KEY,
+    first_user_id uuid,
+    second_user_id uuid,
+    created_at timestamp
+);
+
+-- Stable UUID order supports keyset pagination without ALLOW FILTERING.
+CREATE TABLE IF NOT EXISTS direct_conversations_by_user (
+    user_id uuid,
+    conversation_id uuid,
+    first_user_id uuid,
+    second_user_id uuid,
+    created_at timestamp,
+    PRIMARY KEY ((user_id), conversation_id)
+);
+
+CREATE TABLE IF NOT EXISTS direct_messages (
+    conversation_id uuid,
+    bucket int,
+    message_id timeuuid,
+    author_id uuid,
+    content text,
+    edited boolean,
+    deleted boolean,
+    PRIMARY KEY ((conversation_id, bucket), message_id)
+) WITH CLUSTERING ORDER BY (message_id DESC);
+
+-- No TTL: a retry remains idempotent even after 24 hours. The saved message ID
+-- and content also allow recovery after a partial failure between tables.
+CREATE TABLE IF NOT EXISTS direct_send_keys (
+    author_id uuid,
+    conversation_id uuid,
+    client_msg_id text,
+    message_id timeuuid,
+    content text,
+    persisted boolean,
+    PRIMARY KEY ((author_id, conversation_id), client_msg_id)
+);
+
+CREATE TABLE IF NOT EXISTS direct_reactions (
+    message_id timeuuid,
+    emoji text,
+    user_id uuid,
+    PRIMARY KEY ((message_id), emoji, user_id)
+);
+
+-- A block is owned by its recipient. No TTL: it remains until explicitly removed.
+CREATE TABLE IF NOT EXISTS direct_blocks (
+    blocker_id uuid,
+    blocked_id uuid,
+    PRIMARY KEY ((blocker_id), blocked_id)
+);
+
+-- Search is partitioned by channel, calendar month and literal n-gram/author.
+-- No content is returned from this index: validate candidates against live messages.
+CREATE TABLE IF NOT EXISTS message_search_buckets (
+    channel_id uuid,
+    bucket int,
+    PRIMARY KEY ((channel_id), bucket)
+) WITH CLUSTERING ORDER BY (bucket DESC);
+
+CREATE TABLE IF NOT EXISTS message_search_postings (
+    channel_id uuid,
+    bucket int,
+    search_key text,
+    created_at timestamp,
+    message_id text,
+    PRIMARY KEY ((channel_id, bucket, search_key), created_at, message_id)
+) WITH CLUSTERING ORDER BY (created_at DESC, message_id DESC);
+
+-- Successful historical backfills survive container recreation and restarts.
+CREATE TABLE IF NOT EXISTS message_search_jobs (
+    job text PRIMARY KEY,
+    completed_at timestamp
+);

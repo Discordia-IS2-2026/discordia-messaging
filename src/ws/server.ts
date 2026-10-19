@@ -34,8 +34,9 @@ const verifyAccessToken = (socket: Socket): { userId: string; issuedAt?: number 
   }
 
   try {
-    const payload = jwt.verify(token, config.jwtSecret) as AccessTokenPayload;
-    return payload.type === 'access' ? { userId: payload.sub, issuedAt: payload.iat } : undefined;
+    const payload = jwt.verify(token, config.jwtSecret, { algorithms: ['HS256'] }) as AccessTokenPayload;
+    return payload.type === 'access' && typeof payload.sub === 'string' && UUID_RE.test(payload.sub)
+      ? { userId: payload.sub.toLowerCase(), issuedAt: payload.iat } : undefined;
   } catch (error) {
     logger.warn({ err: error, socketId: socket.id }, 'invalid or expired access token in handshake');
     return undefined;
@@ -62,7 +63,7 @@ export const createSocketServer = (httpServer: HttpServer): Server => {
   if (!config.skipMembershipCheck && !config.serversServiceUrl) {
     logger.warn(
       'SERVERS_SERVICE_URL no está configurada y SKIP_MEMBERSHIP_CHECK es false: ' +
-        'TODAS las conexiones WebSocket van a ser rechazadas hasta que se configure una de las dos',
+        'Las conexiones de canales van a ser rechazadas hasta que se configure una de las dos',
     );
   }
 
@@ -71,7 +72,7 @@ export const createSocketServer = (httpServer: HttpServer): Server => {
   });
 
   // 1) Autenticacion: JWT valido y no revocado por un reset de contraseña.
-  io.use((socket, next) => {
+  const authenticate = (socket: Socket, next: (error?: Error) => void) => {
     const identity = verifyAccessToken(socket);
     if (!identity) {
       next(new Error('missing or invalid access token in handshake auth'));
@@ -91,6 +92,17 @@ export const createSocketServer = (httpServer: HttpServer): Server => {
         logger.error({ err: error, userId: identity.userId }, 'revocation check failed');
         next(new Error('revocation check failed'));
       });
+  };
+  io.use(authenticate);
+
+  // A private inbox is subscribed by identity, never by client-provided IDs.
+  // The namespace isolates these rooms from server channels and their consumers.
+  const direct = io.of('/direct');
+  direct.use(authenticate);
+  direct.on('connection', (socket) => {
+    const userId = socket.data.authenticatedUserId as string;
+    void socket.join(userRoom(userId));
+    logger.info({ socketId: socket.id, userId }, 'direct inbox connected');
   });
 
   // 2) Autorizacion: canal valido, no borrado, y el usuario es miembro.

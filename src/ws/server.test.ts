@@ -51,8 +51,8 @@ let io: SocketIOServer;
 let port: number;
 const clients: ClientSocket[] = [];
 
-const connectClient = (opts: { auth?: object; query?: object }): ClientSocket => {
-  const client = ioClient(`http://localhost:${port}`, {
+const connectClient = (opts: { auth?: object; query?: object; namespace?: string }): ClientSocket => {
+  const client = ioClient(`http://localhost:${port}${opts.namespace ?? ''}`, {
     auth: opts.auth ?? {},
     query: opts.query ?? {},
     reconnection: false,
@@ -93,6 +93,31 @@ afterEach(async () => {
 });
 
 describe('createSocketServer', () => {
+  it('authenticates a private inbox without channel membership and joins only its own user room', async () => {
+    mocks.config.skipMembershipCheck = false;
+    mocks.requireMembership.mockResolvedValue(false);
+    const other = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    let socket: ServerSocket | undefined;
+    io.of('/direct').once('connection', (connected) => { socket = connected; });
+    await waitConnect(connectClient({ namespace: '/direct', auth: { token: signAccessToken(USER_ID), userId: other }, query: { userId: other, conversationId: CHANNEL_ID } }));
+    expect(socket?.rooms.has(userRoom(USER_ID))).toBe(true);
+    expect(socket?.rooms.has(userRoom(other))).toBe(false);
+    expect(socket?.rooms.has(CHANNEL_ID)).toBe(false);
+    expect(mocks.requireMembership).not.toHaveBeenCalled();
+    expect(mocks.isChannelDeleted).not.toHaveBeenCalled();
+  });
+  it.each([
+    undefined, 'invalid', signRefreshToken(USER_ID),
+    jwt.sign({ sub: 'not-a-user-id', type: 'access' }, TEST_JWT_SECRET),
+    jwt.sign({ sub: USER_ID, type: 'access' }, 'forged-secret'),
+    jwt.sign({ sub: USER_ID, type: 'access' }, TEST_JWT_SECRET, { expiresIn: -1 }),
+  ])('rejects an invalid private inbox identity (%s)', async (token) => {
+    await expect(waitConnect(connectClient({ namespace: '/direct', auth: { token } }))).rejects.toThrow();
+  });
+  it('rejects a revoked access token on the direct namespace too', async () => {
+    mocks.redisGet.mockResolvedValue(String(Math.floor(Date.now() / 1000) + 30));
+    await expect(waitConnect(connectClient({ namespace: '/direct', auth: { token: signAccessToken(USER_ID) } }))).rejects.toThrow('access token has been revoked');
+  });
   it('acepta la conexión y une el socket a las rooms de canal y de usuario', async () => {
     let serverSocket: ServerSocket | undefined;
     io.once('connection', (socket) => {

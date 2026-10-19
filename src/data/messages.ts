@@ -4,6 +4,7 @@ import { config } from '../config/index.js';
 import { getCassandraClient } from '../infra/cassandra.js';
 import { loggerFor } from '../logging/logger.js';
 import { bucketFor } from './bucket.js';
+import { indexSearchDocument } from './search-index.js';
 
 const logger = loggerFor('messages');
 const { TimeUuid } = types;
@@ -194,6 +195,15 @@ export const sendMessage = async ({
       );
     }
 
+    // A retry repairs index writes that failed after message persistence.
+    await indexSearchDocument({
+      channelId: existing.channelId,
+      messageId: existing.messageId,
+      authorId: String(row.get('author_id')),
+      content: row.get('content') as string,
+      deleted: row.get('deleted') as boolean,
+    });
+
     return {
       message: redactIfDeleted({
         messageId: existing.messageId,
@@ -225,6 +235,8 @@ export const sendMessage = async ({
   ]);
 
   logger.info({ clientMsgId, messageId: messageId.toString(), channelId }, 'message sent');
+
+  await indexSearchDocument({ channelId, messageId: messageId.toString(), authorId, content });
 
   return {
     message: {
@@ -283,6 +295,10 @@ export const editMessage = async ({
   // Editar no recalcula menciones (fuera de alcance re-notificar por edición):
   // se devuelven las persistidas tal cual.
   const mentions = currentRow ? toUuidStringArray(currentRow.get('mentions')) : [];
+
+  // Retain old postings for concurrent edits/backfills; searches recheck live content.
+  await indexSearchDocument({ channelId, messageId, authorId: realAuthorId,
+    content: newContent, deleted });
 
   await client.execute(UPDATE_MESSAGE_CONTENT_CQL, [newContent, channelId, bucket, messageId], {
     prepare: true,
