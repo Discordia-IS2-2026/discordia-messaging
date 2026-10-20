@@ -27,6 +27,9 @@ import { InvalidCursorError, decodeMessageCursor, getMessages } from './history.
 
 const CHANNEL = '11111111-2222-3333-4444-555555555555';
 const AUTHOR = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+const MENTIONED = 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff';
+
+const uuidRow = (value: string): types.Uuid => types.Uuid.fromString(value);
 
 const uuidOf = (msec: number): types.Uuid =>
   types.TimeUuid.fromDate(new Date('2026-09-15T12:00:00.000Z'), msec);
@@ -35,6 +38,7 @@ const messageRow = (overrides: Partial<Record<string, unknown>> = {}): Record<st
   message_id: uuidOf(0),
   author_id: AUTHOR,
   content: 'hola',
+  mentions: [],
   edited: false,
   deleted: false,
   ...overrides,
@@ -107,6 +111,25 @@ describe('getMessages', () => {
 
     expect(state.executed.some(({ cql }) => cql.includes('reactions_by_message'))).toBe(true);
     expect(page.items[0]?.reactionsCount).toBe(3);
+  });
+
+  it('incluye las menciones validadas y normaliza el set<uuid> a string[]', async () => {
+    const id = uuidOf(10);
+    state.messageRows = [
+      [
+        messageRow({
+          message_id: id,
+          mentions: [uuidRow(MENTIONED), AUTHOR],
+          mentions_everyone: true,
+        }),
+      ],
+    ];
+    state.countRows = [];
+
+    const page = await getMessages({ channelId: CHANNEL });
+
+    expect(page.items[0]?.mentions).toEqual([MENTIONED, AUTHOR]);
+    expect(page.items[0]?.mentionsEveryone).toBe(true);
   });
 
   it('direction=before con cursor: usa el bucket del cursor y bound lt', async () => {
@@ -188,6 +211,7 @@ describe('getMessages', () => {
     expect(item).toMatchObject({
       deleted: true,
       content: '',
+      mentions: [],
       reactionsCount: 0,
       edited: true,
       authorId: AUTHOR,

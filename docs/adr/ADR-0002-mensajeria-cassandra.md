@@ -2,6 +2,7 @@
 
 - Estado: Aceptado
 - Fecha: 2026-09-12
+- Actualizado: 2026-10-19 — mención a roles (CA2): columna `mentioned_roles` en `messages_by_channel`
 - Autores: F (Propuesto), E (Coordinación del contrato)
 - Repos afectados: `discordia-messaging`
 - Relacionado con: ADR #1 (descomposición), ADR de mensajería (Rabbit vs Redis/Kafka/NATS)
@@ -35,6 +36,8 @@ CREATE TABLE IF NOT EXISTS messages_by_channel (
     message_id   timeuuid,     -- ordena cronológicamente y es único
     author_id    uuid,
     content      text,
+    mentions     set<uuid>,    -- ids de usuarios mencionados, validados server-side
+    mentioned_roles set<uuid>, -- ids de roles mencionados (CA2), validados server-side
     edited       boolean,
     deleted      boolean,
     PRIMARY KEY ((channel_id, bucket), message_id)
@@ -93,6 +96,17 @@ Como `bucket` está en la partition key, `UPDATE`/`DELETE` sobre `messages_by_ch
 - Edit (US 44): verificar autoría → `UPDATE messages_by_channel SET content=?, edited=true WHERE ...`.
 - Delete (US 45): soft delete (`deleted=true`) para preservar orden y paginación y evitar tombstones. Limpieza física diferida.
 - Reacciones (US 48): toggle `INSERT`/`DELETE` sobre `reactions_by_message` con clave exacta, idempotente bajo reintento.
+
+### Menciones
+
+El formato de mención (`<@userId>`) y su validación están en el contrato (`docs/contracts/mensajeria.contract.md`). A nivel de esquema:
+
+- `mentions` es un `set<uuid>` en `messages_by_channel`: un conjunto sin orden, que deduplica el mismo usuario mencionado dos veces y hace idempotente el `INSERT` del mensaje. Solo guarda ids **ya validados** contra los miembros del servidor; el `content` conserva el token tal cual.
+- `mentioned_roles` (CA2) es otro `set<uuid>` con los roles **aceptados** del `content` (`<@&roleId>`): el rol pertenece al servidor y el autor tenía `MENTION_ROLES` al enviar. `mentions` ya incluye a los miembros expandidos de esos roles, así que Notifications y el resaltado no cambian; `mentioned_roles` solo sirve para renderizar el chip del rol y para que un cliente sepa que el token fue validado.
+- `mentions_everyone` (CA3) es un `boolean` que indica si el autor tenía `MENTION_EVERYONE` y usó `@everyone`. `mentions` ya incluye a todos los miembros expandidos, así que el fan-out no cambia; el flag sirve para renderizar el chip `@everyone` sin adivinar por el tamaño de `mentions`.
+- No se indexa ni se consulta por `mentions`/`mentioned_roles` en el hot path (leer "dónde me mencionaron" es responsabilidad de `discordia-notifications`, que persiste su propia proyección). Acá el dato viaja al cliente en el historial y en el evento `message.created`.
+- La validación es fail-soft: si `discordia-servers` no responde (o no confirma el rol/permiso), el mensaje se persiste con `mentions`/`mentioned_roles` vacíos. Un fallo de validación nunca tumba el envío (Cassandra es la fuente de verdad del mensaje).
+- Editar o eliminar un mensaje no recalcula `mentions`/`mentioned_roles` en esta iteración (re-notificar por edición queda fuera de alcance). Un mensaje `deleted=true` se entrega con ambos conjuntos vacíos.
 
 ### Idempotencia: store con LWT, no LWT sobre el mensaje
 
