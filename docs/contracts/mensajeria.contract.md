@@ -28,15 +28,19 @@
   "createdAt": "2026-09-12T15:04:05Z",
   "reactionsCount": 0,          // agregado para UI; se calcula server-side
   "mentions": ["uuid"],         // ids de usuarios mencionados, validados server-side
+  "mentionedRoles": ["uuid"],   // ids de roles mencionados (<@&roleId>), validados server-side
+  "mentionsEveryone": false,    // @everyone validado server-side (CA3)
   "clientMsgId": "uuid"         // se devuelve para dedupe del reintento
 }
 ```
 
 Reglas:
-- Un mensaje con `deleted=true` se entrega delgado: `authorId`, `edited`, `deleted=true`, `content=''`, `mentions=[]`, `reactionsCount=0` y su `createdAt`. Es soft delete: preserva orden y paginación.
+- Un mensaje con `deleted=true` se entrega delgado: `authorId`, `edited`, `deleted=true`, `content=''`, `mentions=[]`, `mentionedRoles=[]`, `mentionsEveryone=false`, `reactionsCount=0` y su `createdAt`. Es soft delete: preserva orden y paginación.
 - No se retornan campos internos (nunca `bucket` en la respuesta del body a los clientes, solo dentro del cursor).
 - `content` válido: 1 a 2000 caracteres; vacío solo si el mensaje viene marcado `deleted` (los adjuntos son historia optativa de otro checkpoint).
 - `mentions` es la lista de ids de usuarios mencionados **validados contra los miembros reales del servidor** (ver [Menciones](#menciones)). Es `[]` cuando no hay menciones válidas. No incluye al autor por auto-mención.
+- `mentionedRoles` son los ids de roles **aceptados** (`<@&roleId>`): existen en el servidor y el autor podía mencionarlos al enviar. Es `[]` si no hay roles válidos. Es la lista que el cliente usa para renderizar el chip del rol; `mentions` ya incluye a los miembros expandidos de esos roles.
+- `mentionsEveryone` indica que el autor podía mencionar a todo el servidor y usó `@everyone` (CA3). `mentions` ya incluye a todos los miembros expandidos. Es la señal que el cliente usa para renderizar el chip `@everyone`; un intento sin permiso queda como texto y vale `false`.
 
 ## Menciones
 
@@ -45,17 +49,19 @@ El `content` es texto plano sin markup (nunca HTML). Una mención es un token co
 | Mención | Token en `content` | Estado |
 | --- | --- | --- |
 | A un usuario | `<@userId>` | Implementada (CA1) |
-| A un rol | `<@&roleId>` | Reservado (épico de roles) |
-| A todo el servidor | `@everyone` | Reservado (épico de roles/permisos) |
+| A un rol | `<@&roleId>` | Implementada (CA2) |
+| A todo el servidor | `@everyone` | Implementada (CA3) |
 
 Reglas:
 
 - Se referencia al usuario por `userId` (no por nombre): `discordia-users` no expone un username único.
-- **El cliente nunca decide a quién se menciona.** Al enviar, el server extrae los `<@userId>` del `content` y los valida contra los miembros reales del servidor de dueño del canal. Los ids que no son miembros (o no existen) **no** entran en `mentions`: quedan como texto y no notifican.
-- `content` se guarda tal cual (con el token); el resultado validado viaja aparte en `Message.mentions` y en el evento `message.created`.
-- La auto-mención no se incluye en `mentions` (el autor no se notifica a sí mismo).
-- Los tokens reservados (`<@&roleId>`, `@everyone`) **todavía no se resuelven**: se entregan como texto y no generan notificación. El parser no debe romperse con ellos.
-- **Fail-soft:** si la validación no se puede completar (p. ej. `discordia-servers` caído o timeout), el mensaje se persiste igual con `mentions: []`. Un fallo de validación nunca tumba el envío.
+- **El cliente nunca decide a quién se menciona.** Al enviar, el server extrae los `<@userId>` y `<@&roleId>` del `content` y los valida contra `discordia-servers`. Los ids inválidos (no miembros, roles ajenos o sin permiso) **no** entran en `mentions`/`mentionedRoles`: quedan como texto y no notifican.
+- `content` se guarda tal cual (con el token); el resultado validado viaja aparte en `Message.mentions`, `Message.mentionedRoles`, `Message.mentionsEveryone` y en el evento `message.created`.
+- La auto-mención no se incluye en `mentions` (el autor no se notifica a sí mismo). Un rol que solo contiene al autor tampoco lo notifica, porque Notifications excluye al autor al proyectar.
+- **Roles (CA2):** el token `<@&roleId>` se resuelve solo si el rol pertenece al servidor y el **autor del mensaje** tiene el permiso `MENTION_ROLES`. Ese permiso lo tiene todo miembro por defecto (`Server.defaultPermissions` en `discordia-servers`) y un moderador puede quitarlo; también se puede conceder por rol. Si el autor no puede mencionar roles, el token queda como texto plano (fail-soft, el envío no falla). Un rol aceptado se **expande a sus miembros**: sus ids se suman a `mentions` (así se resaltan y se notifican con el mismo mecanismo que CA1) y el id del rol viaja en `mentionedRoles` para renderizar el chip.
+- Para evaluar el permiso, Messaging manda el autor en el header `x-user-id` al endpoint interno de resolución. El endpoint devuelve los roles aceptados; Messaging descarta cualquier rol que no haya pedido.
+- **Todo el servidor (CA3):** `@everyone` se detecta como palabra completa (case-insensitive; no matchea `foo@everyone`). Se resuelve solo si el **autor** tiene `MENTION_EVERYONE` (opt-in: owner/`ADMINISTRATOR` o un rol que lo conceda). Aceptado, Servers expande a todos los miembros del servidor en `mentions` y Messaging persiste `mentionsEveryone: true` para el chip. Sin permiso, el token queda como texto plano y `mentionsEveryone: false`; el envío no falla.
+- **Fail-soft:** si la validación no se puede completar (p. ej. `discordia-servers` caído o timeout), el mensaje se persiste igual con `mentions: []` y `mentionedRoles: []`. Un fallo de validación nunca tumba el envío.
 
 ## Endpoints REST
 
@@ -155,6 +161,8 @@ Exchange `discordia.messaging` (topic), mensajes en JSON con `eventId` para idem
   "authorId": "uuid", "content": "texto", "edited": false, "deleted": false,
   "createdAt": "...", "clientMsgId": "uuid",
   "mentions": ["uuid"],   // ids de usuarios mencionados, validados server-side
+  "mentionedRoles": ["uuid"],   // ids de roles mencionados (<@&roleId>), validados (CA2)
+  "mentionsEveryone": false,    // @everyone validado server-side (CA3)
   "serverId": "uuid"   // opcional: ver abajo
 }
 ```
@@ -163,7 +171,7 @@ Exchange `discordia.messaging` (topic), mensajes en JSON con `eventId` para idem
 - `message.updated` — edit (`content`, `edited=true`). Mismos campos que `message.created`, sin `clientMsgId`.
 - `message.deleted` — soft delete (`deleted=true`). Mismos campos que `message.updated`.
 
-`mentions` viaja **solo en `message.created`**: editar o eliminar un mensaje no recalcula las menciones ni re-notifica (fuera de alcance, ver ADR-0002).
+`mentions`, `mentionedRoles` y `mentionsEveryone` viajan **solo en `message.created`**: editar o eliminar un mensaje no recalcula las menciones ni re-notifica (fuera de alcance, ver ADR-0002). `mentions` incluye a los miembros expandidos de `mentionedRoles` y de `@everyone`.
 
 **`serverId` (opcional) en `message.created`, `message.updated` y `message.deleted`:** servidor dueño del canal. Sale del chequeo de membresía que el handler ya hace contra `discordia-servers` (`check-membership`, ver abajo); no se hace ninguna llamada extra para obtenerlo. El campo **no está presente** (no viene `null`) cuando servers no lo devuelve o no es un UUID válido (un servers sin actualizar), o con `SKIP_MEMBERSHIP_CHECK=true`. Los consumidores tienen que tolerar su ausencia.
 
@@ -188,16 +196,24 @@ Al conectar el WebSocket, el server primero valida contra el endpoint de `discor
 - Esta validación aplica a la conexión (read de canales + envío). La autorización de mensajes con duplicidades (reenvío por reintento) se resuelve por `client_msg_id` en el server, no en el contrato WS.
 - El contrato exacto del endpoint lo pinnea D en `discordia-docs`; acá solo se referencia su uso.
 
-## Integración con la validación de menciones (CA1)
+## Integración con la validación de menciones (CA1 usuarios, CA2 roles)
 
 Para validar las menciones del `content`, el server llama a `discordia-servers`:
 
 ```
-GET /internal/servers/{serverId}/mentions?userIds={csv}
-→ 200 { "userIds": ["uuid", ...] }   // solo los ids que son miembros del servidor
+GET /internal/servers/{serverId}/mentions?userIds={csv}&roleIds={csv}&everyone=true
+X-User-Id: <UUID del autor>
+→ 200 {
+    "userIds": ["uuid", ...],   // miembros pedidos + roles/everyone expandidos
+    "roleIds": ["uuid", ...],   // roles del servidor que el autor puede mencionar
+    "everyone": false           // true si @everyone fue aceptado (CA3)
+  }
 ```
 
 - `serverId` sale del mismo chequeo de membresía que ya hace el handler de envío (`check-membership`, arriba), así que no se agrega una llamada extra para obtenerlo.
-- Es un endpoint **interno** (sin identidad de usuario). Devuelve intersección: ids pedidos que son miembros reales. Un id inexistente o no-miembro se filtra.
-- Es el punto de extensión para roles/`@everyone`: cuando exista el épico de roles, este endpoint expandirá `<@&roleId>` y `@everyone` al conjunto de usuarios notificados.
-- **Fail-soft:** si el endpoint no responde (error/timeout), el envío sigue con `mentions: []`.
+- `userIds`, `roleIds` y `everyone` son opcionales, pero al menos uno debe ir; se mandan solo los que tienen candidatos.
+- `X-User-Id` es el autor del mensaje: servers lo usa para evaluar `MENTION_ROLES`/`MENTION_EVERYONE` y decidir si acepta los roles o `@everyone`. Sin autor (o sin permiso) `roleIds` vuelve vacío y `everyone: false`; no es un error.
+- `roleIds` aceptados se **expanden a sus miembros**, que ya vienen sumados en `userIds`. Messaging descarta cualquier rol que no haya pedido (defensa ante una respuesta inesperada).
+- `everyone=true` se **expande a todos los miembros del servidor**; `everyone` en la respuesta confirma si fue aceptado. Messaging solo marca `mentionsEveryone` cuando lo pidió y la respuesta trae `true`.
+- Es un endpoint **interno**. Devuelve intersección para usuarios y validación + expansión para roles y `@everyone`.
+- **Fail-soft:** si el endpoint no responde (error/timeout/status != 200), el envío sigue con `mentions: []`, `mentionedRoles: []` y `mentionsEveryone: false`.

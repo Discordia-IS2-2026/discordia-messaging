@@ -18,6 +18,13 @@ export interface Message {
   content: string;
   /** Ids de usuarios mencionados, ya validados contra los miembros del servidor. */
   mentions: string[];
+  /**
+   * Ids de roles mencionados (`<@&roleId>`), ya validados (CA2).
+   * Opcional para DMs y mensajes persistidos antes de CA2/CA3.
+   */
+  mentionedRoles?: string[];
+  /** `true` si `@everyone` fue validado (CA3); ausente equivale a `false`. */
+  mentionsEveryone?: boolean;
   edited: boolean;
   deleted: boolean;
   createdAt: string;
@@ -57,7 +64,16 @@ const parseIdempotencyContext = (raw: string): IdempotencyContext =>
  * delgada").
  */
 const redactIfDeleted = (message: Message): Message =>
-  message.deleted ? { ...message, content: '', mentions: [], reactionsCount: 0 } : message;
+  message.deleted
+    ? {
+        ...message,
+        content: '',
+        mentions: [],
+        mentionedRoles: [],
+        mentionsEveryone: false,
+        reactionsCount: 0,
+      }
+    : message;
 
 /** Normaliza la columna set<uuid> (array o Set; null/ausente) a string[]. */
 export const toUuidStringArray = (value: unknown): string[] => {
@@ -84,8 +100,8 @@ const INSERT_IDEMPOTENCY_CQL = `
 
 const INSERT_MESSAGE_BY_CHANNEL_CQL = `
   INSERT INTO ${KEYSPACE}.messages_by_channel
-    (channel_id, bucket, message_id, author_id, content, mentions, edited, deleted)
-  VALUES (?, ?, ?, ?, ?, ?, false, false)
+    (channel_id, bucket, message_id, author_id, content, mentions, mentioned_roles, mentions_everyone, edited, deleted)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, false, false)
 `;
 
 const INSERT_MESSAGE_BY_ID_CQL = `
@@ -94,7 +110,7 @@ const INSERT_MESSAGE_BY_ID_CQL = `
 `;
 
 const SELECT_MESSAGE_BY_CHANNEL_CQL = `
-  SELECT author_id, content, mentions, edited, deleted
+  SELECT author_id, content, mentions, mentioned_roles, mentions_everyone, edited, deleted
   FROM ${KEYSPACE}.messages_by_channel
   WHERE channel_id = ? AND bucket = ? AND message_id = ?
 `;
@@ -128,6 +144,10 @@ export interface SendMessageInput {
   clientMsgId: string;
   /** Ids de usuarios mencionados, ya validados (src/infra/mentions.ts). */
   mentions: string[];
+  /** Ids de roles mencionados (`<@&roleId>`), ya validados (CA2). */
+  mentionedRoles?: string[];
+  /** `true` si `@everyone` fue validado (CA3); default false. */
+  mentionsEveryone?: boolean;
 }
 
 export interface SendMessageResult {
@@ -142,6 +162,8 @@ export const sendMessage = async ({
   content,
   clientMsgId,
   mentions,
+  mentionedRoles = [],
+  mentionsEveryone = false,
 }: SendMessageInput): Promise<SendMessageResult> => {
   const client = getCassandraClient();
   const now = new Date();
@@ -211,6 +233,8 @@ export const sendMessage = async ({
         authorId: (row.get('author_id') as types.Uuid).toString(),
         content: row.get('content') as string,
         mentions: toUuidStringArray(row.get('mentions')),
+        mentionedRoles: toUuidStringArray(row.get('mentioned_roles')),
+        mentionsEveryone: (row.get('mentions_everyone') as boolean | null) === true,
         edited: row.get('edited') as boolean,
         deleted: row.get('deleted') as boolean,
         createdAt: TimeUuid.fromString(existing.messageId).getDate().toISOString(),
@@ -226,7 +250,7 @@ export const sendMessage = async ({
   await Promise.all([
     client.execute(
       INSERT_MESSAGE_BY_CHANNEL_CQL,
-      [channelId, bucket, messageId, authorId, content, mentions],
+      [channelId, bucket, messageId, authorId, content, mentions, mentionedRoles, mentionsEveryone],
       { prepare: true },
     ),
     client.execute(INSERT_MESSAGE_BY_ID_CQL, [messageId, channelId, bucket, authorId], {
@@ -245,6 +269,8 @@ export const sendMessage = async ({
       authorId,
       content,
       mentions,
+      mentionedRoles,
+      mentionsEveryone,
       edited: false,
       deleted: false,
       createdAt: messageId.getDate().toISOString(),
@@ -269,7 +295,9 @@ export const editMessage = async ({
   const client = getCassandraClient();
 
   const indexRow = (
-    await client.execute(SELECT_MESSAGE_INDEX_CQL, [messageId], { prepare: true })
+    await client.execute(SELECT_MESSAGE_INDEX_CQL, [messageId], {
+      prepare: true,
+    })
   ).first();
 
   if (!indexRow) {
@@ -295,6 +323,8 @@ export const editMessage = async ({
   // Editar no recalcula menciones (fuera de alcance re-notificar por edición):
   // se devuelven las persistidas tal cual.
   const mentions = currentRow ? toUuidStringArray(currentRow.get('mentions')) : [];
+  const mentionedRoles = currentRow ? toUuidStringArray(currentRow.get('mentioned_roles')) : [];
+  const mentionsEveryone = currentRow ? currentRow.get('mentions_everyone') === true : false;
 
   // Retain old postings for concurrent edits/backfills; searches recheck live content.
   await indexSearchDocument({ channelId, messageId, authorId: realAuthorId,
@@ -322,6 +352,8 @@ export const editMessage = async ({
     authorId: realAuthorId,
     content: newContent,
     mentions,
+    mentionedRoles,
+    mentionsEveryone,
     edited: true,
     deleted,
     createdAt: TimeUuid.fromString(messageId).getDate().toISOString(),
@@ -347,7 +379,9 @@ export const deleteMessage = async ({
   const client = getCassandraClient();
 
   const indexRow = (
-    await client.execute(SELECT_MESSAGE_INDEX_CQL, [messageId], { prepare: true })
+    await client.execute(SELECT_MESSAGE_INDEX_CQL, [messageId], {
+      prepare: true,
+    })
   ).first();
 
   if (!indexRow) {

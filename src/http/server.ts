@@ -2,13 +2,13 @@ import express from 'express';
 import type { Express, NextFunction, Request, Response } from 'express';
 
 import { isChannelDeleted } from '../data/channels.js';
-import {
-  addReaction,
-  getReactions,
-  removeReaction,
-} from '../data/reactions.js';
+import { addReaction, getReactions, removeReaction } from '../data/reactions.js';
 import { InvalidCursorError, getMessages, type HistoryDirection } from '../data/history.js';
-import { extractMentionedUserIds } from '../data/mentions.js';
+import {
+  extractMentionedRoleIds,
+  extractMentionedUserIds,
+  extractMentionsEveryone,
+} from '../data/mentions.js';
 import {
   bucketForMessageId,
   createdAtForMessageId,
@@ -18,7 +18,7 @@ import {
   sendMessage,
 } from '../data/messages.js';
 import { checkChannelMembership, requireMembership } from '../infra/membership.js';
-import { resolveMentionedMembers } from '../infra/mentions.js';
+import { resolveMentions } from '../infra/mentions.js';
 import { publishEvent } from '../infra/rabbitmq.js';
 import type {
   MessageCreatedEventPayload,
@@ -70,7 +70,12 @@ const requestLogger = (req: Request, res: Response, next: NextFunction): void =>
   res.on('finish', () => {
     const durationMs = Number(process.hrtime.bigint() - start) / 1e6;
     logger.info(
-      { method: req.method, path: req.path, statusCode: res.statusCode, durationMs },
+      {
+        method: req.method,
+        path: req.path,
+        statusCode: res.statusCode,
+        durationMs,
+      },
       'request completed',
     );
   });
@@ -101,7 +106,10 @@ export const createApp = (): Express => {
       return;
     }
 
-    const { clientMsgId, content } = req.body as { clientMsgId?: unknown; content?: unknown };
+    const { clientMsgId, content } = req.body as {
+      clientMsgId?: unknown;
+      content?: unknown;
+    };
     if (typeof clientMsgId !== 'string' || clientMsgId.length === 0) {
       sendError(res, 400, 'invalid_client_msg_id', 'clientMsgId is required');
       return;
@@ -120,26 +128,40 @@ export const createApp = (): Express => {
 
       const membership = await checkChannelMembership(authorId, channelId);
       if (!membership.allowed) {
-        sendError(res, 403, 'forbidden', `user ${authorId} is not a member of channel ${channelId}`);
+        sendError(
+          res,
+          403,
+          'forbidden',
+          `user ${authorId} is not a member of channel ${channelId}`,
+        );
         return;
       }
 
-      // Validación server-side de menciones (CA1): el cliente no decide a quién
-      // menciona. Sin serverId (servers sin actualizar o SKIP_MEMBERSHIP_CHECK)
-      // no hay contra qué validar, así que quedan vacías. resolveMentionedMembers
-      // es fail-soft: nunca lanza, devuelve [] ante cualquier fallo.
-      const candidates = extractMentionedUserIds(content, authorId);
-      const mentions =
-        candidates.length > 0 && membership.serverId
-          ? await resolveMentionedMembers(membership.serverId, candidates)
-          : [];
+      // Validación server-side de menciones (CA1 usuarios, CA2 roles, CA3
+      // @everyone): el cliente no decide a quién menciona. Sin serverId (servers
+      // sin actualizar o SKIP_MEMBERSHIP_CHECK) no hay contra qué validar, así
+      // que quedan vacías. resolveMentions es fail-soft: nunca lanza.
+      const userCandidates = extractMentionedUserIds(content, authorId);
+      const roleCandidates = extractMentionedRoleIds(content);
+      const everyoneCandidate = extractMentionsEveryone(content);
+      const resolved =
+        (userCandidates.length > 0 || roleCandidates.length > 0 || everyoneCandidate) &&
+        membership.serverId
+          ? await resolveMentions(membership.serverId, authorId, {
+              userIds: userCandidates,
+              roleIds: roleCandidates,
+              everyone: everyoneCandidate,
+            })
+          : { userIds: [], roleIds: [], everyone: false };
 
       const { message, wasReplayed } = await sendMessage({
         channelId,
         authorId,
         content,
         clientMsgId,
-        mentions,
+        mentions: resolved.userIds,
+        mentionedRoles: resolved.roleIds,
+        mentionsEveryone: resolved.everyone,
       });
 
       if (!wasReplayed) {
@@ -151,6 +173,8 @@ export const createApp = (): Express => {
             authorId: message.authorId,
             content: message.content,
             mentions: message.mentions,
+            mentionedRoles: message.mentionedRoles ?? [],
+            mentionsEveryone: message.mentionsEveryone ?? false,
             edited: message.edited,
             deleted: message.deleted,
             createdAt: message.createdAt,
@@ -208,11 +232,20 @@ export const createApp = (): Express => {
 
         const membership = await checkChannelMembership(authorId, channelId);
         if (!membership.allowed) {
-          sendError(res, 403, 'forbidden', `user ${authorId} is not a member of channel ${channelId}`);
+          sendError(
+            res,
+            403,
+            'forbidden',
+            `user ${authorId} is not a member of channel ${channelId}`,
+          );
           return;
         }
 
-        const updated = await editMessage({ messageId, authorId, newContent: content });
+        const updated = await editMessage({
+          messageId,
+          authorId,
+          newContent: content,
+        });
         if (!updated || updated.channelId !== channelId) {
           sendError(res, 404, 'not_found', 'message not found');
           return;
@@ -284,7 +317,12 @@ export const createApp = (): Express => {
 
         const membership = await checkChannelMembership(authorId, channelId);
         if (!membership.allowed) {
-          sendError(res, 403, 'forbidden', `user ${authorId} is not a member of channel ${channelId}`);
+          sendError(
+            res,
+            403,
+            'forbidden',
+            `user ${authorId} is not a member of channel ${channelId}`,
+          );
           return;
         }
 
@@ -370,7 +408,12 @@ export const createApp = (): Express => {
 
         const isMember = await requireMembership(authorId, channelId);
         if (!isMember) {
-          sendError(res, 403, 'forbidden', `user ${authorId} is not a member of channel ${channelId}`);
+          sendError(
+            res,
+            403,
+            'forbidden',
+            `user ${authorId} is not a member of channel ${channelId}`,
+          );
           return;
         }
 
@@ -415,11 +458,21 @@ export const createApp = (): Express => {
 
         const isMember = await requireMembership(userId, channelId);
         if (!isMember) {
-          sendError(res, 403, 'forbidden', `user ${userId} is not a member of channel ${channelId}`);
+          sendError(
+            res,
+            403,
+            'forbidden',
+            `user ${userId} is not a member of channel ${channelId}`,
+          );
           return;
         }
 
-        const result = await addReaction({ channelId, messageId, userId, emoji });
+        const result = await addReaction({
+          channelId,
+          messageId,
+          userId,
+          emoji,
+        });
         if (!result) {
           sendError(res, 404, 'not_found', 'message not found or deleted');
           return;
@@ -427,10 +480,18 @@ export const createApp = (): Express => {
 
         if (result.added) {
           try {
-            const payload: ReactionEventPayload = { channelId, messageId, userId, emoji };
+            const payload: ReactionEventPayload = {
+              channelId,
+              messageId,
+              userId,
+              emoji,
+            };
             await publishEvent('reaction.added', payload);
           } catch (publishError) {
-            logger.error({ err: publishError, channelId, messageId }, 'failed to publish reaction.added');
+            logger.error(
+              { err: publishError, channelId, messageId },
+              'failed to publish reaction.added',
+            );
           }
         }
 
@@ -465,11 +526,21 @@ export const createApp = (): Express => {
 
         const isMember = await requireMembership(userId, channelId);
         if (!isMember) {
-          sendError(res, 403, 'forbidden', `user ${userId} is not a member of channel ${channelId}`);
+          sendError(
+            res,
+            403,
+            'forbidden',
+            `user ${userId} is not a member of channel ${channelId}`,
+          );
           return;
         }
 
-        const result = await removeReaction({ channelId, messageId, userId, emoji });
+        const result = await removeReaction({
+          channelId,
+          messageId,
+          userId,
+          emoji,
+        });
         if (!result) {
           sendError(res, 404, 'not_found', 'message not found or deleted');
           return;
@@ -477,10 +548,18 @@ export const createApp = (): Express => {
 
         if (result.removed) {
           try {
-            const payload: ReactionEventPayload = { channelId, messageId, userId, emoji };
+            const payload: ReactionEventPayload = {
+              channelId,
+              messageId,
+              userId,
+              emoji,
+            };
             await publishEvent('reaction.removed', payload);
           } catch (publishError) {
-            logger.error({ err: publishError, channelId, messageId }, 'failed to publish reaction.removed');
+            logger.error(
+              { err: publishError, channelId, messageId },
+              'failed to publish reaction.removed',
+            );
           }
         }
 
@@ -526,7 +605,10 @@ export const createApp = (): Express => {
           return;
         }
 
-        res.status(200).json({ channelId: reactionSummary.channelId, reactions: reactionSummary.reactions });
+        res.status(200).json({
+          channelId: reactionSummary.channelId,
+          reactions: reactionSummary.reactions,
+        });
       } catch (error) {
         logger.error({ err: error, messageId }, 'getReactions failed');
         sendError(res, 500, 'internal_error', 'unexpected error fetching reactions');

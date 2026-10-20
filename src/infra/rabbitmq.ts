@@ -27,7 +27,10 @@ const INSERT_IDEMPOTENCY_CQL = `
  */
 export const tryClaimEventId = async (eventId: string): Promise<boolean> => {
   const client = getCassandraClient();
-  const context = JSON.stringify({ type: 'rabbitmq.consumer', status: 'processed' });
+  const context = JSON.stringify({
+    type: 'rabbitmq.consumer',
+    status: 'processed',
+  });
   const result = await client.execute(INSERT_IDEMPOTENCY_CQL, [eventId, context, new Date()], {
     prepare: true,
     consistency: types.consistencies.localQuorum,
@@ -81,7 +84,9 @@ export const initRabbitMQ = async (): Promise<void> => {
   // documentado todavía) y actualizar RABBITMQ_SERVERS_EXCHANGE si difiere.
   // assertExchange es idempotente: si discordia-servers todavía no lo declaró,
   // lo crea acá sin romper; si ya existe con el mismo tipo/durability, no-op.
-  await ch.assertExchange(config.rabbitmq.serversExchange, 'topic', { durable: true });
+  await ch.assertExchange(config.rabbitmq.serversExchange, 'topic', {
+    durable: true,
+  });
 
   await ch.prefetch(10);
 
@@ -89,7 +94,10 @@ export const initRabbitMQ = async (): Promise<void> => {
   channel = ch;
 
   logger.info(
-    { exchange: MESSAGING_EXCHANGE, serversExchange: config.rabbitmq.serversExchange },
+    {
+      exchange: MESSAGING_EXCHANGE,
+      serversExchange: config.rabbitmq.serversExchange,
+    },
     'connected to RabbitMQ',
   );
 };
@@ -134,6 +142,10 @@ export interface MessageCreatedEventPayload {
   content: string;
   /** Ids de usuarios mencionados, validados server-side (src/infra/mentions.ts). */
   mentions: string[];
+  /** Ids de roles mencionados (`<@&roleId>`), validados server-side (CA2). */
+  mentionedRoles: string[];
+  /** `true` si `@everyone` fue aceptado server-side (CA3). */
+  mentionsEveryone: boolean;
   edited: boolean;
   deleted: boolean;
   createdAt: string;

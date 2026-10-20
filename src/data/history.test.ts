@@ -116,13 +116,20 @@ describe('getMessages', () => {
   it('incluye las menciones validadas y normaliza el set<uuid> a string[]', async () => {
     const id = uuidOf(10);
     state.messageRows = [
-      [messageRow({ message_id: id, mentions: [uuidRow(MENTIONED), AUTHOR] })],
+      [
+        messageRow({
+          message_id: id,
+          mentions: [uuidRow(MENTIONED), AUTHOR],
+          mentions_everyone: true,
+        }),
+      ],
     ];
     state.countRows = [];
 
     const page = await getMessages({ channelId: CHANNEL });
 
     expect(page.items[0]?.mentions).toEqual([MENTIONED, AUTHOR]);
+    expect(page.items[0]?.mentionsEveryone).toBe(true);
   });
 
   it('direction=before con cursor: usa el bucket del cursor y bound lt', async () => {
