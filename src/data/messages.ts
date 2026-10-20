@@ -17,10 +17,13 @@ export interface Message {
   content: string;
   /** Ids de usuarios mencionados, ya validados contra los miembros del servidor. */
   mentions: string[];
-  /** Ids de roles mencionados (`<@&roleId>`), ya validados (CA2). */
-  mentionedRoles: string[];
-  /** `true` si `@everyone` fue validado (CA3). */
-  mentionsEveryone: boolean;
+  /**
+   * Ids de roles mencionados (`<@&roleId>`), ya validados (CA2).
+   * Opcional para DMs y mensajes persistidos antes de CA2/CA3.
+   */
+  mentionedRoles?: string[];
+  /** `true` si `@everyone` fue validado (CA3); ausente equivale a `false`. */
+  mentionsEveryone?: boolean;
   edited: boolean;
   deleted: boolean;
   createdAt: string;
