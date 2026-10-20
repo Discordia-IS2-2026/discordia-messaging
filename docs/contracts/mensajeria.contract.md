@@ -183,6 +183,7 @@ Este servicio consume del exchange de `discordia-servers`:
 
 - `channel.deleted` / `server.deleted` → borrado/limpieza de las particiones del canal (ver ADR, iteración por buckets) o marcado como eliminado.
 - `membership.revoked` / `membership.role_changed` → invalidación de conexiones y permisos en vivo.
+- `server.suspended` (cola `discordia-messaging.server-suspended`) → desconecta de inmediato los WebSockets de los canales del servidor, usando los `channelIds` que manda servers (este servicio no conoce la relación canal → servidor). No persiste nada: mientras dura la suspensión, servers responde `200 { allowed: false }` en check-membership, así que el reconnect, el historial y los envíos se rechazan con 403; al reactivar vuelven a funcionar sin limpieza de este lado. No se consume `server.reactivated`.
 
 Los consumidores son idempotentes: mismos `eventId` → no-op (via `idempotency_store`).
 

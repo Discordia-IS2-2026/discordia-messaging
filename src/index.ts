@@ -8,6 +8,7 @@ import { loggerFor } from './logging/logger.js';
 import { initChannelDeletedConsumer } from './ws/channel-deleted-consumer.js';
 import { initMembershipRevokedConsumer } from './ws/membership-consumer.js';
 import { initWsFanoutConsumer } from './ws/rabbitmq-consumer.js';
+import { initServerSuspendedConsumer } from './ws/server-suspended-consumer.js';
 import { createSocketServer } from './ws/server.js';
 
 const logger = loggerFor('bootstrap');
@@ -26,6 +27,7 @@ const main = async (): Promise<void> => {
   await initWsFanoutConsumer(io);
   await initChannelDeletedConsumer(io);
   await initMembershipRevokedConsumer(io);
+  await initServerSuspendedConsumer(io);
 
   const healthServer = createHealthServer();
   healthServer.listen(config.healthPort, () => {
