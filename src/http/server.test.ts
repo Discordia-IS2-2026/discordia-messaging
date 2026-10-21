@@ -25,7 +25,10 @@ const mocks = vi.hoisted(() => ({
   getReactions: vi.fn(),
   removeReaction: vi.fn(),
   publishEvent: vi.fn(),
+  purgeMessage: vi.fn(),
 }));
+
+vi.mock('../data/purge.js', () => ({ purgeMessage: mocks.purgeMessage }));
 
 vi.mock('../data/channels.js', async (importOriginal) => {
   const actual = await importOriginal<typeof ChannelsModule>();
@@ -1326,5 +1329,89 @@ describe('GET /messages/:messageId/reactions', () => {
 
     expect(res.status).toBe(500);
     expect(res.body.error.code).toBe('internal_error');
+  });
+});
+// El canal se borra (channel.deleted lo marca y lo purga) MIENTRAS corre el request:
+// el chequeo inicial dio "no borrado", pero después de escribir ya está marcado.
+describe('escrituras que compiten con el borrado del canal', () => {
+  const EMOJI = '👍';
+  const raceAfterFirstCheck = () =>
+    mocks.isChannelDeleted.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+
+  beforeEach(() => {
+    for (const mock of [
+      mocks.sendMessage,
+      mocks.editMessage,
+      mocks.deleteMessage,
+      mocks.addReaction,
+      mocks.publishEvent,
+      mocks.purgeMessage,
+      mocks.isChannelDeleted,
+    ])
+      mock.mockReset();
+    mocks.purgeMessage.mockResolvedValue(undefined);
+    mocks.checkChannelMembership.mockResolvedValue({ allowed: true });
+    mocks.requireMembership.mockResolvedValue(true);
+    raceAfterFirstCheck();
+  });
+
+  const expectDiscarded = (res: request.Response) => {
+    expect(res.status).toBe(404);
+    expect(res.body.error.code).toBe('channel_deleted');
+    expect(mocks.purgeMessage).toHaveBeenCalledWith(CHANNEL, expect.any(Number), MESSAGE_ID);
+    // Nada sale a RabbitMQ: los demás servicios no se enteran de un mensaje que ya no existe.
+    expect(mocks.publishEvent).not.toHaveBeenCalled();
+  };
+
+  it('POST: el mensaje recién escrito se purga y responde 404', async () => {
+    mocks.sendMessage.mockResolvedValue({ message: createdMessage, wasReplayed: false });
+    const res = await request(app)
+      .post(`/channels/${CHANNEL}/messages`)
+      .set('x-user-id', AUTHOR)
+      .send({ clientMsgId: 'client-1', content: 'hola' });
+    expectDiscarded(res);
+  });
+
+  it('PATCH: una edición (UPDATE que en Cassandra crea la fila) se purga', async () => {
+    mocks.editMessage.mockResolvedValue({ ...createdMessage, content: 'nuevo', edited: true });
+    const res = await request(app)
+      .patch(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`)
+      .set('x-user-id', AUTHOR)
+      .send({ content: 'nuevo' });
+    expectDiscarded(res);
+  });
+
+  it('DELETE: el soft delete (también un UPDATE) se purga', async () => {
+    mocks.deleteMessage.mockResolvedValue({ channelId: CHANNEL, content: 'hola', edited: false });
+    const res = await request(app)
+      .delete(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`)
+      .set('x-user-id', AUTHOR);
+    expectDiscarded(res);
+  });
+
+  it('PUT reacción: se purga el mensaje con sus reacciones', async () => {
+    mocks.addReaction.mockResolvedValue({
+      channelId: CHANNEL,
+      messageId: MESSAGE_ID,
+      emoji: EMOJI,
+      userId: AUTHOR,
+      added: true,
+    });
+    const res = await request(app)
+      .put(`/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(EMOJI)}`)
+      .set('x-user-id', AUTHOR);
+    expectDiscarded(res);
+  });
+
+  it('sin carrera no se purga nada', async () => {
+    mocks.isChannelDeleted.mockReset();
+    mocks.isChannelDeleted.mockResolvedValue(false);
+    mocks.sendMessage.mockResolvedValue({ message: createdMessage, wasReplayed: false });
+    const res = await request(app)
+      .post(`/channels/${CHANNEL}/messages`)
+      .set('x-user-id', AUTHOR)
+      .send({ clientMsgId: 'client-1', content: 'hola' });
+    expect(res.status).toBe(201);
+    expect(mocks.purgeMessage).not.toHaveBeenCalled();
   });
 });

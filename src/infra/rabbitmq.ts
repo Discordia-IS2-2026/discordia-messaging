@@ -21,6 +21,25 @@ const INSERT_IDEMPOTENCY_CQL = `
   IF NOT EXISTS
 `;
 
+const SELECT_IDEMPOTENCY_CQL = `
+  SELECT operation_key FROM ${config.cassandra.keyspace}.idempotency_store WHERE operation_key = ?
+`;
+
+/**
+ * Solo lectura: true si el eventId ya se procesó. Para consumidores cuyo efecto
+ * es idempotente y que registran el eventId DESPUÉS de aplicarlo (con
+ * tryClaimEventId): si el efecto falla, el eventId no queda marcado y el
+ * reintento vuelve a correr en lugar de descartarse como duplicado.
+ */
+export const isEventProcessed = async (eventId: string): Promise<boolean> => {
+  const client = getCassandraClient();
+  const result = await client.execute(SELECT_IDEMPOTENCY_CQL, [eventId], {
+    prepare: true,
+    consistency: types.consistencies.localQuorum,
+  });
+  return Boolean(result.first());
+};
+
 /**
  * Reclama un eventId en idempotency_store (mismo patrón LWT que
  * src/data/messages.ts). true si es la primera vez que se ve este eventId.

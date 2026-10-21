@@ -181,7 +181,9 @@ Exchange `discordia.messaging` (topic), mensajes en JSON con `eventId` para idem
 
 Este servicio consume del exchange de `discordia-servers`:
 
-- `channel.deleted` / `server.deleted` → borrado/limpieza de las particiones del canal (ver ADR, iteración por buckets) o marcado como eliminado.
+- `channel.deleted` (cola `discordia-messaging.channel-deleted`) → **borrado físico**, en este orden: (1) marca el canal en `deleted_channels`, con lo que todo request nuevo da `404 channel_deleted`; (2) desconecta los sockets del canal; (3) purga: recorre los buckets mensuales desde `channelCreatedAt` (menos un día de margen; si el evento no lo trae, desde `MESSAGING_PURGE_FLOOR_BUCKET`) hasta el mes actual y, por cada partición, borra las reacciones y el índice `messages_by_id` de cada mensaje y después la partición de `messages_by_channel`. La marca se conserva como lápida sin contenido. El `eventId` se registra **después** de la purga: si falla, el mensaje se reencola y el reintento la repite (es idempotente).
+- `server.deleted` → sin efecto propio: servers publica un `channel.deleted` por cada canal del servidor y ese evento es el que purga.
+- **Escrituras que compiten con el borrado:** `POST`/`PATCH`/`DELETE` de mensajes y `PUT` de reacción vuelven a mirar `deleted_channels` después de escribir; si el canal se marcó mientras tanto, purgan ese mensaje y responden `404 channel_deleted` sin publicar evento. Como el consumidor marca antes de purgar, ninguna escritura sobrevive a la purga.
 - `membership.revoked` / `membership.role_changed` → invalidación de conexiones y permisos en vivo.
 - `server.suspended` (cola `discordia-messaging.server-suspended`) → desconecta de inmediato los WebSockets de los canales del servidor, usando los `channelIds` que manda servers (este servicio no conoce la relación canal → servidor). No persiste nada: mientras dura la suspensión, servers responde `200 { allowed: false }` en check-membership, así que el reconnect, el historial y los envíos se rechazan con 403; al reactivar vuelven a funcionar sin limpieza de este lado. No se consume `server.reactivated`.
 
