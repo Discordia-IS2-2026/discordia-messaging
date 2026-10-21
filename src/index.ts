@@ -5,6 +5,7 @@ import { initCassandraClient } from './infra/cassandra.js';
 import { closeRabbitMQ, initRabbitMQ } from './infra/rabbitmq.js';
 import { closeRedisClients, initRedisClients } from './infra/redis.js';
 import { loggerFor } from './logging/logger.js';
+import { migrateCassandra } from './migrations/index.js';
 import { initChannelDeletedConsumer } from './ws/channel-deleted-consumer.js';
 import { initMembershipRevokedConsumer } from './ws/membership-consumer.js';
 import { initWsFanoutConsumer } from './ws/rabbitmq-consumer.js';
@@ -15,6 +16,8 @@ const logger = loggerFor('bootstrap');
 
 const main = async (): Promise<void> => {
   await initCassandraClient();
+  // Schema al día antes de aceptar tráfico o consumir eventos (db/README.md).
+  await migrateCassandra();
   await initRabbitMQ();
   await initRedisClients();
 
