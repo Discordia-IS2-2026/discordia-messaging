@@ -26,6 +26,8 @@ vi.mock('../infra/rabbitmq.js', async (importOriginal) => {
   return {
     ...actual,
     getRabbitMQChannel: mocks.getRabbitMQChannel,
+    // El setup se aplica en el acto sobre el channel falso (como con el broker conectado).
+    addRabbitMQSetup: async (setup: (channel: unknown) => Promise<void>) => setup(mocks.getRabbitMQChannel()),
     parseEventMessage: mocks.parseEventMessage,
     tryClaimEventId: mocks.tryClaimEventId,
   };

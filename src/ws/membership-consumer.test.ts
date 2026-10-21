@@ -16,6 +16,8 @@ vi.mock('../infra/rabbitmq.js', async (importOriginal) => {
   return {
     ...actual,
     getRabbitMQChannel: mocks.getRabbitMQChannel,
+    // El setup se aplica en el acto sobre el channel falso (como con el broker conectado).
+    addRabbitMQSetup: async (setup: (channel: unknown) => Promise<void>) => setup(mocks.getRabbitMQChannel()),
     parseEventMessage: mocks.parseEventMessage,
     tryClaimEventId: mocks.tryClaimEventId,
   };
@@ -114,6 +116,27 @@ describe('membership-consumer', () => {
 
     expect(ioIn).toHaveBeenCalledWith(`user:${USER_ID}`);
     expect(disconnectSockets).toHaveBeenCalledWith(true);
+  });
+
+  it('un ack/nack sobre un channel ya cerrado (reconexión) no deja una promesa rechazada sin manejar', async () => {
+    const unhandled = vi.fn();
+    process.on('unhandledRejection', unhandled);
+    const closed = (): never => {
+      throw new Error('IllegalOperationError: Channel closed');
+    };
+    channel.ack.mockImplementationOnce(closed);
+    channel.nack.mockImplementationOnce(closed);
+    mocks.parseEventMessage.mockReturnValue({ eventId: EVENT_ID, event: { userId: USER_ID } });
+    mocks.tryClaimEventId.mockResolvedValue(true);
+
+    try {
+      onMessage({} as ConsumeMessage);
+      await vi.waitFor(() => expect(channel.nack).toHaveBeenCalled());
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off('unhandledRejection', unhandled);
+    }
   });
 
   it('reencola ante un error inesperado', async () => {

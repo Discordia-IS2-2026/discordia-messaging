@@ -18,6 +18,9 @@ const main = async (): Promise<void> => {
   await initCassandraClient();
   // Schema al día antes de aceptar tráfico o consumir eventos (db/README.md).
   await migrateCassandra();
+  // No tira: si RabbitMQ todavía no está (o se reinicia más tarde), reintenta en
+  // segundo plano y /readyz da 503 hasta que la topología y los consumers
+  // registrados abajo estén aplicados.
   await initRabbitMQ();
   await initRedisClients();
 
