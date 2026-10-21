@@ -2,7 +2,8 @@ import type { Channel, ConsumeMessage } from 'amqplib';
 import type { Server as SocketIOServer } from 'socket.io';
 
 import {
-  getRabbitMQChannel,
+  addRabbitMQSetup,
+  logConsumerFailure,
   MESSAGING_EXCHANGE,
   parseEventMessage,
   tryClaimEventId,
@@ -146,13 +147,16 @@ const handleFanoutMessage = async (
   }
 };
 
+const onHandlerFailure = logConsumerFailure(QUEUE);
+
 let started = false;
 
 /**
  * Binds channel events and private events, including the same dm.created
  * consumed by Notifications. Private snapshots go to the two user rooms.
- * Requiere que initRabbitMQ() ya haya corrido (usa el channel compartido) y
- * que exista el Server de socket.io (createSocketServer()).
+ * Se registra como setup de la conexión (initRabbitMQ() la arranca): cola,
+ * bindings y consumer se recrean después de cada reconexión. Requiere que
+ * exista el Server de socket.io (createSocketServer()).
  */
 export const initWsFanoutConsumer = async (io: SocketIOServer): Promise<void> => {
   if (started) {
@@ -160,22 +164,23 @@ export const initWsFanoutConsumer = async (io: SocketIOServer): Promise<void> =>
   }
   started = true;
 
-  const ch = getRabbitMQChannel();
+  // Se reaplica con un channel nuevo después de cada reconexión a RabbitMQ.
+  await addRabbitMQSetup(async (ch) => {
+    await ch.assertQueue(QUEUE, { durable: true });
+    await Promise.all(Object.keys(LEGACY_DIRECT_TYPES).map((key) => ch.unbindQueue(QUEUE, MESSAGING_EXCHANGE, key)));
+    await Promise.all(ROUTING_KEYS.map((key) => ch.bindQueue(QUEUE, MESSAGING_EXCHANGE, key)));
 
-  await ch.assertQueue(QUEUE, { durable: true });
-  await Promise.all(Object.keys(LEGACY_DIRECT_TYPES).map((key) => ch.unbindQueue(QUEUE, MESSAGING_EXCHANGE, key)));
-  await Promise.all(ROUTING_KEYS.map((key) => ch.bindQueue(QUEUE, MESSAGING_EXCHANGE, key)));
+    await ch.consume(
+      QUEUE,
+      (msg) => {
+        if (!msg) {
+          return;
+        }
+        void handleFanoutMessage(io, ch, msg).catch(onHandlerFailure);
+      },
+      { noAck: false },
+    );
 
-  await ch.consume(
-    QUEUE,
-    (msg) => {
-      if (!msg) {
-        return;
-      }
-      void handleFanoutMessage(io, ch, msg);
-    },
-    { noAck: false },
-  );
-
-  logger.info({ queue: QUEUE, routingKeys: ROUTING_KEYS }, 'ws fanout consumer ready');
+    logger.info({ queue: QUEUE, routingKeys: ROUTING_KEYS }, 'ws fanout consumer ready');
+  });
 };

@@ -5,7 +5,8 @@ import { config } from '../config/index.js';
 import { markChannelDeleted } from '../data/channels.js';
 import { purgeChannel } from '../data/purge.js';
 import {
-  getRabbitMQChannel,
+  addRabbitMQSetup,
+  logConsumerFailure,
   isEventProcessed,
   parseEventMessage,
   tryClaimEventId,
@@ -114,6 +115,8 @@ const handleMessage = async (
   }
 };
 
+const onHandlerFailure = logConsumerFailure(QUEUE);
+
 let started = false;
 
 /**
@@ -127,22 +130,23 @@ export const initChannelDeletedConsumer = async (io: SocketIOServer): Promise<vo
   }
   started = true;
 
-  const ch = getRabbitMQChannel();
+  // Se reaplica con un channel nuevo después de cada reconexión a RabbitMQ.
+  await addRabbitMQSetup(async (ch) => {
+    await ch.assertQueue(QUEUE, { durable: true });
+    await ch.bindQueue(QUEUE, config.rabbitmq.serversExchange, CHANNEL_DELETED_ROUTING_KEY);
+    await ch.bindQueue(QUEUE, config.rabbitmq.serversExchange, SERVER_DELETED_ROUTING_KEY);
 
-  await ch.assertQueue(QUEUE, { durable: true });
-  await ch.bindQueue(QUEUE, config.rabbitmq.serversExchange, CHANNEL_DELETED_ROUTING_KEY);
-  await ch.bindQueue(QUEUE, config.rabbitmq.serversExchange, SERVER_DELETED_ROUTING_KEY);
+    await ch.consume(
+      QUEUE,
+      (msg) => {
+        if (!msg) {
+          return;
+        }
+        void handleMessage(io, ch, msg).catch(onHandlerFailure);
+      },
+      { noAck: false },
+    );
 
-  await ch.consume(
-    QUEUE,
-    (msg) => {
-      if (!msg) {
-        return;
-      }
-      void handleMessage(io, ch, msg);
-    },
-    { noAck: false },
-  );
-
-  logger.info({ queue: QUEUE }, 'channel/server-deleted consumer ready');
+    logger.info({ queue: QUEUE }, 'channel/server-deleted consumer ready');
+  });
 };

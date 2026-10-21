@@ -3,7 +3,8 @@ import type { Server as SocketIOServer } from "socket.io";
 
 import { config } from "../config/index.js";
 import {
-  getRabbitMQChannel,
+  addRabbitMQSetup,
+  logConsumerFailure,
   parseEventMessage,
   tryClaimEventId,
 } from "../infra/rabbitmq.js";
@@ -94,6 +95,8 @@ const handleServerSuspended = async (
   }
 };
 
+const onHandlerFailure = logConsumerFailure(QUEUE);
+
 let started = false;
 
 /**
@@ -108,24 +111,25 @@ export const initServerSuspendedConsumer = async (
   }
   started = true;
 
-  const ch = getRabbitMQChannel();
+  // Se reaplica con un channel nuevo después de cada reconexión a RabbitMQ.
+  await addRabbitMQSetup(async (ch) => {
+    await ch.assertQueue(QUEUE, { durable: true });
+    await ch.bindQueue(QUEUE, config.rabbitmq.serversExchange, ROUTING_KEY);
 
-  await ch.assertQueue(QUEUE, { durable: true });
-  await ch.bindQueue(QUEUE, config.rabbitmq.serversExchange, ROUTING_KEY);
+    await ch.consume(
+      QUEUE,
+      (msg) => {
+        if (!msg) {
+          return;
+        }
+        void handleServerSuspended(io, ch, msg).catch(onHandlerFailure);
+      },
+      { noAck: false },
+    );
 
-  await ch.consume(
-    QUEUE,
-    (msg) => {
-      if (!msg) {
-        return;
-      }
-      void handleServerSuspended(io, ch, msg);
-    },
-    { noAck: false },
-  );
-
-  logger.info(
-    { queue: QUEUE, routingKey: ROUTING_KEY },
-    "server.suspended consumer ready",
-  );
+    logger.info(
+      { queue: QUEUE, routingKey: ROUTING_KEY },
+      "server.suspended consumer ready",
+    );
+  });
 };

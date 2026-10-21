@@ -1,19 +1,26 @@
 import { randomUUID } from 'node:crypto';
 
-import { connect } from 'amqplib';
-import type { Channel, ChannelModel, ConsumeMessage } from 'amqplib';
+import type { ConsumeMessage } from 'amqplib';
 import { types } from 'cassandra-driver';
 
 import { config } from '../config/index.js';
 import { loggerFor } from '../logging/logger.js';
 import { getCassandraClient } from './cassandra.js';
+import { RabbitMQConnection } from './rabbitmq-connection.js';
+import type { ChannelSetup } from './rabbitmq-connection.js';
 
 const logger = loggerFor('rabbitmq');
 
 export const MESSAGING_EXCHANGE = 'discordia.messaging';
 
-let channelModel: ChannelModel | undefined;
-let channel: Channel | undefined;
+/**
+ * Conexión única del proceso, con reconexión automática. La topología propia
+ * (los exchanges) es el primer setup; cada consumer registra el suyo con
+ * addRabbitMQSetup. Todos se reaplican después de cada reconexión.
+ */
+const connection = new RabbitMQConnection(config.rabbitmq.url, logger);
+
+let topologyRegistered = false;
 
 const INSERT_IDEMPOTENCY_CQL = `
   INSERT INTO ${config.cassandra.keyspace}.idempotency_store (operation_key, context, created_at)
@@ -78,25 +85,8 @@ export const parseEventMessage = (msg: ConsumeMessage): ParsedEvent | undefined 
   return { eventId, event };
 };
 
-export const initRabbitMQ = async (): Promise<void> => {
-  if (channel) {
-    return;
-  }
-
-  let model: ChannelModel;
-  try {
-    model = await connect(config.rabbitmq.url);
-  } catch (error) {
-    logger.error({ err: error }, 'failed to connect to RabbitMQ');
-    throw error;
-  }
-
-  model.on('error', (err) => logger.error({ err }, 'RabbitMQ connection error'));
-  model.on('close', () => logger.warn('RabbitMQ connection closed'));
-
-  const ch = await model.createChannel();
-  ch.on('error', (err) => logger.error({ err }, 'RabbitMQ channel error'));
-
+/** Exchanges propios y de discordia-servers: antes que los setups de los consumers. */
+const declareExchanges: ChannelSetup = async (ch) => {
   await ch.assertExchange(MESSAGING_EXCHANGE, 'topic', { durable: true });
 
   // TODO: confirmar el nombre real del exchange de discordia-servers (no está
@@ -106,51 +96,46 @@ export const initRabbitMQ = async (): Promise<void> => {
   await ch.assertExchange(config.rabbitmq.serversExchange, 'topic', {
     durable: true,
   });
-
-  await ch.prefetch(10);
-
-  channelModel = model;
-  channel = ch;
-
-  logger.info(
-    {
-      exchange: MESSAGING_EXCHANGE,
-      serversExchange: config.rabbitmq.serversExchange,
-    },
-    'connected to RabbitMQ',
-  );
-};
-
-export const getRabbitMQChannel = (): Channel => {
-  if (!channel) {
-    throw new Error('RabbitMQ channel is not initialized. Call initRabbitMQ() first.');
-  }
-  return channel;
 };
 
 /**
- * Round trip real contra el broker (abre y cierra un channel). Lo usa /readyz:
- * falla si initRabbitMQ() no corrió o si la conexión se cerró después.
+ * Arranca la conexión. Nunca tira: si el broker todavía no está (orden de
+ * arranque), el servicio arranca igual, /readyz da 503 y se reintenta en
+ * segundo plano hasta conectar.
  */
-export const pingRabbitMQ = async (): Promise<void> => {
-  if (!channelModel || !channel) {
-    throw new Error('RabbitMQ is not connected');
+export const initRabbitMQ = async (): Promise<void> => {
+  if (!topologyRegistered) {
+    topologyRegistered = true;
+    await connection.addSetup(declareExchanges);
   }
-  const probe = await channelModel.createChannel();
-  await probe.close();
+  await connection.start();
+  if (!connection.isConnected()) {
+    logger.warn('RabbitMQ not available at startup; retrying in the background');
+  }
 };
 
-export const closeRabbitMQ = async (): Promise<void> => {
-  try {
-    await channel?.close();
-    await channelModel?.close();
-  } catch (error) {
-    logger.error({ err: error }, 'error closing RabbitMQ connection');
-  } finally {
-    channel = undefined;
-    channelModel = undefined;
-  }
-};
+/**
+ * Registra la topología y el consumer de un módulo: se aplica ya si hay
+ * conexión y de nuevo, con un channel nuevo, después de cada reconexión. El
+ * consumer tiene que usar el channel que recibe (no guardarse uno). No tira.
+ */
+export const addRabbitMQSetup = (setup: ChannelSetup): Promise<void> => connection.addSetup(setup);
+
+/** Round trip real contra el broker. Lo usa /readyz: falla mientras no hay conexión. */
+export const pingRabbitMQ = (): Promise<void> => connection.ping();
+
+/** Cierra la conexión y corta los reintentos (apagado). */
+export const closeRabbitMQ = (): Promise<void> => connection.close();
+
+/** Log de un handler de consumer que falló sin manejar (ej. ack sobre un channel ya cerrado). */
+export const logConsumerFailure =
+  (queue: string) =>
+  (error: unknown): void => {
+    logger.warn(
+      { err: error, queue },
+      'consumer handler failed (channel closed?); the broker will redeliver',
+    );
+  };
 
 /** Shape exacto del contrato (docs/contracts/mensajeria.contract.md, "Eventos de RabbitMQ"). */
 export interface MessageCreatedEventPayload {
@@ -206,15 +191,49 @@ export interface ReactionEventPayload {
   emoji: string;
 }
 
-/** Publica al exchange discordia.messaging; agrega eventId. routingKey = type. */
-export const publishEvent = async <T extends object>(type: string, payload: T): Promise<void> => {
-  const ch = getRabbitMQChannel();
-  const event = { eventId: randomUUID(), type, ...payload };
+/** Ids del payload que se pueden loguear (nunca content). */
+const LOGGABLE_IDS = ['channelId', 'conversationId', 'messageId'] as const;
 
-  const ok = ch.publish(MESSAGING_EXCHANGE, type, Buffer.from(JSON.stringify(event)), {
-    contentType: 'application/json',
-    persistent: true,
-  });
+const loggableIds = (payload: object): Record<string, unknown> => {
+  const record = payload as Record<string, unknown>;
+  return Object.fromEntries(
+    LOGGABLE_IDS.filter((key) => typeof record[key] === 'string').map((key) => [key, record[key]]),
+  );
+};
+
+/**
+ * Publica al exchange discordia.messaging; agrega eventId. routingKey = type.
+ *
+ * Best effort, sin outbox (docs/contracts/mensajeria.contract.md): sin conexión
+ * (broker caído o reconectando) el evento se descarta con un warn con sus ids,
+ * nunca con el contenido. Nunca tira ni queda colgada: el mensaje ya está
+ * persistido en Cassandra y la respuesta HTTP no depende de esto.
+ */
+export const publishEvent = async <T extends object>(type: string, payload: T): Promise<void> => {
+  const event = { eventId: randomUUID(), type, ...payload };
+  const ch = connection.getChannel();
+  if (!ch) {
+    logger.warn(
+      { type, eventId: event.eventId, ...loggableIds(payload) },
+      'RabbitMQ is not connected; event not published',
+    );
+    return;
+  }
+
+  let ok: boolean;
+  try {
+    ok = ch.publish(MESSAGING_EXCHANGE, type, Buffer.from(JSON.stringify(event)), {
+      contentType: 'application/json',
+      persistent: true,
+    });
+  } catch (error) {
+    // El channel se cerró entre getChannel() y publish (IllegalOperationError).
+    logger.warn(
+      { err: error, type, eventId: event.eventId, ...loggableIds(payload) },
+      'RabbitMQ publish failed; event not published',
+    );
+    return;
+  }
   if (!ok) {
     logger.warn(
       { type, eventId: event.eventId },
