@@ -10,40 +10,18 @@ Los endpoints y el tiempo real de mensajes directos están documentados en
 ## Base de datos (Cassandra)
 
 El schema (keyspace + tablas) vive en [`db/schema.cql`](db/schema.cql) y sigue
-[ADR-0002](docs/adr/ADR-0002-mensajeria-cassandra.md).
+[ADR-0002](docs/adr/ADR-0002-mensajeria-cassandra.md). Los cambios sobre tablas
+existentes van como migraciones numeradas en [`db/migrations/`](db/migrations/).
 
-En una base creada antes de incorporar menciones, comprobar si existe la columna
-`mentions` en `messages_by_channel` y, solo si falta, ejecutar una vez en `cqlsh`:
+**El servicio aplica el schema y las migraciones pendientes solo, al arrancar**,
+antes de levantar HTTP, WebSocket y los consumers, y las registra en
+`schema_migrations`. Bases viejas (por ejemplo, sin las columnas de menciones)
+se actualizan solas, sin borrar volúmenes. Reglas y detalles en
+[`db/README.md`](db/README.md): todo cambio a una tabla existente es una
+migración nueva y nunca se edita una migración ya mergeada.
 
-```cql
-ALTER TABLE discordia_messaging.messages_by_channel ADD mentions set<uuid>;
-```
-
-`CREATE TABLE IF NOT EXISTS` no agrega columnas a tablas existentes. Esta
-actualización conserva el historial; no hace falta borrar los volúmenes.
-
-Para aplicarlo:
-
-```bash
-docker compose up -d cassandra
-npm run db:migrate
-```
-
-### Actualizar una keyspace existente (CA2/CA3)
-
-`db/schema.cql` usa `CREATE TABLE IF NOT EXISTS`: en una keyspace ya creada **no
-agrega columnas nuevas**. Si tu Cassandra es anterior a CA2/CA3, aplicá una vez
-los `ALTER` de `mentioned_roles` y `mentions_everyone`:
-
-```bash
-docker compose exec -T cassandra cqlsh -e \
-  "ALTER TABLE discordia_messaging.messages_by_channel ADD mentioned_roles set<uuid>;"
-docker compose exec -T cassandra cqlsh -e \
-  "ALTER TABLE discordia_messaging.messages_by_channel ADD mentions_everyone boolean;"
-```
-
-Sin esto, el historial falla con `Undefined column name mentioned_roles` o
-`Undefined column name mentions_everyone`.
+`npm run db:migrate` (`cqlsh -f /db/schema.cql`) sigue sirviendo para crear las
+tablas a mano en un Cassandra recién levantado, pero no aplica migraciones.
 
 ## Tests
 
