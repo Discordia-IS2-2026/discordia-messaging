@@ -26,6 +26,9 @@ export interface AppConfig {
   serversServiceUrl: string | undefined;
   usersServiceUrl: string;
   skipMembershipCheck: boolean;
+  /** Primer bucket (año*100+mes) que se purga al borrar un canal cuando el evento
+   * channel.deleted no trae channelCreatedAt (eventos viejos). */
+  purgeFloorBucket: number;
   /** Mismo secreto compartido con discordia-gateway y discordia-users, para
    * verificar el access_token que el cliente manda en el handshake del socket. */
   jwtSecret: string;
@@ -77,6 +80,8 @@ export const config: AppConfig = {
   serversServiceUrl: process.env.SERVERS_SERVICE_URL,
   usersServiceUrl: process.env.USERS_SERVICE_URL ?? 'http://localhost:8000',
   skipMembershipCheck: boolFromEnv('SKIP_MEMBERSHIP_CHECK', false),
+  // 202601: antes de que existiera el servicio, así que ningún mensaje queda afuera.
+  purgeFloorBucket: intFromEnv('MESSAGING_PURGE_FLOOR_BUCKET', 202601),
   jwtSecret:
     process.env.JWT_SECRET ??
     (() => {

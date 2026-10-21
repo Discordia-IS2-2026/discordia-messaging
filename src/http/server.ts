@@ -2,6 +2,7 @@ import express from 'express';
 import type { Express, NextFunction, Request, Response } from 'express';
 
 import { isChannelDeleted } from '../data/channels.js';
+import { purgeMessage } from '../data/purge.js';
 import { addReaction, getReactions, removeReaction } from '../data/reactions.js';
 import { InvalidCursorError, getMessages, type HistoryDirection } from '../data/history.js';
 import {
@@ -58,6 +59,21 @@ const extractAuthorId = (req: Request): string | undefined => {
  */
 const serverIdField = (serverId: string | undefined): { serverId?: string } =>
   serverId ? { serverId } : {};
+
+/**
+ * Chequeo posterior a una escritura. El chequeo de deleted_channels del inicio
+ * del request no alcanza: si el canal se borra entre ese chequeo y la escritura,
+ * el mensaje (o un UPDATE, que en Cassandra crea la fila si no existe) quedaría
+ * después de la purga. Como el consumidor de channel.deleted marca el canal ANTES
+ * de purgar, cualquier escritura queda cubierta: o la purga ya la ve, o este
+ * chequeo ve la marca y la deshace. true = se deshizo y el request responde 404.
+ */
+const discardIfChannelDeleted = async (channelId: string, messageId: string): Promise<boolean> => {
+  if (!(await isChannelDeleted(channelId))) return false;
+  await purgeMessage(channelId, bucketForMessageId(messageId), messageId);
+  logger.info({ channelId, messageId }, 'write raced a channel deletion; message purged');
+  return true;
+};
 
 const isValidContent = (content: unknown): content is string =>
   typeof content === 'string' && content.length >= 1 && content.length <= 2000;
@@ -164,6 +180,11 @@ export const createApp = (): Express => {
         mentionsEveryone: resolved.everyone,
       });
 
+      if (await discardIfChannelDeleted(channelId, message.messageId)) {
+        sendError(res, 404, 'channel_deleted', 'channel has been deleted');
+        return;
+      }
+
       if (!wasReplayed) {
         try {
           const payload: MessageCreatedEventPayload = {
@@ -250,6 +271,10 @@ export const createApp = (): Express => {
           sendError(res, 404, 'not_found', 'message not found');
           return;
         }
+        if (await discardIfChannelDeleted(channelId, messageId)) {
+          sendError(res, 404, 'channel_deleted', 'channel has been deleted');
+          return;
+        }
 
         try {
           const payload: MessageUpdatedEventPayload = {
@@ -329,6 +354,10 @@ export const createApp = (): Express => {
         const result = await deleteMessage({ messageId, authorId });
         if (!result || result.channelId !== channelId) {
           sendError(res, 404, 'not_found', 'message not found');
+          return;
+        }
+        if (await discardIfChannelDeleted(channelId, messageId)) {
+          sendError(res, 404, 'channel_deleted', 'channel has been deleted');
           return;
         }
 
@@ -475,6 +504,10 @@ export const createApp = (): Express => {
         });
         if (!result) {
           sendError(res, 404, 'not_found', 'message not found or deleted');
+          return;
+        }
+        if (await discardIfChannelDeleted(channelId, messageId)) {
+          sendError(res, 404, 'channel_deleted', 'channel has been deleted');
           return;
         }
 
