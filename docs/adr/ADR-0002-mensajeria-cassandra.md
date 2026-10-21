@@ -118,6 +118,26 @@ El formato de mención (`<@userId>`) y su validación están en el contrato (`do
 
 Consecuencia operativa: el LWT requiere `serial consistency LOCAL_QUORUM`; se configura así en el driver.
 
+### Evolución del esquema: migraciones al arrancar
+
+`CREATE TABLE IF NOT EXISTS` no modifica tablas existentes: en producción faltaban
+`mentions`, `mentioned_roles` y `mentions_everyone` en `messages_by_channel` y el
+servicio se rompió. Desde entonces:
+
+- `db/schema.cql` describe el estado completo y sigue siendo idempotente (baseline).
+- Todo cambio a una tabla existente es una migración numerada en `db/migrations/`
+  (`0001_add_mentions.cql`, ...), que nunca se edita una vez mergeada.
+- El servicio las aplica al arrancar, antes de HTTP/WS/consumers
+  (`src/migrations/`): keyspace y tablas de control, lock con
+  `INSERT ... IF NOT EXISTS USING TTL` para que dos instancias no migren a la vez,
+  baseline, migraciones pendientes en orden y registro en
+  `schema_migrations (version, applied_at, checksum)`.
+- Un `ALTER TABLE ... ADD` de una columna que ya existe se toma como aplicado (bases
+  con columnas agregadas a mano). Una migración aplicada con otro checksum frena el
+  arranque.
+
+Reglas completas en `db/README.md`.
+
 ## Alternativas descartadas
 
 - **PostgreSQL para mensajes**: ya se usa para los dominios relacionales; no suma diversidad NoSQL que el RNF pide. La paginación por `OFFSET` no escala con volumen de un canal activo, y escalar escritura horizontal requiere sharding manual sin un mecanismo natural para particionar por canal. Queda como candidato solo para el outbox/idempotencia de eventos; se eligió centralizar en Cassandra para mantener una sola tecnología en el servicio.
@@ -125,6 +145,7 @@ Consecuencia operativa: el LWT requiere `serial consistency LOCAL_QUORUM`; se co
 - **Redis como almacén**: persistencia no garantizada; el historial largo no cabe en memoria y la historia optativa de búsqueda lo haría inviable.
 - **DynamoDB (manejado)**: vendor lock-in con AWS y necesidad de emular el mismo comportamiento en local; el stack local ya usa MinIO como emulador de storage y no se quiere multiplicar emuladores.
 - **LWT sobre `messages_by_channel`**: descartado por costo en el hot path de envío (ver arriba).
+- **Herramienta externa de migraciones (por ejemplo cassandra-migrate) o un job aparte**: suma otra dependencia o un paso de deploy que se puede olvidar. El runner propio es chico, corre con el mismo driver y garantiza que ninguna versión del servicio arranque con un schema viejo.
 
 ## Consecuencias
 
