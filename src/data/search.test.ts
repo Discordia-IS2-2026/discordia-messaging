@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   buckets: vi.fn(),
@@ -27,6 +27,32 @@ const AUTHOR = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 const input = { serverId: SERVER, q: "entrega", limit: 25 };
 const candidates: SearchCandidate[] = [];
 const messages = new Map<string, SearchMessage | null>();
+const permissions = new Map<string, string[]>();
+const serversResponse = async (url: URL) => {
+  const match = url.pathname.match(
+    /^\/internal\/channels\/([^/]+)\/membership$/,
+  );
+  if (match) {
+    const effective = permissions.get(match[1]!) ?? [];
+    return new Response(
+      JSON.stringify({
+        allowed: effective.includes("VIEW_CHANNEL"),
+        serverId: SERVER,
+        channelType: "TEXT",
+        permissions: effective,
+      }),
+    );
+  }
+  if (url.pathname !== `/servers/${SERVER}/channels`)
+    throw new Error("unexpected Servers route");
+  return new Response(
+    JSON.stringify([
+      { id: CHANNEL, serverId: SERVER, type: "TEXT" },
+      { id: OTHER, serverId: SERVER, type: "TEXT" },
+      { id: "voice", serverId: SERVER, type: "VOICE" },
+    ]),
+  );
+};
 const candidate = (id: string, date: string, channelId = CHANNEL) => ({
   channelId,
   bucket: Number(date.slice(0, 7).replace("-", "")),
@@ -48,20 +74,14 @@ const add = (
 beforeEach(() => {
   vi.resetAllMocks();
   config.serversServiceUrl = "http://servers:4020";
+  config.skipMembershipCheck = false;
   vi.stubGlobal("fetch", mocks.fetch);
   candidates.length = 0;
   messages.clear();
-  mocks.fetch.mockImplementation(
-    async () =>
-      new Response(
-        JSON.stringify([
-          { id: CHANNEL, serverId: SERVER, type: "TEXT" },
-          { id: OTHER, serverId: SERVER, type: "TEXT" },
-          { id: "voice", serverId: SERVER, type: "VOICE" },
-        ]),
-        { status: 200 },
-      ),
-  );
+  permissions.clear();
+  permissions.set(CHANNEL, ["VIEW_CHANNEL", "SEND_MESSAGES"]);
+  permissions.set(OTHER, ["VIEW_CHANNEL"]);
+  mocks.fetch.mockImplementation(serversResponse);
   mocks.deleted.mockResolvedValue(false);
   mocks.buckets.mockImplementation(async (channel: string) => [
     ...new Set(
@@ -100,7 +120,148 @@ beforeEach(() => {
   );
 });
 
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
+
 describe("server message search", () => {
+  it.each([
+    { q: "entrega" },
+    { authorId: AUTHOR },
+    { q: "entrega", authorId: AUTHOR },
+  ])(
+    "excludes VIEW_CHANNEL-denied channels before reading the index: %j",
+    async (filters) => {
+      add("public", "2026-10-16T10:00:00.000Z");
+      add("restricted", "2026-10-16T11:00:00.000Z", "entrega", AUTHOR, OTHER);
+      permissions.set(OTHER, ["SEND_MESSAGES"]);
+      const result = await searchMessages(
+        { serverId: SERVER, limit: 25, ...filters },
+        AUTHOR,
+      );
+      expect(result.items.map((item) => item.messageId)).toEqual(["public"]);
+      expect(mocks.buckets.mock.calls.map(([id]) => id)).toEqual([CHANNEL]);
+      expect(
+        mocks.read.mock.calls.map(([item]) => item.channelId),
+      ).not.toContain(OTHER);
+    },
+  );
+  it("checks effective permissions even when SKIP_MEMBERSHIP_CHECK is enabled", async () => {
+    config.skipMembershipCheck = true;
+    permissions.set(OTHER, []);
+    expect(await accessibleSearchChannels(SERVER, AUTHOR)).toEqual([CHANNEL]);
+  });
+  it("rechecks VIEW_CHANNEL before responding when an override changes during the search", async () => {
+    add("public", "2026-10-16T10:00:00.000Z");
+    add("revoked", "2026-10-16T11:00:00.000Z", "entrega", AUTHOR, OTHER);
+    mocks.read.mockImplementation(async (item: SearchCandidate) => {
+      permissions.set(OTHER, []);
+      return messages.get(item.messageId);
+    });
+    const result = await searchMessages(input, AUTHOR);
+    expect(result.items.map((item) => item.messageId)).toEqual(["public"]);
+  });
+  it("drops a revoked channel on the next page without trusting the cursor", async () => {
+    add("public", "2026-10-16T10:00:00.000Z");
+    add("restricted", "2026-10-16T11:00:00.000Z", "entrega", AUTHOR, OTHER);
+    const first = await searchMessages({ ...input, limit: 1 }, AUTHOR);
+    expect(first.items[0]?.messageId).toBe("restricted");
+    permissions.set(OTHER, []);
+    mocks.buckets.mockClear();
+    const second = await searchMessages(
+      { ...input, limit: 1, cursor: first.nextCursor! },
+      AUTHOR,
+    );
+    expect(second.items.map((item) => item.messageId)).toEqual(["public"]);
+    expect(mocks.buckets.mock.calls.map(([id]) => id)).toEqual([CHANNEL]);
+  });
+  it.each([403, 404])(
+    "excludes an individually forbidden or deleted channel (%i)",
+    async (status) => {
+      mocks.fetch.mockImplementation((url: URL) =>
+        url.pathname.includes(`/channels/${OTHER}/`)
+          ? Promise.resolve(new Response(null, { status }))
+          : serversResponse(url),
+      );
+      expect(await accessibleSearchChannels(SERVER, AUTHOR)).toEqual([CHANNEL]);
+    },
+  );
+  it.each([401, 500])(
+    "fails closed when channel permissions cannot be verified (%i)",
+    async (status) => {
+      mocks.fetch.mockImplementation((url: URL) =>
+        url.pathname.startsWith("/internal/")
+          ? Promise.resolve(new Response(null, { status }))
+          : serversResponse(url),
+      );
+      await expect(searchMessages(input, AUTHOR)).rejects.toMatchObject({
+        status: 503,
+      });
+      expect(mocks.buckets).not.toHaveBeenCalled();
+      expect(mocks.read).not.toHaveBeenCalled();
+    },
+  );
+  it.each([
+    { allowed: true },
+    {
+      allowed: "true",
+      serverId: SERVER,
+      channelType: "TEXT",
+      permissions: ["VIEW_CHANNEL"],
+    },
+    {
+      allowed: true,
+      serverId: "another-server",
+      channelType: "TEXT",
+      permissions: ["VIEW_CHANNEL"],
+    },
+    {
+      allowed: true,
+      serverId: SERVER,
+      channelType: "VOICE",
+      permissions: ["VIEW_CHANNEL"],
+    },
+  ])("fails closed on an incompatible access response: %j", async (body) => {
+    mocks.fetch.mockImplementation((url: URL) =>
+      url.pathname.startsWith("/internal/")
+        ? Promise.resolve(new Response(JSON.stringify(body)))
+        : serversResponse(url),
+    );
+    await expect(searchMessages(input, AUTHOR)).rejects.toMatchObject({
+      status: 503,
+    });
+    expect(mocks.read).not.toHaveBeenCalled();
+  });
+  it("requires both allowed and VIEW_CHANNEL, and uses the searcher's identity for internal checks", async () => {
+    const userId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+    vi.stubEnv("INTERNAL_SERVICE_TOKEN", "search-test-internal-token");
+    mocks.fetch.mockImplementation((url: URL) =>
+      url.pathname.includes(`/channels/${OTHER}/`)
+        ? Promise.resolve(
+            new Response(
+              JSON.stringify({
+                allowed: true,
+                serverId: SERVER,
+                channelType: "TEXT",
+                permissions: [],
+              }),
+            ),
+          )
+        : serversResponse(url),
+    );
+    expect(await accessibleSearchChannels(SERVER, userId)).toEqual([CHANNEL]);
+    const internalCalls = mocks.fetch.mock.calls.filter(([url]) =>
+      (url as URL).pathname.startsWith("/internal/"),
+    );
+    expect(internalCalls).toHaveLength(2);
+    for (const [url, options] of internalCalls) {
+      expect((url as URL).searchParams.get("userId")).toBe(userId);
+      expect(options.headers["x-internal-token"]).toBe(
+        "search-test-internal-token",
+      );
+    }
+  });
   it("matches literal case-insensitive text and author with AND, across accessible channels", async () => {
     add("one", "2026-10-16T10:00:00.000Z", "ENTREGA de mañana");
     add("two", "2026-10-16T11:00:00.000Z", "Otra entrega", AUTHOR, OTHER);

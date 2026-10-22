@@ -11,6 +11,7 @@ import { initMembershipRevokedConsumer } from './ws/membership-consumer.js';
 import { initWsFanoutConsumer } from './ws/rabbitmq-consumer.js';
 import { initServerSuspendedConsumer } from './ws/server-suspended-consumer.js';
 import { createSocketServer } from './ws/server.js';
+import { startDirectEventRelay, stopDirectEventRelay } from './jobs/direct-event-relay.js';
 
 const logger = loggerFor('bootstrap');
 
@@ -34,6 +35,7 @@ const main = async (): Promise<void> => {
   await initChannelDeletedConsumer(io);
   await initMembershipRevokedConsumer(io);
   await initServerSuspendedConsumer(io);
+  await startDirectEventRelay();
 
   const healthServer = createHealthServer();
   healthServer.listen(config.healthPort, () => {
@@ -50,7 +52,7 @@ const main = async (): Promise<void> => {
         // Redis se cierra después de io.close(): el adapter de socket.io
         // todavía usa los clientes pub/sub mientras desconecta los sockets
         // activos, así que cerrarlos antes rompería ese apagado.
-        Promise.all([closeRabbitMQ(), closeRedisClients()])
+        stopDirectEventRelay().then(() => Promise.all([closeRabbitMQ(), closeRedisClients()]))
           .catch((error: unknown) => {
             logger.error({ err: error }, 'error closing RabbitMQ/Redis during shutdown');
           })

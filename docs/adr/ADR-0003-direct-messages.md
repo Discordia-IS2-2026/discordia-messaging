@@ -2,6 +2,10 @@
 
 Estado: REST, tiempo real Web/Mobile, evento de notificación y bloqueos de MD en backend implementados.
 
+Actualización: [ADR 0004](ADR-0004-durable-direct-events.md) reemplaza las
+limitaciones de recuperación y publicación best effort de `dm.created` descritas
+abajo. Los demás flujos mantienen las decisiones de este documento.
+
 Messaging conserva conversaciones y mensajes privados en Cassandra. Se mantienen
 las decisiones de orden por timeuuid, particiones mensuales y soft delete de ADR
 0002, pero con tablas separadas de mensajes y reacciones de canales. Así los

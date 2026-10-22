@@ -54,13 +54,13 @@ beforeEach(() => {
 });
 
 describe('direct message RabbitMQ events', () => {
-  it('publishes a new message with its two canonical participants', async () => {
+  it('delegates the durable send with the authenticated author and canonical recipient', async () => {
     expect((await request(app).post('/direct-messages').set('authorization', token())
       .send({ recipientId: B, content: 'hola', clientMsgId: 'send-1', participantIds: [C] })).status).toBe(201);
-    expect(mocks.publishEvent).toHaveBeenCalledWith('dm.created', {
-      conversationId: CONVERSATION, messageId: MESSAGE, senderId: A, recipientId: B, createdAt: message.createdAt,
+    expect(mocks.sendDirectMessage).toHaveBeenCalledWith({
+      authorId: A, recipientId: B, content: 'hola', clientMsgId: 'send-1',
     });
-    expect(mocks.publishEvent).toHaveBeenCalledTimes(1);
+    expect(mocks.publishEvent).not.toHaveBeenCalled();
   });
   it('does not publish duplicates for an idempotent send retry', async () => {
     mocks.sendDirectMessage.mockResolvedValue({ conversation, message, wasReplayed: true, wasCreated: false });
@@ -68,7 +68,7 @@ describe('direct message RabbitMQ events', () => {
       .send({ recipientId: B, content: 'hola', clientMsgId: 'send-1' })).status).toBe(200);
     expect(mocks.publishEvent).not.toHaveBeenCalled();
   });
-  it('does not notify on a concurrent retry or repair that did not insert a new message', async () => {
+  it('leaves partial-send event recovery to the persistent relay', async () => {
     mocks.sendDirectMessage.mockResolvedValue({ conversation, message, wasReplayed: false, wasCreated: false });
     await request(app).post('/direct-messages').set('authorization', token())
       .send({ recipientId: B, content: 'hola', clientMsgId: 'send-1' });
@@ -77,8 +77,8 @@ describe('direct message RabbitMQ events', () => {
   it('uses the existing conversation recipient for dm.created, ignoring client overrides', async () => {
     await request(app).post(`${base}/messages`).set('authorization', token())
       .send({ recipientId: C, senderId: C, content: 'hola', clientMsgId: 'send-1' });
-    expect(mocks.publishEvent).toHaveBeenCalledWith('dm.created', {
-      conversationId: CONVERSATION, messageId: MESSAGE, senderId: A, recipientId: B, createdAt: message.createdAt,
+    expect(mocks.sendDirectMessage).toHaveBeenCalledWith({
+      authorId: A, recipientId: B, content: 'hola', clientMsgId: 'send-1',
     });
   });
   it.each(['/direct-messages', `${base}/messages`])('publishes nothing for a blocked send through %s', async (path) => {

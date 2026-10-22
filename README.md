@@ -6,6 +6,9 @@ la migración y carga del índice del historial existente.
 
 Los endpoints y el tiempo real de mensajes directos están documentados en
 [el contrato y la prueba manual](docs/contracts/direct-messages.contract.md).
+Los nuevos MD guardan publicaciones pendientes en Cassandra y las recuperan
+automáticamente ante fallas de RabbitMQ o reinicios, con confirmación del broker
+e identificadores estables; ver [ADR 0004](docs/adr/ADR-0004-durable-direct-events.md).
 
 ## Base de datos (Cassandra)
 
