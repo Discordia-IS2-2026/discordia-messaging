@@ -1,6 +1,7 @@
 import type { DirectConversation, DirectMessage } from '../data/direct.js';
 import type { ReactionGroup } from '../data/reactions.js';
 import { publishEvent } from '../infra/rabbitmq.js';
+import { directEventPublisher } from '../infra/confirmed-publisher.js';
 import { loggerFor } from '../logging/logger.js';
 
 const logger = loggerFor('direct-events');
@@ -19,8 +20,7 @@ export type DirectEventPayload = { conversation: DirectConversation } & (
   { messageId: string; emoji: string; userId: string; reactions: ReactionGroup[] }
 );
 
-// Persistence is authoritative, as for channels. A broker failure must not
-// report a failed send after Cassandra has already saved it.
+// Mutation snapshots remain best effort. dm.created uses the durable relay.
 export const publishDirectEvent = async (
   type: DirectEventType, payload: () => DirectEventPayload | Promise<DirectEventPayload>,
 ): Promise<void> => {
@@ -40,9 +40,7 @@ export const publishDmCreated = async (message: DirectMessage, recipientId: stri
     recipientId,
     createdAt: message.createdAt,
   };
-  try {
-    await publishEvent('dm.created', payload);
-  } catch (error) {
-    logger.error({ err: error, type: 'dm.created' }, 'failed to publish DM notification event');
-  }
+  // messageId is globally unique and remains stable through every recovery.
+  // Do not swallow failure: only a broker confirm may complete the outbox row.
+  await directEventPublisher.publish({ eventId: message.messageId, type: 'dm.created', ...payload });
 };

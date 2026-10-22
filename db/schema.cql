@@ -103,8 +103,22 @@ CREATE TABLE IF NOT EXISTS direct_send_keys (
     message_id timeuuid,
     content text,
     persisted boolean,
+    event_published boolean,
     PRIMARY KEY ((author_id, conversation_id), client_msg_id)
 );
+
+-- Write-ahead DM delivery intents. References only: content stays in send keys
+-- and messages. Pending rows have no TTL; only a confirmed publication removes
+-- them. Fixed shards and keyset pages avoid a full-table scan on every retry.
+CREATE TABLE IF NOT EXISTS direct_event_outbox (
+    shard int,
+    message_id timeuuid,
+    conversation_id uuid,
+    author_id uuid,
+    recipient_id uuid,
+    client_msg_id text,
+    PRIMARY KEY ((shard), message_id)
+) WITH CLUSTERING ORDER BY (message_id ASC);
 
 CREATE TABLE IF NOT EXISTS direct_reactions (
     message_id timeuuid,

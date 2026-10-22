@@ -11,6 +11,8 @@ export interface RabbitMQConnectionOptions {
   initialReconnectDelayMs?: number;
   maxReconnectDelayMs?: number;
   prefetch?: number;
+  /** Dedicated publishers need broker confirms; consumers keep ordinary channels. */
+  confirm?: boolean;
 }
 
 /**
@@ -42,6 +44,7 @@ export class RabbitMQConnection {
   private readonly initialReconnectDelayMs: number;
   private readonly maxReconnectDelayMs: number;
   private readonly prefetch: number;
+  private readonly confirm: boolean;
 
   constructor(
     private readonly url: string,
@@ -52,6 +55,7 @@ export class RabbitMQConnection {
     this.initialReconnectDelayMs = options.initialReconnectDelayMs ?? 1000;
     this.maxReconnectDelayMs = options.maxReconnectDelayMs ?? 30_000;
     this.prefetch = options.prefetch ?? 10;
+    this.confirm = options.confirm ?? false;
   }
 
   /**
@@ -123,7 +127,9 @@ export class RabbitMQConnection {
       current.on('close', () => this.handleClose(current));
       this.model = current;
 
-      const channel = await current.createChannel();
+      const channel = this.confirm
+        ? await current.createConfirmChannel()
+        : await current.createChannel();
       channel.on('error', (err: unknown) => this.logger.warn({ err }, 'RabbitMQ channel error'));
       channel.on('close', () => {
         if (this.model === current && !this.stopped) void current.close().catch(() => undefined);

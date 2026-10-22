@@ -94,7 +94,19 @@ validan contra el mensaje vigente, por lo que un término obsoleto no devuelve
 contenido anterior. El índice aumenta almacenamiento y escrituras por mensaje;
 eliminar físicamente términos obsoletos requiere mantenimiento posterior.
 
-Se consultan los canales accesibles al empezar y antes de responder cada página.
+El listado `GET /servers/{serverId}/channels` solo aporta los metadatos: no
+autoriza acceso al contenido. Al empezar y antes de responder cada página se
+consulta también `GET /internal/channels/{channelId}/membership?userId={userId}`
+por cada canal de texto no borrado. La identidad es la del JWT de quien busca,
+nunca el filtro `authorId`. Se exige `allowed: true`, `VIEW_CHANNEL` en los
+permisos efectivos, tipo `TEXT` y el mismo `serverId`. Esta verificación se
+mantiene incluso con `SKIP_MEMBERSHIP_CHECK=true`; no se cachea entre páginas.
+
+Se realizan hasta diez comprobaciones de permisos simultáneas y se envía
+`X-Internal-Token` si está configurado. Un canal que responde 403/404 se excluye;
+errores de red, respuestas incompatibles u otros errores de Servers devuelven
+503, sin mostrar contenido que no se pudo autorizar.
+
 Los cursores llevan HMAC y están vinculados al usuario, servidor y filtros.
 Se examinan hasta 500 candidatos por petición. Una página puede estar vacía con
 `nextCursor` si todavía hay candidatos: Web y Mobile continúan automáticamente

@@ -6,10 +6,15 @@ const state = vi.hoisted(() => ({
   inboxes: new Map<string, Record<string, unknown>>(),
   messages: new Map<string, Record<string, unknown>>(),
   keys: new Map<string, Record<string, unknown>>(),
+  outbox: new Map<string, Record<string, unknown>>(),
   reactions: new Map<string, Record<string, unknown>>(),
   blocks: new Set<string>(),
   failBlockCheck: false,
   failInbox: false,
+  failOutbox: false,
+  failMessage: false,
+  failReceipt: false,
+  failRemoval: false,
   executed: [] as string[],
 }));
 
@@ -26,6 +31,23 @@ vi.mock('../infra/cassandra.js', () => {
       execute: async (rawCql: string, params: unknown[]) => {
         const cql = rawCql.replace(/\s+/g, ' ').trim();
         state.executed.push(cql);
+        if (cql.includes('.direct_event_outbox')) {
+          const key = params.slice(0, 2).join(':');
+          if (cql.startsWith('INSERT')) {
+            if (state.failOutbox) { state.failOutbox = false; throw new Error('outbox unavailable'); }
+            if (!state.outbox.has(key)) state.outbox.set(key, {
+              shard: params[0], message_id: timeuuid(params[1]), conversation_id: uuid(params[2]),
+              author_id: uuid(params[3]), recipient_id: uuid(params[4]), client_msg_id: params[5],
+            });
+            return result([], true);
+          }
+          if (cql.startsWith('DELETE')) {
+            if (state.failRemoval) { state.failRemoval = false; throw new Error('outbox delete failed'); }
+            state.outbox.delete(key); return result();
+          }
+          return result([...state.outbox.values()].filter((value) => value.shard === params[0] &&
+            (params.length === 1 || String(value.message_id) > String(params[1]))).slice(0, 50));
+        }
         if (cql.includes('.direct_blocks')) {
           const key = params.join(':');
           if (cql.startsWith('INSERT')) { state.blocks.add(key); return result(); }
@@ -42,7 +64,11 @@ vi.mock('../infra/cassandra.js', () => {
             state.keys.set(key, { message_id: timeuuid(params[3]), content: params[4], persisted: false });
             return result([], true);
           }
-          existing!.persisted = true;
+          if (cql.startsWith('SELECT')) return result(existing ? [existing] : []);
+          if (cql.includes('event_published = true')) {
+            if (state.failReceipt) { state.failReceipt = false; throw new Error('receipt unavailable'); }
+            existing!.event_published = true;
+          } else existing!.persisted = true;
           return result();
         }
         if (cql.includes('.direct_conversations_by_user')) {
@@ -89,6 +115,7 @@ vi.mock('../infra/cassandra.js', () => {
         }
         if (cql.includes('.direct_messages')) {
           if (cql.startsWith('INSERT')) {
+            if (state.failMessage) { state.failMessage = false; throw new Error('message write failed'); }
             const key = params.slice(0, 3).join(':');
             if (state.messages.has(key)) return result();
             state.messages.set(key, {
@@ -126,8 +153,11 @@ import {
   changeDirectReaction, deleteDirectMessage, directConversationId, editDirectMessage,
   getDirectConversation, getDirectHistory, getDirectMessage, getDirectReactions,
   listDirectConversations, sendDirectMessage,
+  recoverDirectSend, completeDirectEvent,
 } from './direct.js';
 import { isDirectBlocked, setDirectBlock } from './direct-blocks.js';
+import { pendingDirectEvents } from './direct-outbox.js';
+import { DirectEventRelay } from '../jobs/direct-event-relay.js';
 
 const A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
@@ -137,7 +167,99 @@ const send = (clientMsgId = '1', content = 'hola', authorId = A, recipientId = B
 beforeEach(() => {
   state.conversations.clear(); state.inboxes.clear(); state.messages.clear();
   state.keys.clear(); state.reactions.clear(); state.executed = []; state.failInbox = false;
+  state.outbox.clear(); state.failOutbox = false; state.failMessage = false;
+  state.failReceipt = false; state.failRemoval = false;
   state.blocks.clear(); state.failBlockCheck = false;
+});
+
+describe('durable DM event delivery', () => {
+  const publisher = () => vi.fn<(...args: [unknown, string]) => Promise<void>>(async () => undefined);
+  const relay = (publish = publisher()) => ({ publish,
+    worker: new DirectEventRelay({ list: pendingDirectEvents, recover: recoverDirectSend, publish, complete: completeDirectEvent }),
+  });
+  it('persists an intent before messages and refuses acknowledgement when that write fails', async () => {
+    state.failOutbox = true;
+    await expect(send()).rejects.toThrow('outbox unavailable');
+    expect(state.messages.size).toBe(0);
+    expect(state.inboxes.size).toBe(0);
+    const sent = await send();
+    expect(state.outbox.size).toBe(1);
+    expect(state.executed.findIndex((query) => query.includes('INSERT INTO') && query.includes('.direct_event_outbox')))
+      .toBeLessThan(state.executed.findIndex((query) => query.includes('INSERT INTO') && query.includes('.direct_messages')));
+    expect(String([...state.outbox.values()][0]!.message_id)).toBe(sent.message.messageId);
+  });
+  it('keeps a completed send pending during broker failure and recovers without client retry', async () => {
+    const sent = await send();
+    const { worker, publish } = relay();
+    publish.mockRejectedValueOnce(new Error('broker offline'));
+    await worker.runOnce();
+    expect(state.outbox.size).toBe(1);
+    expect([...state.keys.values()][0]!.event_published).not.toBe(true);
+    await worker.runOnce();
+    expect(state.outbox.size).toBe(0);
+    expect(publish.mock.calls.map(([message]) => (message as { messageId: string }).messageId))
+      .toEqual([sent.message.messageId, sent.message.messageId]);
+  });
+  it.each(['message', 'inbox'])('recovers a partial %s write after restart without client retry', async (failure) => {
+    state.failMessage = failure === 'message'; state.failInbox = failure === 'inbox';
+    await expect(send()).rejects.toThrow();
+    expect(state.outbox.size).toBe(1);
+    const { worker, publish } = relay();
+    await worker.runOnce();
+    expect(publish).toHaveBeenCalledTimes(1);
+    expect(state.messages.size).toBe(1);
+    expect(state.inboxes.size).toBe(2);
+    expect(state.outbox.size).toBe(0);
+    expect((await send()).wasReplayed).toBe(true);
+    expect(state.outbox.size).toBe(0);
+  });
+  it('preserves identity when receipt persistence fails after broker confirmation', async () => {
+    const sent = await send();
+    const { worker, publish } = relay();
+    state.failReceipt = true;
+    await worker.runOnce();
+    expect(state.outbox.size).toBe(1);
+    await relay(publish).worker.runOnce();
+    expect(publish).toHaveBeenCalledTimes(2);
+    expect(publish.mock.calls.every(([message]) => (message as { messageId: string }).messageId === sent.message.messageId)).toBe(true);
+    expect(state.messages.size).toBe(1);
+    expect(state.outbox.size).toBe(0);
+  });
+  it('repairs cleanup after restart without republishing a confirmed event', async () => {
+    await send();
+    const { worker, publish } = relay();
+    state.failRemoval = true;
+    await worker.runOnce();
+    expect(state.outbox.size).toBe(1);
+    expect([...state.keys.values()][0]!.event_published).toBe(true);
+    await relay(publish).worker.runOnce();
+    expect(publish).toHaveBeenCalledTimes(1);
+    expect(state.outbox.size).toBe(0);
+  });
+  it('preserves edits/deletions and cleans stale concurrent intents', async () => {
+    const { message } = await send();
+    await editDirectMessage(message.conversationId, message.messageId, A, 'edited');
+    const intent = [...state.outbox.values()][0]!;
+    await relay().worker.runOnce();
+    expect((await getDirectMessage(message.conversationId, message.messageId)).content).toBe('edited');
+    state.outbox.set(`${intent.shard}:${message.messageId}`, intent);
+    await deleteDirectMessage(message.conversationId, message.messageId, A);
+    const { worker, publish } = relay();
+    await worker.runOnce();
+    expect(publish).not.toHaveBeenCalled();
+    expect((await getDirectMessage(message.conversationId, message.messageId)).deleted).toBe(true);
+    expect(state.outbox.size).toBe(0);
+  });
+  it('concurrent retries leave one intent, message and pair of inboxes', async () => {
+    const sent = await Promise.all([send(), send(), send()]);
+    expect(new Set(sent.map(({ message }) => message.messageId)).size).toBe(1);
+    expect(state.outbox.size).toBe(1);
+    const { worker, publish } = relay();
+    await Promise.all([worker.runOnce(), worker.runOnce()]);
+    expect(publish).toHaveBeenCalledTimes(1);
+    expect(state.messages.size).toBe(1);
+    expect(state.inboxes.size).toBe(2);
+  });
 });
 
 describe('DM delivery and recipient blocks', () => {

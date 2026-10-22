@@ -8,6 +8,8 @@ import { decodeMessageCursor, InvalidCursorError, type HistoryDirection } from '
 import type { Message } from './messages.js';
 import type { ReactionGroup } from './reactions.js';
 import { isDirectBlocked } from './direct-blocks.js';
+import { enqueueDirectEvent, removeDirectEvent } from './direct-outbox.js';
+import type { PendingDirectEvent } from './direct-outbox.js';
 
 const keyspace = config.cassandra.keyspace;
 const options = { prepare: true };
@@ -16,6 +18,7 @@ const serialOptions = {
   consistency: types.consistencies.localQuorum,
   serialConsistency: types.consistencies.localSerial,
 };
+const durableOptions = { ...options, consistency: types.consistencies.localQuorum };
 
 export class DirectError extends Error {
   constructor(public readonly status: number, public readonly code: string, message: string) {
@@ -99,7 +102,7 @@ const ensureConversation = async (authorId: string, recipientId: string, created
   await Promise.all(conversation.participantIds.map((userId) => client.execute(
     `INSERT INTO ${keyspace}.direct_conversations_by_user
       (user_id, conversation_id, first_user_id, second_user_id, created_at) VALUES (?, ?, ?, ?, ?)`,
-    [userId, conversationId, ...conversation.participantIds, new Date(conversation.createdAt)], options,
+    [userId, conversationId, ...conversation.participantIds, new Date(conversation.createdAt)], durableOptions,
   )));
   return conversation;
 };
@@ -181,6 +184,17 @@ export const sendDirectMessage = async (input: {
     throw new DirectError(409, 'idempotency_conflict', 'clientMsgId was already used with different content');
   }
   const wasReplayed = !claim.wasApplied() && existing!.get('persisted') === true;
+  // Once an intent exists, the relay can finish this accepted send even if the
+  // process dies during a message/inbox write. Never acknowledge an unqueued MD.
+  if (claim.wasApplied() || existing!.get('event_published') !== true) {
+    await enqueueDirectEvent({ conversationId, messageId, authorId, recipientId, clientMsgId });
+  }
+  return persistDirectSend({ conversationId, messageId, authorId, recipientId, clientMsgId }, content, wasReplayed);
+};
+
+const persistDirectSend = async (intent: PendingDirectEvent, content: string, wasReplayed: boolean) => {
+  const { conversationId, messageId, authorId, recipientId, clientMsgId } = intent;
+  const client = getCassandraClient();
   const createdAt = types.TimeUuid.fromString(messageId).getDate();
   let wasCreated = false;
   if (!wasReplayed) {
@@ -198,11 +212,39 @@ export const sendDirectMessage = async (input: {
   await client.execute(
     `UPDATE ${keyspace}.direct_send_keys SET persisted = true
       WHERE author_id = ? AND conversation_id = ? AND client_msg_id = ?`,
-    [authorId, conversationId, clientMsgId], options,
+    [authorId, conversationId, clientMsgId], durableOptions,
   );
   const message = { ...await getDirectMessage(conversationId, messageId), clientMsgId };
   return { conversation, message, wasReplayed, wasCreated };
 };
+
+/** Resume an accepted send; subsequent blocks must not erase an earlier MD. */
+export async function recoverDirectSend(intent: PendingDirectEvent): Promise<DirectMessage | null> {
+  const row = (await getCassandraClient().execute(
+    `SELECT message_id, content, persisted, event_published FROM ${keyspace}.direct_send_keys
+     WHERE author_id = ? AND conversation_id = ? AND client_msg_id = ?`,
+    [intent.authorId, intent.conversationId, intent.clientMsgId], durableOptions,
+  )).first();
+  if (!row || String(row.get('message_id')) !== intent.messageId ||
+      directConversationId(intent.authorId, intent.recipientId) !== intent.conversationId) {
+    throw new Error('outbox intent does not match its send key');
+  }
+  if (row.get('event_published') === true) {
+    await removeDirectEvent(intent);
+    return null;
+  }
+  return (await persistDirectSend(intent, row.get('content') as string, row.get('persisted') === true)).message;
+}
+
+/** Broker confirm first, then durable receipt, then removal. Ambiguity retries the same event ID. */
+export async function completeDirectEvent(intent: PendingDirectEvent): Promise<void> {
+  await getCassandraClient().execute(
+    `UPDATE ${keyspace}.direct_send_keys SET event_published = true
+     WHERE author_id = ? AND conversation_id = ? AND client_msg_id = ?`,
+    [intent.authorId, intent.conversationId, intent.clientMsgId], durableOptions,
+  );
+  await removeDirectEvent(intent);
+}
 
 export const editDirectMessage = async (
   conversationId: string, messageId: string, authorId: string, content: string,

@@ -142,17 +142,19 @@ Messaging publica en el exchange existente `discordia.messaging` (topic):
   }
   ```
 
-  Se publica después de persistir un mensaje nuevo y sus dos índices de inbox.
+  El relay lo publica después de persistir el mensaje y sus dos índices de inbox.
+  `eventId` es el mismo timeuuid que `messageId`, estable en todas las recuperaciones.
   `senderId` es el autor autenticado; `recipientId` proviene de los participantes
   de la conversación. `createdAt` es la fecha del mensaje, no la de publicación.
   No incluye `content`, el objeto `message`, el nombre del usuario ni datos de
   canal. Notifications debe enlazar su propia cola a `dm.created`; puede resolver
   `senderId` para mostrar «Nuevo mensaje de X». Estar desconectado no impide
   entregar: el mensaje queda disponible en el historial del destinatario.
-  Un bloqueo, error de persistencia, reintento (incluido uno simultáneo), edición,
-  borrado o reacción no genera este evento. La inserción condicional del mensaje
-  determina qué petición puede publicar, evitando duplicados entre reintentos
-  concurrentes.
+  Un bloqueo rechazado no crea un pendiente. Una escritura parcial aceptada sí se
+  recupera automáticamente. Reintentos y publicaciones ambiguas pueden repetir
+  la entrega física del mismo evento, con los mismos identificadores: los
+  consumidores deduplican por `eventId` y Notifications también por `messageId`.
+  Editar, borrar o reaccionar no crea un nuevo `dm.created`.
 - `dm.updated`, `dm.deleted`:
   `{ eventId, type, conversation, message }`, con el mensaje completo y sus flags.
 - `dm.reaction.added`, `dm.reaction.removed`:
@@ -161,7 +163,7 @@ Messaging publica en el exchange existente `discordia.messaging` (topic):
 
 `conversation` contiene los dos participantes canónicos obtenidos de Cassandra;
 el cliente no puede elegir destinatarios del evento. Reintentos de envío y
-reacciones sin cambios no publican un evento nuevo. Los eventos no usan los
+reacciones sin cambios no crean un evento lógico nuevo. Los eventos no usan los
 routing keys de canales.
 
 `dm.created` está separado de `message.created` (canales). Ya no se publica
@@ -201,18 +203,35 @@ el handshake del namespace. Hay una conexión privada por pestaña en Messages,
 compartida por la lista y el chat activo. No requiere nuevas variables ni rutas
 de Gateway/Infra.
 
-Los mensajes se guardan por REST antes de publicar. Como en canales, la
-publicación es best effort, sin outbox transaccional: una caída del broker no
-revierte la escritura ni convierte un envío persistido en un error HTTP.
-No se ofrece garantía de notificación en vivo durante esa caída. El historial
-durable se reconcilia por REST al conectar, reconectar o regresar a la pestaña,
-incluidas ediciones, borrados y reacciones. No hay polling periódico ni botones
-de actualización; los botones de reintento solo aparecen ante errores.
+### Entrega durable de nuevos MD
 
-También puede faltar la notificación tras un fallo entre la escritura del mensaje
-y sus índices: el reintento repara los datos, pero no anuncia otra vez un mensaje
-que ya existía. Garantizar publicación ante esos fallos requiere un outbox; esta
-etapa conserva la política best effort existente.
+Antes de escribir el mensaje, Messaging guarda un intent en
+`direct_event_outbox`, sin TTL. Solo responde 201/200 después de guardar mensaje,
+ambas bandejas y clave persistida; la respuesta no espera a RabbitMQ. Si falla el
+intent no se escribe ni confirma el MD. Si falla una escritura posterior, el
+intent permite completarla incluso sin reintento del cliente; este debe
+conservar `clientMsgId` cuando la respuesta sea ambigua.
+
+El relay arranca automáticamente con el servicio y revisa pendientes cada
+segundo, con 16 particiones y páginas de hasta 50 filas por partición. Repara
+escrituras parciales sin sobrescribir ediciones/borrados y publica `dm.created`
+con un canal de confirmaciones dedicado. Exige que existan las colas durables
+`discordia-messaging.ws-fanout` y `discordia-notifications.messaging`; cada
+consumidor declara su cola y el publicador asegura sus bindings. Si falta alguna,
+reconecta y conserva el pendiente, sin bloquear la API.
+
+Solo un ack del broker permite guardar `direct_send_keys.event_published=true`
+y después borrar el pendiente. Nack, desconexión, timeout, evento no ruteable o
+falla de persistencia conservan el trabajo para un próximo intento/reinicio.
+La publicación es al menos una vez: un reinicio después del ack puede repetir
+el mismo `eventId`, sin duplicar mensajes ni pendientes de lectura en los
+consumidores idempotentes. Un reintento ya publicado no vuelve a encolarse.
+
+La migración `0002_direct_event_outbox.cql` y la tabla nueva se aplican al arrancar
+en local y producción. No hacen falta variables ni un contenedor adicional. La
+recuperación automática cubre intents creados con esta versión; no reconstruye
+eventos perdidos antes de instalarla. Ediciones, borrados y reacciones conservan
+la política best effort y se reconcilian desde el historial REST al reconectar.
 
 ## Prueba manual con dos usuarios y un tercero
 
@@ -239,7 +258,8 @@ mediante el login habitual y usar Postman/Insomnia contra Gateway, con Bearer to
 10. Sin token, token vencido o refresh token: 401.
 11. Notifications enlaza una cola propia al exchange `discordia.messaging` con
     binding `dm.created`. Un envío nuevo publica el JSON anterior sin texto;
-    reintentar, editar, borrar y reaccionar no publica en esa cola.
+    editar, borrar y reaccionar no crea otro `dm.created`. Un reintento de entrega
+    conserva el mismo `eventId` y no debe incrementar dos veces los no leídos.
 12. B hace `PUT /direct-messages/blocks/<id de A>` con su token. A intenta enviar
     a B y B intenta enviar a A por ambas rutas: 403 y ningún mensaje/evento nuevo.
     GET de B devuelve `blocked: true, canSend: false`; GET de A devuelve
