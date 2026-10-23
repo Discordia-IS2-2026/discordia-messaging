@@ -16,6 +16,9 @@ CREATE TABLE IF NOT EXISTS messages_by_channel (
     message_id   timeuuid,     -- ordena cronológicamente y es único
     author_id    uuid,
     content      text,
+    mentions     set<uuid>,    -- ids de usuarios mencionados, validados server-side
+    mentioned_roles set<uuid>, -- ids de roles mencionados (CA2), validados server-side
+    mentions_everyone boolean,  -- @everyone validado server-side (CA3)
     edited       boolean,
     deleted      boolean,
     PRIMARY KEY ((channel_id, bucket), message_id)
@@ -50,15 +53,106 @@ CREATE TABLE IF NOT EXISTS idempotency_store (
     PRIMARY KEY (operation_key)
 ) WITH default_time_to_live = 86400;  -- 24 hs de retención
 
--- Marca canales borrados (evento channel.deleted). No itera particiones
--- físicamente — usa la alternativa de "marca el canal como eliminado" que
--- el ADR-0002 ("Borrado de canal/servidor") deja abierta. El historial
--- existente en messages_by_channel queda intacto; lo que cambia es que
--- los 3 endpoints de mensajes y la conexión WS rechazan channelIds marcados
--- acá. Sin TTL: a diferencia de idempotency_store, esto debe persistir
--- indefinidamente (igual que messages_by_channel).
+-- Lápida de canales borrados (evento channel.deleted). Se escribe ANTES de
+-- purgar los mensajes del canal (src/data/purge.ts): desde ese momento los
+-- endpoints de mensajes y la conexión WS rechazan el channelId, así ningún
+-- request nuevo escribe durante ni después de la purga. No guarda contenido.
+-- Sin TTL: tiene que persistir para que un request tardío no reviva el canal.
 CREATE TABLE IF NOT EXISTS deleted_channels (
     channel_id   uuid,
     deleted_at   timestamp,
     PRIMARY KEY (channel_id)
+);
+
+-- Private conversations and messages have separate tables from server channels.
+-- Pair identity is a deterministic UUID v5; participants never change.
+CREATE TABLE IF NOT EXISTS direct_conversations (
+    conversation_id uuid PRIMARY KEY,
+    first_user_id uuid,
+    second_user_id uuid,
+    created_at timestamp
+);
+
+-- Stable UUID order supports keyset pagination without ALLOW FILTERING.
+CREATE TABLE IF NOT EXISTS direct_conversations_by_user (
+    user_id uuid,
+    conversation_id uuid,
+    first_user_id uuid,
+    second_user_id uuid,
+    created_at timestamp,
+    PRIMARY KEY ((user_id), conversation_id)
+);
+
+CREATE TABLE IF NOT EXISTS direct_messages (
+    conversation_id uuid,
+    bucket int,
+    message_id timeuuid,
+    author_id uuid,
+    content text,
+    edited boolean,
+    deleted boolean,
+    PRIMARY KEY ((conversation_id, bucket), message_id)
+) WITH CLUSTERING ORDER BY (message_id DESC);
+
+-- No TTL: a retry remains idempotent even after 24 hours. The saved message ID
+-- and content also allow recovery after a partial failure between tables.
+CREATE TABLE IF NOT EXISTS direct_send_keys (
+    author_id uuid,
+    conversation_id uuid,
+    client_msg_id text,
+    message_id timeuuid,
+    content text,
+    persisted boolean,
+    event_published boolean,
+    PRIMARY KEY ((author_id, conversation_id), client_msg_id)
+);
+
+-- Write-ahead DM delivery intents. References only: content stays in send keys
+-- and messages. Pending rows have no TTL; only a confirmed publication removes
+-- them. Fixed shards and keyset pages avoid a full-table scan on every retry.
+CREATE TABLE IF NOT EXISTS direct_event_outbox (
+    shard int,
+    message_id timeuuid,
+    conversation_id uuid,
+    author_id uuid,
+    recipient_id uuid,
+    client_msg_id text,
+    PRIMARY KEY ((shard), message_id)
+) WITH CLUSTERING ORDER BY (message_id ASC);
+
+CREATE TABLE IF NOT EXISTS direct_reactions (
+    message_id timeuuid,
+    emoji text,
+    user_id uuid,
+    PRIMARY KEY ((message_id), emoji, user_id)
+);
+
+-- A block is owned by its recipient. No TTL: it remains until explicitly removed.
+CREATE TABLE IF NOT EXISTS direct_blocks (
+    blocker_id uuid,
+    blocked_id uuid,
+    PRIMARY KEY ((blocker_id), blocked_id)
+);
+
+-- Search is partitioned by channel, calendar month and literal n-gram/author.
+-- No content is returned from this index: validate candidates against live messages.
+CREATE TABLE IF NOT EXISTS message_search_buckets (
+    channel_id uuid,
+    bucket int,
+    PRIMARY KEY ((channel_id), bucket)
+) WITH CLUSTERING ORDER BY (bucket DESC);
+
+CREATE TABLE IF NOT EXISTS message_search_postings (
+    channel_id uuid,
+    bucket int,
+    search_key text,
+    created_at timestamp,
+    message_id text,
+    PRIMARY KEY ((channel_id, bucket, search_key), created_at, message_id)
+) WITH CLUSTERING ORDER BY (created_at DESC, message_id DESC);
+
+-- Successful historical backfills survive container recreation and restarts.
+CREATE TABLE IF NOT EXISTS message_search_jobs (
+    job text PRIMARY KEY,
+    completed_at timestamp
 );

@@ -1,6 +1,8 @@
 import { types } from 'cassandra-driver';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+vi.mock('./search-index.js', () => ({ indexSearchDocument: vi.fn().mockResolvedValue(undefined) }));
+
 const state = vi.hoisted(() => ({
   idempotencyApplied: true as boolean,
   storedContextRaw: undefined as string | undefined,
@@ -51,6 +53,7 @@ import {
   editMessage,
   sendMessage,
 } from './messages.js';
+import { indexSearchDocument } from './search-index.js';
 
 const CHANNEL = '11111111-2222-3333-4444-555555555555';
 const AUTHOR = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
@@ -76,6 +79,8 @@ describe('sendMessage', () => {
       authorId: AUTHOR,
       content: 'hola',
       clientMsgId: 'client-1',
+      mentions: [OTHER_AUTHOR],
+      mentionsEveryone: true,
     });
 
     expect(result.wasReplayed).toBe(false);
@@ -83,6 +88,8 @@ describe('sendMessage', () => {
       channelId: CHANNEL,
       authorId: AUTHOR,
       content: 'hola',
+      mentions: [OTHER_AUTHOR],
+      mentionsEveryone: true,
       edited: false,
       deleted: false,
       reactionsCount: 0,
@@ -91,7 +98,10 @@ describe('sendMessage', () => {
     expect(result.message.createdAt).toMatch(/\.\d{3}Z$/);
     expect(state.executed.some((cql) => cql.includes('idempotency_store'))).toBe(true);
     expect(state.executed.some((cql) => cql.includes('messages_by_channel'))).toBe(true);
+    expect(state.executed.some((cql) => cql.includes('mentions_everyone'))).toBe(true);
     expect(state.executed.some((cql) => cql.includes('messages_by_id'))).toBe(true);
+    expect(indexSearchDocument).toHaveBeenLastCalledWith({ channelId: CHANNEL,
+      messageId: result.message.messageId, authorId: AUTHOR, content: 'hola' });
   });
 
   it('reproduce (wasReplayed=true) cuando el clientMsgId ya fue procesado', async () => {
@@ -107,6 +117,8 @@ describe('sendMessage', () => {
     state.byChannelRow = {
       author_id: uuidRow(AUTHOR),
       content: 'previo',
+      mentions: [uuidRow(OTHER_AUTHOR)],
+      mentions_everyone: true,
       edited: true,
       deleted: false,
     };
@@ -116,13 +128,18 @@ describe('sendMessage', () => {
       authorId: AUTHOR,
       content: 'ignored',
       clientMsgId: 'client-1',
+      mentions: [],
     });
 
     expect(result.wasReplayed).toBe(true);
+    expect(indexSearchDocument).toHaveBeenLastCalledWith({ channelId: CHANNEL,
+      messageId: MESSAGE_ID.toString(), authorId: AUTHOR, content: 'previo', deleted: false });
     expect(result.message).toMatchObject({
       messageId: MESSAGE_ID.toString(),
       channelId: CHANNEL,
       content: 'previo',
+      mentions: [OTHER_AUTHOR],
+      mentionsEveryone: true,
       edited: true,
       deleted: false,
       clientMsgId: 'client-1',
@@ -142,6 +159,7 @@ describe('sendMessage', () => {
     state.byChannelRow = {
       author_id: uuidRow(AUTHOR),
       content: 'contenido real que no debería salir',
+      mentions: [uuidRow(OTHER_AUTHOR)],
       edited: true,
       deleted: true,
     };
@@ -151,11 +169,13 @@ describe('sendMessage', () => {
       authorId: AUTHOR,
       content: 'ignored',
       clientMsgId: 'client-1',
+      mentions: [],
     });
 
     expect(result.wasReplayed).toBe(true);
     expect(result.message).toMatchObject({
       content: '',
+      mentions: [],
       reactionsCount: 0,
       deleted: true,
     });
@@ -171,6 +191,7 @@ describe('sendMessage', () => {
         authorId: AUTHOR,
         content: 'hola',
         clientMsgId: 'client-x',
+        mentions: [],
       }),
     ).rejects.toThrow('has no context');
   });
@@ -212,7 +233,11 @@ describe('editMessage', () => {
       bucket: 202609,
       author_id: uuidRow(AUTHOR),
     };
-    state.currentRow = { deleted: false };
+    state.currentRow = {
+      deleted: false,
+      mentions: [uuidRow(OTHER_AUTHOR)],
+      mentions_everyone: true,
+    };
     state.countRow = { count: types.Long.fromNumber(5) };
 
     const result = await editMessage({
@@ -226,11 +251,24 @@ describe('editMessage', () => {
       channelId: CHANNEL,
       authorId: AUTHOR,
       content: 'nuevo texto',
+      mentions: [OTHER_AUTHOR],
+      mentionsEveryone: true,
       edited: true,
       deleted: false,
       reactionsCount: 5,
     });
     expect(state.executed.some((cql) => cql.includes('UPDATE') && cql.includes('content'))).toBe(true);
+    expect(indexSearchDocument).toHaveBeenLastCalledWith({ channelId: CHANNEL,
+      messageId: MESSAGE_ID.toString(), authorId: AUTHOR, content: 'nuevo texto', deleted: false });
+  });
+
+  it('does not commit an edit when its new search postings cannot be persisted', async () => {
+    state.indexRow = { channel_id: uuidRow(CHANNEL), bucket: 202609, author_id: uuidRow(AUTHOR) };
+    state.currentRow = { deleted: false };
+    vi.mocked(indexSearchDocument).mockRejectedValueOnce(new Error('index unavailable'));
+    await expect(editMessage({ messageId: MESSAGE_ID.toString(), authorId: AUTHOR, newContent: 'nuevo' }))
+      .rejects.toThrow('index unavailable');
+    expect(state.executed.some((cql) => cql.includes('UPDATE') && cql.includes('content'))).toBe(false);
   });
 
   it('redacta la respuesta si el mensaje ya estaba deleted=true (permite editar igual)', async () => {
@@ -239,7 +277,7 @@ describe('editMessage', () => {
       bucket: 202609,
       author_id: uuidRow(AUTHOR),
     };
-    state.currentRow = { deleted: true };
+    state.currentRow = { deleted: true, mentions: [uuidRow(OTHER_AUTHOR)] };
     state.countRow = { count: types.Long.fromNumber(3) };
 
     const result = await editMessage({
@@ -250,6 +288,7 @@ describe('editMessage', () => {
 
     expect(result).toMatchObject({
       content: '',
+      mentions: [],
       reactionsCount: 0,
       deleted: true,
       edited: true,

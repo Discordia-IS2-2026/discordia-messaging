@@ -2,12 +2,14 @@ import express from 'express';
 import type { Express, NextFunction, Request, Response } from 'express';
 
 import { isChannelDeleted } from '../data/channels.js';
-import {
-  addReaction,
-  getReactions,
-  removeReaction,
-} from '../data/reactions.js';
+import { purgeMessage } from '../data/purge.js';
+import { addReaction, getReactions, removeReaction } from '../data/reactions.js';
 import { InvalidCursorError, getMessages, type HistoryDirection } from '../data/history.js';
+import {
+  extractMentionedRoleIds,
+  extractMentionedUserIds,
+  extractMentionsEveryone,
+} from '../data/mentions.js';
 import {
   bucketForMessageId,
   createdAtForMessageId,
@@ -16,7 +18,8 @@ import {
   ForbiddenMessageActionError,
   sendMessage,
 } from '../data/messages.js';
-import { requireMembership } from '../infra/membership.js';
+import { checkChannelMembership, requireMembership } from '../infra/membership.js';
+import { resolveMentions } from '../infra/mentions.js';
 import { publishEvent } from '../infra/rabbitmq.js';
 import type {
   MessageCreatedEventPayload,
@@ -26,6 +29,8 @@ import type {
 } from '../infra/rabbitmq.js';
 import { loggerFor } from '../logging/logger.js';
 import { UUID_RE } from '../validation.js';
+import { createDirectRouter } from './direct.js';
+import { createSearchRouter } from './search.js';
 
 const logger = loggerFor('http');
 
@@ -48,6 +53,28 @@ const extractAuthorId = (req: Request): string | undefined => {
   return typeof header === 'string' && header.length > 0 ? header : undefined;
 };
 
+/**
+ * serverId del chequeo de membresía, para los eventos de mensajes. Si servers
+ * no lo devolvió (o SKIP_MEMBERSHIP_CHECK), el campo no va en el evento.
+ */
+const serverIdField = (serverId: string | undefined): { serverId?: string } =>
+  serverId ? { serverId } : {};
+
+/**
+ * Chequeo posterior a una escritura. El chequeo de deleted_channels del inicio
+ * del request no alcanza: si el canal se borra entre ese chequeo y la escritura,
+ * el mensaje (o un UPDATE, que en Cassandra crea la fila si no existe) quedaría
+ * después de la purga. Como el consumidor de channel.deleted marca el canal ANTES
+ * de purgar, cualquier escritura queda cubierta: o la purga ya la ve, o este
+ * chequeo ve la marca y la deshace. true = se deshizo y el request responde 404.
+ */
+const discardIfChannelDeleted = async (channelId: string, messageId: string): Promise<boolean> => {
+  if (!(await isChannelDeleted(channelId))) return false;
+  await purgeMessage(channelId, bucketForMessageId(messageId), messageId);
+  logger.info({ channelId, messageId }, 'write raced a channel deletion; message purged');
+  return true;
+};
+
 const isValidContent = (content: unknown): content is string =>
   typeof content === 'string' && content.length >= 1 && content.length <= 2000;
 
@@ -59,7 +86,12 @@ const requestLogger = (req: Request, res: Response, next: NextFunction): void =>
   res.on('finish', () => {
     const durationMs = Number(process.hrtime.bigint() - start) / 1e6;
     logger.info(
-      { method: req.method, path: req.path, statusCode: res.statusCode, durationMs },
+      {
+        method: req.method,
+        path: req.path,
+        statusCode: res.statusCode,
+        durationMs,
+      },
       'request completed',
     );
   });
@@ -75,6 +107,8 @@ export const createApp = (): Express => {
   app.disable('x-powered-by');
   app.use(express.json());
   app.use(requestLogger);
+  app.use(createDirectRouter());
+  app.use(createSearchRouter());
 
   app.post('/channels/:channelId/messages', async (req: Request<ChannelParams>, res: Response) => {
     const { channelId } = req.params;
@@ -88,7 +122,10 @@ export const createApp = (): Express => {
       return;
     }
 
-    const { clientMsgId, content } = req.body as { clientMsgId?: unknown; content?: unknown };
+    const { clientMsgId, content } = req.body as {
+      clientMsgId?: unknown;
+      content?: unknown;
+    };
     if (typeof clientMsgId !== 'string' || clientMsgId.length === 0) {
       sendError(res, 400, 'invalid_client_msg_id', 'clientMsgId is required');
       return;
@@ -105,18 +142,48 @@ export const createApp = (): Express => {
         return;
       }
 
-      const isMember = await requireMembership(authorId, channelId);
-      if (!isMember) {
-        sendError(res, 403, 'forbidden', `user ${authorId} is not a member of channel ${channelId}`);
+      const membership = await checkChannelMembership(authorId, channelId);
+      if (!membership.allowed) {
+        sendError(
+          res,
+          403,
+          'forbidden',
+          `user ${authorId} is not a member of channel ${channelId}`,
+        );
         return;
       }
+
+      // Validación server-side de menciones (CA1 usuarios, CA2 roles, CA3
+      // @everyone): el cliente no decide a quién menciona. Sin serverId (servers
+      // sin actualizar o SKIP_MEMBERSHIP_CHECK) no hay contra qué validar, así
+      // que quedan vacías. resolveMentions es fail-soft: nunca lanza.
+      const userCandidates = extractMentionedUserIds(content, authorId);
+      const roleCandidates = extractMentionedRoleIds(content);
+      const everyoneCandidate = extractMentionsEveryone(content);
+      const resolved =
+        (userCandidates.length > 0 || roleCandidates.length > 0 || everyoneCandidate) &&
+        membership.serverId
+          ? await resolveMentions(membership.serverId, authorId, {
+              userIds: userCandidates,
+              roleIds: roleCandidates,
+              everyone: everyoneCandidate,
+            })
+          : { userIds: [], roleIds: [], everyone: false };
 
       const { message, wasReplayed } = await sendMessage({
         channelId,
         authorId,
         content,
         clientMsgId,
+        mentions: resolved.userIds,
+        mentionedRoles: resolved.roleIds,
+        mentionsEveryone: resolved.everyone,
       });
+
+      if (await discardIfChannelDeleted(channelId, message.messageId)) {
+        sendError(res, 404, 'channel_deleted', 'channel has been deleted');
+        return;
+      }
 
       if (!wasReplayed) {
         try {
@@ -126,10 +193,14 @@ export const createApp = (): Express => {
             messageId: message.messageId,
             authorId: message.authorId,
             content: message.content,
+            mentions: message.mentions,
+            mentionedRoles: message.mentionedRoles ?? [],
+            mentionsEveryone: message.mentionsEveryone ?? false,
             edited: message.edited,
             deleted: message.deleted,
             createdAt: message.createdAt,
             clientMsgId,
+            ...serverIdField(membership.serverId),
           };
           await publishEvent('message.created', payload);
         } catch (publishError) {
@@ -180,15 +251,28 @@ export const createApp = (): Express => {
           return;
         }
 
-        const isMember = await requireMembership(authorId, channelId);
-        if (!isMember) {
-          sendError(res, 403, 'forbidden', `user ${authorId} is not a member of channel ${channelId}`);
+        const membership = await checkChannelMembership(authorId, channelId);
+        if (!membership.allowed) {
+          sendError(
+            res,
+            403,
+            'forbidden',
+            `user ${authorId} is not a member of channel ${channelId}`,
+          );
           return;
         }
 
-        const updated = await editMessage({ messageId, authorId, newContent: content });
+        const updated = await editMessage({
+          messageId,
+          authorId,
+          newContent: content,
+        });
         if (!updated || updated.channelId !== channelId) {
           sendError(res, 404, 'not_found', 'message not found');
+          return;
+        }
+        if (await discardIfChannelDeleted(channelId, messageId)) {
+          sendError(res, 404, 'channel_deleted', 'channel has been deleted');
           return;
         }
 
@@ -202,6 +286,7 @@ export const createApp = (): Express => {
             edited: updated.edited,
             deleted: updated.deleted,
             createdAt: updated.createdAt,
+            ...serverIdField(membership.serverId),
           };
           await publishEvent('message.updated', payload);
         } catch (publishError) {
@@ -244,8 +329,8 @@ export const createApp = (): Express => {
 
       try {
         // El contrato permite "autor o moderador con permiso de gestión de
-        // mensajes validado en discordia-servers", pero requireMembership()
-        // solo devuelve membresía (boolean), sin rol/permiso — no hay
+        // mensajes validado en discordia-servers", pero checkChannelMembership()
+        // solo devuelve membresía (y el serverId), sin rol/permiso — no hay
         // ninguna fuente de esa info en el repo todavía. Limitación conocida:
         // hoy este chequeo solo cubre membresía básica; el override de
         // moderador queda pendiente de que discordia-servers exponga rol.
@@ -255,15 +340,24 @@ export const createApp = (): Express => {
           return;
         }
 
-        const isMember = await requireMembership(authorId, channelId);
-        if (!isMember) {
-          sendError(res, 403, 'forbidden', `user ${authorId} is not a member of channel ${channelId}`);
+        const membership = await checkChannelMembership(authorId, channelId);
+        if (!membership.allowed) {
+          sendError(
+            res,
+            403,
+            'forbidden',
+            `user ${authorId} is not a member of channel ${channelId}`,
+          );
           return;
         }
 
         const result = await deleteMessage({ messageId, authorId });
         if (!result || result.channelId !== channelId) {
           sendError(res, 404, 'not_found', 'message not found');
+          return;
+        }
+        if (await discardIfChannelDeleted(channelId, messageId)) {
+          sendError(res, 404, 'channel_deleted', 'channel has been deleted');
           return;
         }
 
@@ -277,6 +371,7 @@ export const createApp = (): Express => {
             edited: result.edited,
             deleted: true,
             createdAt: createdAtForMessageId(messageId),
+            ...serverIdField(membership.serverId),
           };
           await publishEvent('message.deleted', payload);
         } catch (publishError) {
@@ -342,7 +437,12 @@ export const createApp = (): Express => {
 
         const isMember = await requireMembership(authorId, channelId);
         if (!isMember) {
-          sendError(res, 403, 'forbidden', `user ${authorId} is not a member of channel ${channelId}`);
+          sendError(
+            res,
+            403,
+            'forbidden',
+            `user ${authorId} is not a member of channel ${channelId}`,
+          );
           return;
         }
 
@@ -387,22 +487,44 @@ export const createApp = (): Express => {
 
         const isMember = await requireMembership(userId, channelId);
         if (!isMember) {
-          sendError(res, 403, 'forbidden', `user ${userId} is not a member of channel ${channelId}`);
+          sendError(
+            res,
+            403,
+            'forbidden',
+            `user ${userId} is not a member of channel ${channelId}`,
+          );
           return;
         }
 
-        const result = await addReaction({ channelId, messageId, userId, emoji });
+        const result = await addReaction({
+          channelId,
+          messageId,
+          userId,
+          emoji,
+        });
         if (!result) {
           sendError(res, 404, 'not_found', 'message not found or deleted');
+          return;
+        }
+        if (await discardIfChannelDeleted(channelId, messageId)) {
+          sendError(res, 404, 'channel_deleted', 'channel has been deleted');
           return;
         }
 
         if (result.added) {
           try {
-            const payload: ReactionEventPayload = { channelId, messageId, userId, emoji };
+            const payload: ReactionEventPayload = {
+              channelId,
+              messageId,
+              userId,
+              emoji,
+            };
             await publishEvent('reaction.added', payload);
           } catch (publishError) {
-            logger.error({ err: publishError, channelId, messageId }, 'failed to publish reaction.added');
+            logger.error(
+              { err: publishError, channelId, messageId },
+              'failed to publish reaction.added',
+            );
           }
         }
 
@@ -437,11 +559,21 @@ export const createApp = (): Express => {
 
         const isMember = await requireMembership(userId, channelId);
         if (!isMember) {
-          sendError(res, 403, 'forbidden', `user ${userId} is not a member of channel ${channelId}`);
+          sendError(
+            res,
+            403,
+            'forbidden',
+            `user ${userId} is not a member of channel ${channelId}`,
+          );
           return;
         }
 
-        const result = await removeReaction({ channelId, messageId, userId, emoji });
+        const result = await removeReaction({
+          channelId,
+          messageId,
+          userId,
+          emoji,
+        });
         if (!result) {
           sendError(res, 404, 'not_found', 'message not found or deleted');
           return;
@@ -449,10 +581,18 @@ export const createApp = (): Express => {
 
         if (result.removed) {
           try {
-            const payload: ReactionEventPayload = { channelId, messageId, userId, emoji };
+            const payload: ReactionEventPayload = {
+              channelId,
+              messageId,
+              userId,
+              emoji,
+            };
             await publishEvent('reaction.removed', payload);
           } catch (publishError) {
-            logger.error({ err: publishError, channelId, messageId }, 'failed to publish reaction.removed');
+            logger.error(
+              { err: publishError, channelId, messageId },
+              'failed to publish reaction.removed',
+            );
           }
         }
 
@@ -498,7 +638,10 @@ export const createApp = (): Express => {
           return;
         }
 
-        res.status(200).json({ channelId: reactionSummary.channelId, reactions: reactionSummary.reactions });
+        res.status(200).json({
+          channelId: reactionSummary.channelId,
+          reactions: reactionSummary.reactions,
+        });
       } catch (error) {
         logger.error({ err: error, messageId }, 'getReactions failed');
         sendError(res, 500, 'internal_error', 'unexpected error fetching reactions');

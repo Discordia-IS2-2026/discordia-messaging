@@ -4,7 +4,12 @@ import { config } from '../config/index.js';
 import { getCassandraClient } from '../infra/cassandra.js';
 import { loggerFor } from '../logging/logger.js';
 import { currentBucket } from './bucket.js';
-import { bucketForMessageId, createdAtForMessageId, type Message } from './messages.js';
+import {
+  bucketForMessageId,
+  createdAtForMessageId,
+  toUuidStringArray,
+  type Message,
+} from './messages.js';
 
 const logger = loggerFor('history');
 const KEYSPACE = config.cassandra.keyspace;
@@ -27,8 +32,7 @@ export class InvalidCursorError extends Error {
 }
 
 // Formato de un timeuuid v1 (versión 1, variante IETF) tal como lo genera TimeUuid.
-const TIMEUUID_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-1[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const TIMEUUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-1[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export const decodeMessageCursor = (raw: string): DecodedCursor => {
   // Acepta dos formas: el cursor opaco "bucket:messageId" emitido por
@@ -60,12 +64,15 @@ interface RawMessage {
   messageId: types.Uuid;
   authorId: types.Uuid;
   content: string;
+  mentions: string[];
+  mentionedRoles: string[];
+  mentionsEveryone: boolean;
   edited: boolean;
   deleted: boolean;
 }
 
 const SELECT_MESSAGES_BASE = `
-  SELECT message_id, author_id, content, edited, deleted
+  SELECT message_id, author_id, content, mentions, mentioned_roles, mentions_everyone, edited, deleted
   FROM ${KEYSPACE}.messages_by_channel
   WHERE channel_id = ? AND bucket = ?
 `;
@@ -93,11 +100,16 @@ const fetchBucketPage = async (
   }
   params.push(opts.limit);
 
-  const result = await client.execute(selectMessagesCql(bound), params, { prepare: true });
+  const result = await client.execute(selectMessagesCql(bound), params, {
+    prepare: true,
+  });
   const rows: RawMessage[] = result.rows.map((row) => ({
     messageId: row.get('message_id') as types.Uuid,
     authorId: row.get('author_id') as types.Uuid,
     content: row.get('content') as string,
+    mentions: toUuidStringArray(row.get('mentions')),
+    mentionedRoles: toUuidStringArray(row.get('mentioned_roles')),
+    mentionsEveryone: row.get('mentions_everyone') === true,
     edited: row.get('edited') as boolean,
     deleted: row.get('deleted') as boolean,
   }));
@@ -138,6 +150,9 @@ const toWireMessage = (raw: RawMessage, channelId: string, reactionsCount: numbe
       edited: raw.edited,
       deleted: true,
       content: '',
+      mentions: [],
+      mentionedRoles: [],
+      mentionsEveryone: false,
       createdAt,
       reactionsCount: 0,
     };
@@ -147,6 +162,9 @@ const toWireMessage = (raw: RawMessage, channelId: string, reactionsCount: numbe
     channelId,
     authorId: raw.authorId.toString(),
     content: raw.content,
+    mentions: raw.mentions,
+    mentionedRoles: raw.mentionedRoles,
+    mentionsEveryone: raw.mentionsEveryone,
     edited: raw.edited,
     deleted: false,
     createdAt,
@@ -191,7 +209,10 @@ export const getMessages = async ({
   let remaining = pageSize;
 
   for (let traversed = 0; traversed < MAX_BUCKETS_TRAVERSED && remaining > 0; traversed += 1) {
-    const { rows, pageFull } = await fetchBucketPage(channelId, bucket, { ...bound, limit: remaining });
+    const { rows, pageFull } = await fetchBucketPage(channelId, bucket, {
+      ...bound,
+      limit: remaining,
+    });
     raw.push(...rows);
     remaining -= rows.length;
     if (pageFull) {
@@ -210,7 +231,9 @@ export const getMessages = async ({
 
   // El clustering es DESC; se revierte para entregar la página cronológica ascendente (CA3).
   raw.reverse();
-  const items = raw.map((r) => toWireMessage(r, channelId, counts.get(r.messageId.toString()) ?? 0));
+  const items = raw.map((r) =>
+    toWireMessage(r, channelId, counts.get(r.messageId.toString()) ?? 0),
+  );
 
   if (direction === 'after') {
     return { items, nextCursor: null, prevCursor: null };

@@ -3,7 +3,14 @@ import type { Server as SocketIOServer } from 'socket.io';
 
 import { config } from '../config/index.js';
 import { markChannelDeleted } from '../data/channels.js';
-import { getRabbitMQChannel, parseEventMessage, tryClaimEventId } from '../infra/rabbitmq.js';
+import { purgeChannel } from '../data/purge.js';
+import {
+  addRabbitMQSetup,
+  logConsumerFailure,
+  isEventProcessed,
+  parseEventMessage,
+  tryClaimEventId,
+} from '../infra/rabbitmq.js';
 import { loggerFor } from '../logging/logger.js';
 
 const logger = loggerFor('ws-channel-deleted');
@@ -12,10 +19,39 @@ const QUEUE = 'discordia-messaging.channel-deleted';
 const CHANNEL_DELETED_ROUTING_KEY = 'channel.deleted';
 const SERVER_DELETED_ROUTING_KEY = 'server.deleted';
 
-const handleChannelDeleted = async (io: SocketIOServer, channelId: string): Promise<void> => {
+/** servers manda los datos en payload y una copia en la raíz; se acepta cualquiera. */
+const field = (event: Record<string, unknown>, name: string): unknown => {
+  const payload =
+    typeof event.payload === 'object' && event.payload !== null
+      ? (event.payload as Record<string, unknown>)
+      : {};
+  return payload[name] ?? event[name];
+};
+
+/** channelCreatedAt es opcional (eventos viejos no lo traen); uno inválido se ignora. */
+const parseCreatedAt = (raw: unknown): Date | undefined => {
+  if (typeof raw !== 'string') return undefined;
+  const date = new Date(raw);
+  return Number.isNaN(date.getTime()) ? undefined : date;
+};
+
+/**
+ * Orden deliberado:
+ * 1. marca en deleted_channels: desde acá todo request nuevo da 404 y no escribe;
+ * 2. corta los sockets del canal;
+ * 3. purga física de mensajes, índice y reacciones (CA 1: borrado permanente).
+ * La marca se conserva (es una lápida sin contenido): impide que un request
+ * tardío vuelva a escribir en un canal que ya no existe.
+ */
+const handleChannelDeleted = async (
+  io: SocketIOServer,
+  channelId: string,
+  channelCreatedAt: Date | undefined,
+): Promise<void> => {
   await markChannelDeleted(channelId);
   io.in(channelId).disconnectSockets(true);
-  logger.info({ channelId }, 'channel.deleted: marked deleted and disconnected sockets');
+  const { messages } = await purgeChannel(channelId, channelCreatedAt);
+  logger.info({ channelId, messages }, 'channel.deleted: marked, disconnected and purged');
 };
 
 const handleMessage = async (
@@ -33,8 +69,7 @@ const handleMessage = async (
   const type = msg.fields.routingKey;
 
   try {
-    const isNew = await tryClaimEventId(eventId);
-    if (!isNew) {
+    if (await isEventProcessed(eventId)) {
       logger.info(
         { eventId, type },
         'channel/server.deleted: duplicate eventId, ack without reprocessing',
@@ -44,33 +79,27 @@ const handleMessage = async (
     }
 
     if (type === CHANNEL_DELETED_ROUTING_KEY) {
-      const channelId = typeof event.channelId === 'string' ? event.channelId : undefined;
-      if (!channelId) {
-        logger.error({ eventId, event }, 'channel.deleted: missing channelId, discarding');
+      const channelId = field(event, 'channelId');
+      if (typeof channelId !== 'string') {
+        logger.error({ eventId }, 'channel.deleted: missing channelId, discarding');
         ch.nack(msg, false, false);
         return;
       }
-      await handleChannelDeleted(io, channelId);
+      await handleChannelDeleted(io, channelId, parseCreatedAt(field(event, 'channelCreatedAt')));
+      // El eventId se registra DESPUÉS del efecto: si la purga falla, el reintento
+      // la vuelve a correr en vez de tomarlo como duplicado. Como el efecto es
+      // idempotente, procesarlo dos veces (dos entregas a la vez) no rompe nada.
+      await tryClaimEventId(eventId);
       ch.ack(msg);
       return;
     }
 
     if (type === SERVER_DELETED_ROUTING_KEY) {
-      // BLOQUEANTE — pendiente de revisión conjunta con F antes de mergear.
-      // El contrato no define el shape de server.deleted (sin ejemplo JSON,
-      // confirmado por grep sobre docs/contracts y ADR-0002). Este servicio
-      // no tiene ninguna tabla/relación channelId -> serverId (Cassandra no
-      // guarda ese dato; vive en discordia-servers/PostgreSQL — confirmado
-      // por grep sobre todo el repo). Sin uno de los dos:
-      //   (a) el payload trae una lista de channelIds, o
-      //   (b) un endpoint de discordia-servers para resolver serverId -> channelIds,
-      // este servicio NO PUEDE marcar los canales de un servidor borrado.
-      // Se ackea (no se reencola): no es un fallo transitorio, es un caso no
-      // soportado hoy — reencolar solo generaría ruido sin resolver nada.
-      logger.error(
-        { eventId, event },
-        'server.deleted: evento reconocido pero SIN EFECTO — no se puede resolver channelId(s) desde este servicio (ver TODO/bloqueante en el código)',
-      );
+      // Sin efecto propio a propósito: servers publica un channel.deleted por cada
+      // canal del servidor y ese evento es el que purga (este servicio no conoce la
+      // relación canal → servidor).
+      logger.info({ eventId }, 'server.deleted: covered by the channel.deleted of each channel');
+      await tryClaimEventId(eventId);
       ch.ack(msg);
       return;
     }
@@ -86,13 +115,14 @@ const handleMessage = async (
   }
 };
 
+const onHandlerFailure = logConsumerFailure(QUEUE);
+
 let started = false;
 
 /**
  * Cola propia bindeada a channel.deleted y server.deleted en el exchange de
- * discordia-servers. channel.deleted marca la tabla deleted_channels y
- * desconecta cualquier socket activo del canal. server.deleted queda
- * bloqueado sin efecto — ver comentario en handleMessage.
+ * discordia-servers. channel.deleted marca deleted_channels, desconecta los
+ * sockets del canal y purga sus mensajes.
  */
 export const initChannelDeletedConsumer = async (io: SocketIOServer): Promise<void> => {
   if (started) {
@@ -100,22 +130,23 @@ export const initChannelDeletedConsumer = async (io: SocketIOServer): Promise<vo
   }
   started = true;
 
-  const ch = getRabbitMQChannel();
+  // Se reaplica con un channel nuevo después de cada reconexión a RabbitMQ.
+  await addRabbitMQSetup(async (ch) => {
+    await ch.assertQueue(QUEUE, { durable: true });
+    await ch.bindQueue(QUEUE, config.rabbitmq.serversExchange, CHANNEL_DELETED_ROUTING_KEY);
+    await ch.bindQueue(QUEUE, config.rabbitmq.serversExchange, SERVER_DELETED_ROUTING_KEY);
 
-  await ch.assertQueue(QUEUE, { durable: true });
-  await ch.bindQueue(QUEUE, config.rabbitmq.serversExchange, CHANNEL_DELETED_ROUTING_KEY);
-  await ch.bindQueue(QUEUE, config.rabbitmq.serversExchange, SERVER_DELETED_ROUTING_KEY);
+    await ch.consume(
+      QUEUE,
+      (msg) => {
+        if (!msg) {
+          return;
+        }
+        void handleMessage(io, ch, msg).catch(onHandlerFailure);
+      },
+      { noAck: false },
+    );
 
-  await ch.consume(
-    QUEUE,
-    (msg) => {
-      if (!msg) {
-        return;
-      }
-      void handleMessage(io, ch, msg);
-    },
-    { noAck: false },
-  );
-
-  logger.info({ queue: QUEUE }, 'channel/server-deleted consumer ready');
+    logger.info({ queue: QUEUE }, 'channel/server-deleted consumer ready');
+  });
 };

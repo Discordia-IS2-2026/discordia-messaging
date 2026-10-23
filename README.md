@@ -1,16 +1,30 @@
 # discordia-messaging
 
+La búsqueda por texto y autor de los canales de un servidor está documentada en
+[el contrato de búsqueda](docs/contracts/message-search.contract.md), incluyendo
+la migración y carga del índice del historial existente.
+
+Los endpoints y el tiempo real de mensajes directos están documentados en
+[el contrato y la prueba manual](docs/contracts/direct-messages.contract.md).
+Los nuevos MD guardan publicaciones pendientes en Cassandra y las recuperan
+automáticamente ante fallas de RabbitMQ o reinicios, con confirmación del broker
+e identificadores estables; ver [ADR 0004](docs/adr/ADR-0004-durable-direct-events.md).
+
 ## Base de datos (Cassandra)
 
 El schema (keyspace + tablas) vive en [`db/schema.cql`](db/schema.cql) y sigue
-[ADR-0002](docs/adr/ADR-0002-mensajeria-cassandra.md).
+[ADR-0002](docs/adr/ADR-0002-mensajeria-cassandra.md). Los cambios sobre tablas
+existentes van como migraciones numeradas en [`db/migrations/`](db/migrations/).
 
-Para aplicarlo:
+**El servicio aplica el schema y las migraciones pendientes solo, al arrancar**,
+antes de levantar HTTP, WebSocket y los consumers, y las registra en
+`schema_migrations`. Bases viejas (por ejemplo, sin las columnas de menciones)
+se actualizan solas, sin borrar volúmenes. Reglas y detalles en
+[`db/README.md`](db/README.md): todo cambio a una tabla existente es una
+migración nueva y nunca se edita una migración ya mergeada.
 
-```bash
-docker compose up -d cassandra
-npm run db:migrate
-```
+`npm run db:migrate` (`cqlsh -f /db/schema.cql`) sigue sirviendo para crear las
+tablas a mano en un Cassandra recién levantado, pero no aplica migraciones.
 
 ## Tests
 

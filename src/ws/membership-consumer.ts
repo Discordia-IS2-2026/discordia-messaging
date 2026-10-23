@@ -2,7 +2,7 @@ import type { Channel, ConsumeMessage } from 'amqplib';
 import type { Server as SocketIOServer } from 'socket.io';
 
 import { config } from '../config/index.js';
-import { getRabbitMQChannel, parseEventMessage, tryClaimEventId } from '../infra/rabbitmq.js';
+import { addRabbitMQSetup, logConsumerFailure, parseEventMessage, tryClaimEventId } from '../infra/rabbitmq.js';
 import { loggerFor } from '../logging/logger.js';
 import { userRoom } from './rooms.js';
 
@@ -59,12 +59,15 @@ const handleMembershipRevoked = async (
   }
 };
 
+const onHandlerFailure = logConsumerFailure(QUEUE);
+
 let started = false;
 
 /**
  * Cola propia bindeada a membership.revoked en el exchange de discordia-servers.
- * Requiere que initRabbitMQ() ya haya corrido (asertó ese exchange y comparte
- * el channel) y que exista el Server de socket.io.
+ * Se registra como setup de la conexión, después del que declara ese exchange
+ * (initRabbitMQ()), y se recrea en cada reconexión. Requiere que exista el
+ * Server de socket.io.
  */
 export const initMembershipRevokedConsumer = async (io: SocketIOServer): Promise<void> => {
   if (started) {
@@ -72,21 +75,22 @@ export const initMembershipRevokedConsumer = async (io: SocketIOServer): Promise
   }
   started = true;
 
-  const ch = getRabbitMQChannel();
+  // Se reaplica con un channel nuevo después de cada reconexión a RabbitMQ.
+  await addRabbitMQSetup(async (ch) => {
+    await ch.assertQueue(QUEUE, { durable: true });
+    await ch.bindQueue(QUEUE, config.rabbitmq.serversExchange, ROUTING_KEY);
 
-  await ch.assertQueue(QUEUE, { durable: true });
-  await ch.bindQueue(QUEUE, config.rabbitmq.serversExchange, ROUTING_KEY);
+    await ch.consume(
+      QUEUE,
+      (msg) => {
+        if (!msg) {
+          return;
+        }
+        void handleMembershipRevoked(io, ch, msg).catch(onHandlerFailure);
+      },
+      { noAck: false },
+    );
 
-  await ch.consume(
-    QUEUE,
-    (msg) => {
-      if (!msg) {
-        return;
-      }
-      void handleMembershipRevoked(io, ch, msg);
-    },
-    { noAck: false },
-  );
-
-  logger.info({ queue: QUEUE, routingKey: ROUTING_KEY }, 'membership.revoked consumer ready');
+    logger.info({ queue: QUEUE, routingKey: ROUTING_KEY }, 'membership.revoked consumer ready');
+  });
 };
