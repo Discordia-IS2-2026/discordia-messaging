@@ -143,12 +143,16 @@ export const createApp = (): Express => {
       }
 
       const membership = await checkChannelMembership(authorId, channelId);
-      if (!membership.allowed) {
+      if (
+        !membership.allowed ||
+        !membership.permissions?.includes('VIEW_CHANNEL') ||
+        !membership.permissions?.includes('SEND_MESSAGES')
+      ) {
         sendError(
           res,
           403,
           'forbidden',
-          `user ${authorId} is not a member of channel ${channelId}`,
+          'VIEW_CHANNEL and SEND_MESSAGES are required to send channel messages',
         );
         return;
       }

@@ -1,5 +1,6 @@
 import request from 'supertest';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { config } from '../config/index.js';
 
 import { ForbiddenMessageActionError } from '../data/messages.js';
 import { InvalidCursorError } from '../data/history.js';
@@ -92,6 +93,93 @@ const publishedPayload = (): Record<string, unknown> => {
 const AUTHOR = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
 
 const app = createApp();
+
+describe('channel authorization through the real Servers adapter', () => {
+  const originalUrl = config.serversServiceUrl;
+  const originalSkip = config.skipMembershipCheck;
+  const fetchMock = vi.fn<typeof fetch>();
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    config.serversServiceUrl = 'http://servers:4020';
+    config.skipMembershipCheck = false;
+    fetchMock.mockReset();
+    vi.stubGlobal('fetch', fetchMock);
+    const actual = await vi.importActual<typeof MembershipModule>('../infra/membership.js');
+    mocks.checkChannelMembership.mockImplementation(actual.checkChannelMembership);
+    mocks.requireMembership.mockImplementation(actual.requireMembership);
+    mocks.isChannelDeleted.mockResolvedValue(false);
+    mocks.sendMessage.mockResolvedValue({ message: createdMessage, wasReplayed: false });
+    mocks.getMessages.mockResolvedValue({ items: [], nextCursor: null, prevCursor: null });
+  });
+
+  afterEach(() => {
+    config.serversServiceUrl = originalUrl;
+    config.skipMembershipCheck = originalSkip;
+    vi.unstubAllGlobals();
+    mocks.checkChannelMembership.mockReset();
+    mocks.requireMembership.mockReset();
+  });
+
+  const reply = (body: unknown) => {
+    fetchMock.mockResolvedValue({ status: 200, json: async () => body } as Response);
+  };
+  const post = () => request(app).post(`/channels/${CHANNEL}/messages`)
+    .set('x-user-id', AUTHOR).send({ clientMsgId: 'client-1', content: 'hola' });
+
+  it.each([
+    [true, true], [true, false], [false, true], [false, false],
+  ])('VIEW_CHANNEL=%s SEND_MESSAGES=%s: history and publication', async (view, send) => {
+    reply({ allowed: view, serverId: SERVER_ID, channelType: 'TEXT', permissions: [
+      ...(view ? ['VIEW_CHANNEL'] : []), ...(send ? ['SEND_MESSAGES'] : []),
+    ] });
+    const history = await request(app).get(`/channels/${CHANNEL}/messages`).set('x-user-id', AUTHOR);
+    expect(history.status).toBe(view ? 200 : 403);
+    expect(mocks.getMessages).toHaveBeenCalledTimes(view ? 1 : 0);
+    const result = await post();
+    expect(result.status).toBe(view && send ? 201 : 403);
+    expect(mocks.sendMessage).toHaveBeenCalledTimes(view && send ? 1 : 0);
+    expect(mocks.publishEvent).toHaveBeenCalledTimes(view && send ? 1 : 0);
+    expect(mocks.resolveMentions).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    { allowed: true },
+    { allowed: true, permissions: null },
+    { allowed: true, permissions: 'SEND_MESSAGES' },
+    { allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES', 1] },
+    { allowed: true, permissions: ['SEND_MESSAGES'] },
+    { allowed: true, permissions: ['ADMINISTRATOR'] },
+  ])('does not infer sending authority from malformed/incomplete permissions: %j', async (body) => {
+    reply(body);
+    expect((await post()).status).toBe(403);
+    expect(mocks.sendMessage).not.toHaveBeenCalled();
+    expect(mocks.publishEvent).not.toHaveBeenCalled();
+  });
+
+  it('uses the expanded effective permissions returned for owner/administrator', async () => {
+    reply({ allowed: true, permissions: ['ADMINISTRATOR', 'VIEW_CHANNEL', 'SEND_MESSAGES'] });
+    expect((await post()).status).toBe(201);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['network', 'timeout', '500', 'malformed', '403'])(
+    'fails closed without publication on Servers failure: %s', async (failure) => {
+      if (failure === 'network' || failure === 'timeout') {
+        fetchMock.mockRejectedValue(failure === 'timeout'
+          ? new DOMException('timed out', 'TimeoutError') : new Error('ECONNREFUSED'));
+      } else if (failure === 'malformed') {
+        reply(null);
+      } else {
+        fetchMock.mockResolvedValue({ status: Number(failure) } as Response);
+      }
+      expect((await post()).status).toBe(failure === '403' ? 403 : 500);
+      expect(mocks.sendMessage).not.toHaveBeenCalled();
+      expect(mocks.publishEvent).not.toHaveBeenCalled();
+    },
+  );
+});
 
 describe('GET /channels/:channelId/messages', () => {
   beforeEach(() => {
@@ -236,7 +324,7 @@ describe('POST /channels/:channelId/messages', () => {
     mocks.isChannelDeleted.mockReset();
     mocks.isChannelDeleted.mockResolvedValue(false);
     mocks.checkChannelMembership.mockReset();
-    mocks.checkChannelMembership.mockResolvedValue({ allowed: true });
+    mocks.checkChannelMembership.mockResolvedValue({ allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'] });
     mocks.requireMembership.mockReset();
     mocks.resolveMentions.mockReset();
     mocks.resolveMentions.mockResolvedValue({ userIds: [], roleIds: [], everyone: false });
@@ -273,7 +361,7 @@ describe('POST /channels/:channelId/messages', () => {
 
   it('incluye serverId en message.created cuando check-membership lo devuelve', async () => {
     mocks.checkChannelMembership.mockResolvedValue({
-      allowed: true,
+      allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'],
       serverId: SERVER_ID,
     });
     mocks.sendMessage.mockResolvedValue({
@@ -313,7 +401,7 @@ describe('POST /channels/:channelId/messages', () => {
 
   it('resuelve las menciones de usuario del content contra servers y las publica', async () => {
     mocks.checkChannelMembership.mockResolvedValue({
-      allowed: true,
+      allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'],
       serverId: SERVER_ID,
     });
     mocks.resolveMentions.mockResolvedValue({
@@ -348,7 +436,7 @@ describe('POST /channels/:channelId/messages', () => {
 
   it('resuelve las menciones a roles y publica los miembros expandidos', async () => {
     mocks.checkChannelMembership.mockResolvedValue({
-      allowed: true,
+      allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'],
       serverId: SERVER_ID,
     });
     mocks.resolveMentions.mockResolvedValue({
@@ -390,7 +478,7 @@ describe('POST /channels/:channelId/messages', () => {
 
   it('resuelve usuarios y roles juntos en una sola llamada', async () => {
     mocks.checkChannelMembership.mockResolvedValue({
-      allowed: true,
+      allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'],
       serverId: SERVER_ID,
     });
     mocks.resolveMentions.mockResolvedValue({
@@ -425,7 +513,7 @@ describe('POST /channels/:channelId/messages', () => {
 
   it('descarta las menciones que servers no confirma', async () => {
     mocks.checkChannelMembership.mockResolvedValue({
-      allowed: true,
+      allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'],
       serverId: SERVER_ID,
     });
     mocks.resolveMentions.mockResolvedValue({ userIds: [], roleIds: [], everyone: false });
@@ -457,7 +545,7 @@ describe('POST /channels/:channelId/messages', () => {
   });
 
   it('sin serverId no valida menciones (usuarios ni roles) y las deja vacías', async () => {
-    mocks.checkChannelMembership.mockResolvedValue({ allowed: true });
+    mocks.checkChannelMembership.mockResolvedValue({ allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'] });
     mocks.sendMessage.mockResolvedValue({
       message: createdMessage,
       wasReplayed: false,
@@ -483,7 +571,7 @@ describe('POST /channels/:channelId/messages', () => {
 
   it('no llama a servers sin menciones ni con solo auto-mención', async () => {
     mocks.checkChannelMembership.mockResolvedValue({
-      allowed: true,
+      allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'],
       serverId: SERVER_ID,
     });
     mocks.sendMessage.mockResolvedValue({
@@ -506,7 +594,7 @@ describe('POST /channels/:channelId/messages', () => {
 
   it('resuelve @everyone, persiste el flag y publica todos los miembros (CA3)', async () => {
     mocks.checkChannelMembership.mockResolvedValue({
-      allowed: true,
+      allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'],
       serverId: SERVER_ID,
     });
     mocks.resolveMentions.mockResolvedValue({
@@ -546,7 +634,7 @@ describe('POST /channels/:channelId/messages', () => {
 
   it('deja @everyone como texto si servers no lo acepta', async () => {
     mocks.checkChannelMembership.mockResolvedValue({
-      allowed: true,
+      allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'],
       serverId: SERVER_ID,
     });
     mocks.resolveMentions.mockResolvedValue({
@@ -654,7 +742,7 @@ describe('POST /channels/:channelId/messages', () => {
   });
 
   it('rechaza con 403 si el usuario no es miembro del canal', async () => {
-    mocks.checkChannelMembership.mockResolvedValue({ allowed: false });
+    mocks.checkChannelMembership.mockResolvedValue({ allowed: false, permissions: [] });
 
     const res = await request(app)
       .post(`/channels/${CHANNEL}/messages`)
@@ -686,7 +774,7 @@ describe('PATCH /channels/:channelId/messages/:messageId', () => {
     mocks.isChannelDeleted.mockReset();
     mocks.isChannelDeleted.mockResolvedValue(false);
     mocks.checkChannelMembership.mockReset();
-    mocks.checkChannelMembership.mockResolvedValue({ allowed: true });
+    mocks.checkChannelMembership.mockResolvedValue({ allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'] });
     mocks.requireMembership.mockReset();
   });
 
@@ -723,8 +811,8 @@ describe('PATCH /channels/:channelId/messages/:messageId', () => {
   });
 
   it.each([
-    ['con serverId', { allowed: true, serverId: SERVER_ID }, SERVER_ID],
-    ['sin serverId', { allowed: true }, undefined],
+    ['con serverId', { allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'], serverId: SERVER_ID }, SERVER_ID],
+    ['sin serverId', { allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'] }, undefined],
   ])('message.updated %s según check-membership', async (_name, membership, serverId) => {
     mocks.checkChannelMembership.mockResolvedValue(membership);
     mocks.editMessage.mockResolvedValue({
@@ -814,7 +902,7 @@ describe('PATCH /channels/:channelId/messages/:messageId', () => {
   });
 
   it('rechaza con 403 si el usuario no es miembro del canal', async () => {
-    mocks.checkChannelMembership.mockResolvedValue({ allowed: false });
+    mocks.checkChannelMembership.mockResolvedValue({ allowed: false, permissions: [] });
 
     const res = await request(app)
       .patch(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`)
@@ -860,7 +948,7 @@ describe('DELETE /channels/:channelId/messages/:messageId', () => {
     mocks.isChannelDeleted.mockReset();
     mocks.isChannelDeleted.mockResolvedValue(false);
     mocks.checkChannelMembership.mockReset();
-    mocks.checkChannelMembership.mockResolvedValue({ allowed: true });
+    mocks.checkChannelMembership.mockResolvedValue({ allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'] });
     mocks.requireMembership.mockReset();
   });
 
@@ -889,8 +977,8 @@ describe('DELETE /channels/:channelId/messages/:messageId', () => {
   });
 
   it.each([
-    ['con serverId', { allowed: true, serverId: SERVER_ID }, SERVER_ID],
-    ['sin serverId', { allowed: true }, undefined],
+    ['con serverId', { allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'], serverId: SERVER_ID }, SERVER_ID],
+    ['sin serverId', { allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'] }, undefined],
   ])('message.deleted %s según check-membership', async (_name, membership, serverId) => {
     mocks.checkChannelMembership.mockResolvedValue(membership);
     mocks.deleteMessage.mockResolvedValue({
@@ -963,7 +1051,7 @@ describe('DELETE /channels/:channelId/messages/:messageId', () => {
   });
 
   it('rechaza con 403 si el usuario no es miembro del canal', async () => {
-    mocks.checkChannelMembership.mockResolvedValue({ allowed: false });
+    mocks.checkChannelMembership.mockResolvedValue({ allowed: false, permissions: [] });
 
     const res = await request(app)
       .delete(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`)
@@ -1350,7 +1438,7 @@ describe('escrituras que compiten con el borrado del canal', () => {
     ])
       mock.mockReset();
     mocks.purgeMessage.mockResolvedValue(undefined);
-    mocks.checkChannelMembership.mockResolvedValue({ allowed: true });
+    mocks.checkChannelMembership.mockResolvedValue({ allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'] });
     mocks.requireMembership.mockResolvedValue(true);
     raceAfterFirstCheck();
   });

@@ -13,6 +13,8 @@ export class MembershipCheckError extends Error {
 
 export interface MembershipCheckResult {
   allowed: boolean;
+  /** Permisos efectivos calculados por Servers; nunca inferidos de allowed. */
+  permissions: string[];
   /**
    * Servidor dueño del canal, si discordia-servers lo devuelve como UUID
    * válido. Un servers sin actualizar no lo manda: el chequeo sigue igual.
@@ -38,17 +40,31 @@ const checkMembership = async (userId: string, channelId: string): Promise<Membe
   const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
 
   if (response.status === 403) {
-    return { allowed: false };
+    return { allowed: false, permissions: [] };
   }
   if (response.status !== 200) {
     throw new MembershipCheckError(`unexpected check-membership response: ${response.status}`);
   }
 
-  const body = (await response.json()) as { allowed?: unknown; serverId?: unknown };
+  const body: unknown = await response.json();
+  if (
+    typeof body !== 'object' || body === null || !('allowed' in body) ||
+    typeof body.allowed !== 'boolean'
+  ) {
+    throw new MembershipCheckError('invalid check-membership response');
+  }
   const allowed = body.allowed === true;
-  return typeof body.serverId === 'string' && UUID_RE.test(body.serverId)
-    ? { allowed, serverId: body.serverId }
-    : { allowed };
+  // Un servidor antiguo o un array malformado nunca habilita escrituras.
+  // No replicar aquí el catálogo ni la resolución de permisos de Servers.
+  const permissions =
+    'permissions' in body && Array.isArray(body.permissions) &&
+    body.permissions.every((permission): permission is string =>
+      typeof permission === 'string' && permission.length > 0)
+      ? [...new Set(body.permissions)]
+      : [];
+  return 'serverId' in body && typeof body.serverId === 'string' && UUID_RE.test(body.serverId)
+    ? { allowed, permissions, serverId: body.serverId }
+    : { allowed, permissions };
 };
 
 /**
@@ -65,7 +81,7 @@ export const checkChannelMembership = async (
   channelId: string,
 ): Promise<MembershipCheckResult> => {
   if (config.skipMembershipCheck) {
-    return { allowed: true };
+    return { allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'] };
   }
   if (!config.serversServiceUrl) {
     logger.error(

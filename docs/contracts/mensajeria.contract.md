@@ -192,11 +192,17 @@ Los consumidores son idempotentes: mismos `eventId` → no-op (via `idempotency_
 ## Integración con `check-membership` (ticket transversal D–F)
 
 Al conectar el WebSocket, el server primero valida contra el endpoint de `discordia-servers`:
-`GET /internal/channels/{channelId}/membership?userId={userId}` → `200 { allowed: boolean, serverId?: "uuid" }` / `403`.
+`GET /internal/channels/{channelId}/membership?userId={userId}` → `200 { allowed: boolean, serverId: "uuid", channelType: "TEXT" | "VOICE", permissions: string[] }` / `403`.
 
-- `serverId` es opcional: si viene y es un UUID, los handlers de mensajes (enviar, editar, eliminar) lo agregan a sus eventos. Si falta o es inválido, el chequeo funciona igual que siempre (solo `allowed`).
+- `allowed` representa `VIEW_CHANNEL`: autoriza historial, reconexión y handshake WebSocket, sin exigir `SEND_MESSAGES`.
+- Para crear un mensaje de canal por HTTP se exige `allowed: true` y que los permisos efectivos incluyan **VIEW_CHANNEL y SEND_MESSAGES**. Se consulta una sola vez por envío, antes de persistir o publicar eventos. Messaging no recalcula roles ni agrega bypasses para owner/ADMINISTRATOR: Servers devuelve sus permisos efectivos.
+- Un array `permissions` ausente o malformado se trata como vacío para escritura: nunca se infiere `SEND_MESSAGES` de `allowed`. La lectura conserva la semántica de `allowed`.
+- Servers no disponible, timeout de 5 segundos, respuesta HTTP inesperada o cuerpo inválido: falla cerrado, conservando la respuesta HTTP 500 existente. Una denegación de permisos devuelve 403. No hay persistencia ni publicación en estos casos.
+- `serverId`: si viene y es un UUID, los handlers de mensajes (enviar, editar, eliminar) lo agregan a sus eventos. El adaptador tolera su ausencia en versiones anteriores.
+- Socket.IO solo entrega mensajes; no hay un evento de cliente para crearlos. DM mantiene su autorización separada. No se implementa invalidación nueva de sockets abiertos.
+- `SKIP_MEMBERSHIP_CHECK=true` conserva el bypass explícito de desarrollo (lectura y envío, sin consultar Servers); debe estar desactivado para aplicar permisos reales.
 
-- Esta validación aplica a la conexión (read de canales + envío). La autorización de mensajes con duplicidades (reenvío por reintento) se resuelve por `client_msg_id` en el server, no en el contrato WS.
+- Cada envío HTTP se autoriza nuevamente, incluso si existe un socket conectado. La deduplicación de reenvíos se resuelve por `client_msg_id`, no por el contrato WS.
 - El contrato exacto del endpoint lo pinnea D en `discordia-docs`; acá solo se referencia su uso.
 
 ## Integración con la validación de menciones (CA1 usuarios, CA2 roles)
