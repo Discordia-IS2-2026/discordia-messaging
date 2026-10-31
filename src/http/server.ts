@@ -2,6 +2,7 @@ import express from 'express';
 import type { Express, NextFunction, Request, Response } from 'express';
 
 import { isChannelDeleted } from '../data/channels.js';
+import { recordActivityMessage } from '../data/activity.js';
 import { purgeMessage } from '../data/purge.js';
 import { addReaction, getReactions, removeReaction } from '../data/reactions.js';
 import { InvalidCursorError, getMessages, type HistoryDirection } from '../data/history.js';
@@ -30,6 +31,7 @@ import type {
 import { loggerFor } from '../logging/logger.js';
 import { UUID_RE } from '../validation.js';
 import { createDirectRouter } from './direct.js';
+import { createActivityRouter } from './activity.js';
 import { createSearchRouter } from './search.js';
 
 const logger = loggerFor('http');
@@ -107,6 +109,7 @@ export const createApp = (): Express => {
   app.disable('x-powered-by');
   app.use(express.json());
   app.use(requestLogger);
+  app.use(createActivityRouter());
   app.use(createDirectRouter());
   app.use(createSearchRouter());
 
@@ -187,6 +190,10 @@ export const createApp = (): Express => {
       if (await discardIfChannelDeleted(channelId, message.messageId)) {
         sendError(res, 404, 'channel_deleted', 'channel has been deleted');
         return;
+      }
+
+      if (membership.serverId) {
+        await recordActivityMessage(membership.serverId, message.messageId, message.authorId);
       }
 
       if (!wasReplayed) {

@@ -24,6 +24,15 @@ CREATE TABLE IF NOT EXISTS messages_by_channel (
     PRIMARY KEY ((channel_id, bucket), message_id)
 ) WITH CLUSTERING ORDER BY (message_id DESC);
 
+-- Historial minimo de actividad: no se purga al borrar mensajes o canales.
+CREATE TABLE IF NOT EXISTS activity_messages_by_server (
+    server_id   uuid,
+    bucket      int,
+    message_id  timeuuid,
+    author_id   uuid,
+    PRIMARY KEY ((server_id, bucket), message_id)
+) WITH CLUSTERING ORDER BY (message_id DESC);
+
 -- Índice liviano: resuelve editar/eliminar/reaccionar por message_id sin conocer
 -- el bucket (Cassandra exige la partición completa en UPDATE/DELETE).
 CREATE TABLE IF NOT EXISTS messages_by_id (
