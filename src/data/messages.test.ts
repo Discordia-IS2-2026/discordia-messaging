@@ -51,6 +51,7 @@ import {
   ForbiddenMessageActionError,
   deleteMessage,
   editMessage,
+  getMessageForReport,
   sendMessage,
 } from './messages.js';
 import { indexSearchDocument } from './search-index.js';
@@ -332,5 +333,35 @@ describe('deleteMessage', () => {
 
     expect(result).toEqual({ channelId: CHANNEL, content: 'a borrar', edited: false });
     expect(state.executed.some((cql) => cql.includes('deleted = true'))).toBe(true);
+  });
+});
+
+describe('getMessageForReport', () => {
+  beforeEach(() => {
+    state.indexRow = undefined;
+    state.currentRow = undefined;
+    state.executed = [];
+  });
+
+  it('devuelve null si el mensaje no existe', async () => {
+    await expect(getMessageForReport(MESSAGE_ID.toString())).resolves.toBeNull();
+  });
+
+  it('devuelve canal, autor y contenido vigente', async () => {
+    state.indexRow = { channel_id: uuidRow(CHANNEL), bucket: 202609, author_id: uuidRow(AUTHOR) };
+    state.currentRow = { author_id: uuidRow(AUTHOR), content: 'texto editado', deleted: false };
+    await expect(getMessageForReport(MESSAGE_ID.toString())).resolves.toEqual({
+      messageId: MESSAGE_ID.toString(),
+      channelId: CHANNEL,
+      authorId: AUTHOR,
+      content: 'texto editado',
+      createdAt: '2026-09-01T00:00:00.000Z',
+    });
+  });
+
+  it('trata un mensaje borrado como inexistente', async () => {
+    state.indexRow = { channel_id: uuidRow(CHANNEL), bucket: 202609, author_id: uuidRow(AUTHOR) };
+    state.currentRow = { author_id: uuidRow(AUTHOR), content: 'x', deleted: true };
+    await expect(getMessageForReport(MESSAGE_ID.toString())).resolves.toBeNull();
   });
 });
