@@ -148,6 +148,22 @@ DELETE /channels/{channelId}/messages/{messageId}/reactions/{emoji}
   `GET /messages/{messageId}/reactions`.
 - `403` sin permiso de reaccionar en el canal; `404` si el mensaje o canal no existen.
 
+### Mensaje para un reporte (interno)
+
+```http
+GET /internal/messages/{messageId}
+```
+
+Lo usa discordia-servers al reportar un mensaje; el gateway no expone
+`/internal`. Si `INTERNAL_SERVICE_TOKEN` está definido exige el header
+`x-internal-token` (**401** si falta o no coincide). No chequea membresía:
+quién puede reportar lo decide servers.
+
+- **200** `{ "messageId", "channelId", "authorId", "content", "createdAt" }`
+  con el contenido vigente.
+- **404** si no existe, está borrado (soft delete) o su canal fue borrado.
+- **400** si `messageId` no es un UUID; **500** ante un error de Cassandra.
+
 ## Eventos de RabbitMQ
 
 Exchange `discordia.messaging` (topic), mensajes en JSON con `eventId` para idempotencia en los consumidores.
