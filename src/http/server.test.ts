@@ -5,6 +5,7 @@ import { config } from '../config/index.js';
 import { ForbiddenMessageActionError } from '../data/messages.js';
 import { InvalidCursorError } from '../data/history.js';
 import { MembershipCheckError } from '../infra/membership.js';
+import type * as ActivityModule from '../data/activity.js';
 import type * as ChannelsModule from '../data/channels.js';
 import type * as HistoryModule from '../data/history.js';
 import type * as MembershipModule from '../infra/membership.js';
@@ -19,6 +20,7 @@ const mocks = vi.hoisted(() => ({
   checkChannelMembership: vi.fn(),
   resolveMentions: vi.fn(),
   getMessages: vi.fn(),
+  getMessagesAround: vi.fn(),
   sendMessage: vi.fn(),
   editMessage: vi.fn(),
   deleteMessage: vi.fn(),
@@ -31,7 +33,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('../data/activity.js', async (importOriginal) => ({
-  ...await importOriginal<typeof import('../data/activity.js')>(),
+  ...await importOriginal<typeof ActivityModule>(),
   recordActivityMessage: mocks.recordActivityMessage,
 }));
 
@@ -44,7 +46,7 @@ vi.mock('../data/channels.js', async (importOriginal) => {
 
 vi.mock('../data/history.js', async (importOriginal) => {
   const actual = await importOriginal<typeof HistoryModule>();
-  return { ...actual, getMessages: mocks.getMessages };
+  return { ...actual, getMessages: mocks.getMessages, getMessagesAround: mocks.getMessagesAround };
 });
 
 vi.mock('../infra/membership.js', async (importOriginal) => {
@@ -190,6 +192,7 @@ describe('channel authorization through the real Servers adapter', () => {
 describe('GET /channels/:channelId/messages', () => {
   beforeEach(() => {
     mocks.getMessages.mockReset();
+    mocks.getMessagesAround.mockReset();
     mocks.sendMessage.mockReset();
     mocks.editMessage.mockReset();
     mocks.deleteMessage.mockReset();
@@ -198,6 +201,35 @@ describe('GET /channels/:channelId/messages', () => {
     mocks.isChannelDeleted.mockResolvedValue(false);
     mocks.requireMembership.mockReset();
     mocks.requireMembership.mockResolvedValue(true);
+  });
+
+  it('loads the requested message window only for channel members', async () => {
+    const page = { items: [{ messageId: MESSAGE_ID }], nextCursor: null, prevCursor: null };
+    mocks.getMessagesAround.mockResolvedValue(page);
+    const url = `/channels/${CHANNEL}/messages?around=${MESSAGE_ID}`;
+    expect((await request(app).get(url).set('x-user-id', AUTHOR)).body).toEqual(page);
+    expect(mocks.getMessagesAround).toHaveBeenCalledWith(CHANNEL, MESSAGE_ID);
+    expect(mocks.getMessages).not.toHaveBeenCalled();
+
+    mocks.requireMembership.mockResolvedValue(false);
+    expect((await request(app).get(url).set('x-user-id', AUTHOR)).status).toBe(403);
+    expect(mocks.getMessagesAround).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns 404 when the requested message no longer exists', async () => {
+    mocks.getMessagesAround.mockResolvedValue(null);
+    const response = await request(app)
+      .get(`/channels/${CHANNEL}/messages?around=${MESSAGE_ID}`)
+      .set('x-user-id', AUTHOR);
+    expect(response.status).toBe(404);
+  });
+
+  it('rejects invalid target ids and conflicting history cursors', async () => {
+    const base = `/channels/${CHANNEL}/messages`;
+    expect((await request(app).get(`${base}?around=`).set('x-user-id', AUTHOR)).status).toBe(400);
+    expect((await request(app).get(`${base}?around=${MESSAGE_ID}&cursor=${MESSAGE_ID}`).set('x-user-id', AUTHOR)).status).toBe(400);
+    mocks.getMessagesAround.mockRejectedValue(new InvalidCursorError('invalid cursor'));
+    expect((await request(app).get(`${base}?around=bad`).set('x-user-id', AUTHOR)).status).toBe(400);
   });
 
   it('devuelve 200 con la página del historial', async () => {

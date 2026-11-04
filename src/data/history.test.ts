@@ -23,7 +23,7 @@ vi.mock('../infra/cassandra.js', () => ({
 }));
 
 import { currentBucket } from './bucket.js';
-import { InvalidCursorError, decodeMessageCursor, getMessages } from './history.js';
+import { InvalidCursorError, decodeMessageCursor, getMessages, getMessagesAround } from './history.js';
 
 const CHANNEL = '11111111-2222-3333-4444-555555555555';
 const AUTHOR = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
@@ -222,5 +222,34 @@ describe('getMessages', () => {
   it('sin mensajes: página vacía con cursores null', async () => {
     const page = await getMessages({ channelId: CHANNEL });
     expect(page).toEqual({ items: [], nextCursor: null, prevCursor: null });
+  });
+});
+
+describe('getMessagesAround', () => {
+  beforeEach(() => {
+    state.messageRows = [];
+    state.countRows = [];
+    state.executed = [];
+  });
+
+  it('includes an old target and neighboring messages without loading from the latest page', async () => {
+    const target = uuidOf(50);
+    state.messageRows = [
+      [messageRow({ message_id: target, content: 'target' })],
+      Array.from({ length: 25 }, (_, i) => messageRow({ message_id: uuidOf(25 - i) })),
+      Array.from({ length: 25 }, (_, i) => messageRow({ message_id: uuidOf(75 - i) })),
+    ];
+    const page = await getMessagesAround(CHANNEL, target.toString());
+    if (!page) throw new Error('target message missing');
+    expect(page.items).toHaveLength(51);
+    expect(page.items[25]!.messageId).toBe(target.toString());
+    expect(page.nextCursor).toBe(page.items[0]!.messageId);
+    expect(state.executed.filter(({ cql }) => cql.includes('messages_by_channel'))[0]!.cql)
+      .toContain('message_id = ?');
+  });
+
+  it('does not fabricate a message that was removed after search', async () => {
+    state.messageRows = [[], [], []];
+    expect(await getMessagesAround(CHANNEL, uuidOf(50).toString())).toBeNull();
   });
 });
