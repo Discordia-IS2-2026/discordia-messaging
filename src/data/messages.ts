@@ -414,3 +414,47 @@ export const deleteMessage = async ({
 
   return { channelId, content, edited };
 };
+
+/** Lo que discordia-servers guarda de un mensaje reportado (GET /internal/messages/:id). */
+export interface MessageForReport {
+  messageId: string;
+  channelId: string;
+  authorId: string;
+  content: string;
+  createdAt: string;
+}
+
+/**
+ * Busca un mensaje de canal por id, sin chequear membresía: es para el endpoint
+ * interno que usa servers, que decide quién puede reportar. null si no existe
+ * o está borrado (soft delete): un mensaje borrado no se puede reportar.
+ */
+export const getMessageForReport = async (messageId: string): Promise<MessageForReport | null> => {
+  const client = getCassandraClient();
+
+  const indexRow = (
+    await client.execute(SELECT_MESSAGE_INDEX_CQL, [messageId], { prepare: true })
+  ).first();
+  if (!indexRow) {
+    return null;
+  }
+
+  const channelId = (indexRow.get('channel_id') as types.Uuid).toString();
+  const bucket = indexRow.get('bucket') as number;
+  const row = (
+    await client.execute(SELECT_MESSAGE_BY_CHANNEL_CQL, [channelId, bucket, messageId], {
+      prepare: true,
+    })
+  ).first();
+  if (!row || row.get('deleted') === true) {
+    return null;
+  }
+
+  return {
+    messageId,
+    channelId,
+    authorId: (row.get('author_id') as types.Uuid).toString(),
+    content: row.get('content') as string,
+    createdAt: createdAtForMessageId(messageId),
+  };
+};

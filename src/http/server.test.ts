@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
   sendMessage: vi.fn(),
   editMessage: vi.fn(),
   deleteMessage: vi.fn(),
+  getMessageForReport: vi.fn(),
   addReaction: vi.fn(),
   getReactions: vi.fn(),
   removeReaction: vi.fn(),
@@ -67,6 +68,7 @@ vi.mock('../data/messages.js', async (importOriginal) => {
     sendMessage: mocks.sendMessage,
     editMessage: mocks.editMessage,
     deleteMessage: mocks.deleteMessage,
+    getMessageForReport: mocks.getMessageForReport,
   };
 });
 
@@ -1508,5 +1510,62 @@ describe('escrituras que compiten con el borrado del canal', () => {
       .send({ clientMsgId: 'client-1', content: 'hola' });
     expect(res.status).toBe(201);
     expect(mocks.purgeMessage).not.toHaveBeenCalled();
+  });
+});
+
+describe('GET /internal/messages/:messageId', () => {
+  const message = {
+    messageId: MESSAGE_ID,
+    channelId: CHANNEL,
+    authorId: AUTHOR,
+    content: 'hola',
+    createdAt: '2026-09-01T00:00:00.000Z',
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    delete process.env.INTERNAL_SERVICE_TOKEN;
+    mocks.isChannelDeleted.mockResolvedValue(false);
+    mocks.getMessageForReport.mockResolvedValue(message);
+  });
+
+  afterEach(() => {
+    delete process.env.INTERNAL_SERVICE_TOKEN;
+  });
+
+  it('devuelve el mensaje sin chequear membresía (lo decide servers)', async () => {
+    const res = await request(app).get(`/internal/messages/${MESSAGE_ID}`);
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual(message);
+    expect(mocks.getMessageForReport).toHaveBeenCalledWith(MESSAGE_ID);
+    expect(mocks.requireMembership).not.toHaveBeenCalled();
+  });
+
+  it('responde 404 si no existe, está borrado o su canal fue borrado', async () => {
+    mocks.getMessageForReport.mockResolvedValueOnce(null);
+    expect((await request(app).get(`/internal/messages/${MESSAGE_ID}`)).status).toBe(404);
+
+    mocks.isChannelDeleted.mockResolvedValueOnce(true);
+    expect((await request(app).get(`/internal/messages/${MESSAGE_ID}`)).status).toBe(404);
+  });
+
+  it('rechaza un messageId que no es uuid', async () => {
+    const res = await request(app).get('/internal/messages/nope');
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe('invalid_message_id');
+  });
+
+  it('exige x-internal-token cuando INTERNAL_SERVICE_TOKEN está definido', async () => {
+    process.env.INTERNAL_SERVICE_TOKEN = 'secreto';
+    expect((await request(app).get(`/internal/messages/${MESSAGE_ID}`)).status).toBe(401);
+    const res = await request(app)
+      .get(`/internal/messages/${MESSAGE_ID}`)
+      .set('x-internal-token', 'secreto');
+    expect(res.status).toBe(200);
+  });
+
+  it('responde 500 ante un error de Cassandra', async () => {
+    mocks.getMessageForReport.mockRejectedValueOnce(new Error('cassandra down'));
+    expect((await request(app).get(`/internal/messages/${MESSAGE_ID}`)).status).toBe(500);
   });
 });

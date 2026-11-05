@@ -17,6 +17,7 @@ import {
   deleteMessage,
   editMessage,
   ForbiddenMessageActionError,
+  getMessageForReport,
   sendMessage,
 } from '../data/messages.js';
 import { checkChannelMembership, requireMembership } from '../infra/membership.js';
@@ -656,6 +657,36 @@ export const createApp = (): Express => {
       } catch (error) {
         logger.error({ err: error, messageId }, 'getReactions failed');
         sendError(res, 500, 'internal_error', 'unexpected error fetching reactions');
+      }
+    },
+  );
+
+  // Interno (servers, al reportar un mensaje): el gateway no expone /internal. Si
+  // INTERNAL_SERVICE_TOKEN está definido exige x-internal-token, igual que servers.
+  app.get(
+    '/internal/messages/:messageId',
+    async (req: Request<{ messageId: string }>, res: Response) => {
+      const internalToken = process.env.INTERNAL_SERVICE_TOKEN;
+      if (internalToken && req.header('x-internal-token') !== internalToken) {
+        sendError(res, 401, 'unauthorized', 'a valid x-internal-token is required');
+        return;
+      }
+      const { messageId } = req.params;
+      if (!UUID_RE.test(messageId)) {
+        sendError(res, 400, 'invalid_message_id', 'messageId must be a uuid');
+        return;
+      }
+
+      try {
+        const message = await getMessageForReport(messageId);
+        if (!message || (await isChannelDeleted(message.channelId))) {
+          sendError(res, 404, 'not_found', 'message not found or deleted');
+          return;
+        }
+        res.status(200).json(message);
+      } catch (error) {
+        logger.error({ err: error, messageId }, 'getMessageForReport failed');
+        sendError(res, 500, 'internal_error', 'unexpected error fetching message');
       }
     },
   );
