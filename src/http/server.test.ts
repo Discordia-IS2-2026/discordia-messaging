@@ -5,6 +5,7 @@ import { config } from '../config/index.js';
 import { ForbiddenMessageActionError } from '../data/messages.js';
 import { InvalidCursorError } from '../data/history.js';
 import { MembershipCheckError } from '../infra/membership.js';
+import type * as ActivityModule from '../data/activity.js';
 import type * as ChannelsModule from '../data/channels.js';
 import type * as HistoryModule from '../data/history.js';
 import type * as MembershipModule from '../infra/membership.js';
@@ -32,7 +33,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('../data/activity.js', async (importOriginal) => ({
-  ...await importOriginal<typeof import('../data/activity.js')>(),
+  ...await importOriginal<typeof ActivityModule>(),
   recordActivityMessage: mocks.recordActivityMessage,
 }));
 
