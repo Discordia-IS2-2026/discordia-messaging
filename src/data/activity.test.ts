@@ -31,6 +31,7 @@ it('scans each overlapping month and deduplicates active authors', async () => {
     [ids[202609].toString()]: '2026-09-30',
     [ids[202610].toString()]: '2026-10-01',
   });
+  expect(result.activeUserIdsByDate).toEqual({ '2026-09-30': [authorId], '2026-10-01': [authorId] });
   expect(mocks.execute.mock.calls.map((call) => call[1][1])).toEqual([202609, 202610, 202609, 202610]);
 });
 

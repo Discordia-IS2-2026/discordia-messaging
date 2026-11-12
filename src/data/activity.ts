@@ -16,6 +16,7 @@ export interface ActivityMessagesResult {
   messageIds: string[];
   activeUserIds: string[];
   messageDates: Record<string, string>;
+  activeUserIdsByDate: Record<string, string[]>;
 }
 
 /** Idempotent write; intentionally independent of channel/message purges. */
@@ -41,6 +42,7 @@ export async function getActivityMessages({
   const activeUsers = new Set<string>();
   const seenMessageIds = new Set<string>();
   const messageDates: Record<string, string> = {};
+  const dailyActiveUsers = new Map<string, Set<string>>();
   const cql = `SELECT message_id, author_id FROM ${config.cassandra.keyspace}.messages_by_channel
     WHERE channel_id = ? AND bucket = ? AND message_id >= ? AND message_id < ?`;
 
@@ -51,6 +53,9 @@ export async function getActivityMessages({
       if (!id || !authorId || seenMessageIds.has(id.toString())) continue;
       seenMessageIds.add(id.toString());
       messageDates[id.toString()] = id.getDate().toISOString().slice(0, 10);
+      const date = messageDates[id.toString()]!;
+      if (!dailyActiveUsers.has(date)) dailyActiveUsers.set(date, new Set());
+      dailyActiveUsers.get(date)!.add(authorId.toString());
       activeUsers.add(authorId.toString());
     }
   };
@@ -104,5 +109,6 @@ export async function getActivityMessages({
     messageIds: [...seenMessageIds],
     activeUserIds: [...activeUsers].sort(),
     messageDates,
+    activeUserIdsByDate: Object.fromEntries([...dailyActiveUsers].map(([date, users]) => [date, [...users].sort()])),
   };
 }
