@@ -25,8 +25,13 @@ it('scans each overlapping month and deduplicates active authors', async () => {
     from: new Date('2026-09-30T23:00:00.000Z'),
     to: new Date('2026-10-01T01:00:00.000Z'),
   });
-  expect(result).toEqual({ messagesSent: 2, messageIds: expect.arrayContaining(Object.values(ids).map((id) => id.toString())), activeUserIds: [authorId] });
+  expect(result).toMatchObject({ messagesSent: 2, messageIds: expect.arrayContaining(Object.values(ids).map((id) => id.toString())), activeUserIds: [authorId] });
   expect(mocks.execute).toHaveBeenCalledTimes(4);
+  expect(result.messageDates).toEqual({
+    [ids[202609].toString()]: '2026-09-30',
+    [ids[202610].toString()]: '2026-10-01',
+  });
+  expect(result.activeUserIdsByDate).toEqual({ '2026-09-30': [authorId], '2026-10-01': [authorId] });
   expect(mocks.execute.mock.calls.map((call) => call[1][1])).toEqual([202609, 202610, 202609, 202610]);
 });
 
@@ -39,7 +44,7 @@ it('counts archived messages even after the channel is removed', async () => {
     includeArchive: true,
     from: new Date('2026-10-23T00:00:00Z'), to: new Date('2026-10-30T00:00:00Z'),
   });
-  expect(result).toEqual({ messagesSent: 1, messageIds: [id.toString()], activeUserIds: ['author'] });
+  expect(result).toMatchObject({ messagesSent: 1, messageIds: [id.toString()], activeUserIds: ['author'] });
   expect(mocks.execute).toHaveBeenCalledTimes(1);
 });
 
