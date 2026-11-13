@@ -2,9 +2,10 @@ import express from 'express';
 import type { Express, NextFunction, Request, Response } from 'express';
 
 import { isChannelDeleted } from '../data/channels.js';
+import { recordActivityMessage } from '../data/activity.js';
 import { purgeMessage } from '../data/purge.js';
 import { addReaction, getReactions, removeReaction } from '../data/reactions.js';
-import { InvalidCursorError, getMessages, type HistoryDirection } from '../data/history.js';
+import { InvalidCursorError, getMessages, getMessagesAround, type HistoryDirection } from '../data/history.js';
 import {
   extractMentionedRoleIds,
   extractMentionedUserIds,
@@ -16,6 +17,7 @@ import {
   deleteMessage,
   editMessage,
   ForbiddenMessageActionError,
+  getMessageForReport,
   sendMessage,
 } from '../data/messages.js';
 import { checkChannelMembership, requireMembership } from '../infra/membership.js';
@@ -30,6 +32,7 @@ import type {
 import { loggerFor } from '../logging/logger.js';
 import { UUID_RE } from '../validation.js';
 import { createDirectRouter } from './direct.js';
+import { createActivityRouter } from './activity.js';
 import { createSearchRouter } from './search.js';
 
 const logger = loggerFor('http');
@@ -107,6 +110,7 @@ export const createApp = (): Express => {
   app.disable('x-powered-by');
   app.use(express.json());
   app.use(requestLogger);
+  app.use(createActivityRouter());
   app.use(createDirectRouter());
   app.use(createSearchRouter());
 
@@ -187,6 +191,10 @@ export const createApp = (): Express => {
       if (await discardIfChannelDeleted(channelId, message.messageId)) {
         sendError(res, 404, 'channel_deleted', 'channel has been deleted');
         return;
+      }
+
+      if (membership.serverId) {
+        await recordActivityMessage(membership.serverId, message.messageId, message.authorId);
       }
 
       if (!wasReplayed) {
@@ -450,12 +458,23 @@ export const createApp = (): Express => {
           return;
         }
 
-        const page = await getMessages({
-          channelId,
-          cursor: req.query.cursor ?? null,
-          direction,
-          limit,
-        });
+        const around = req.query.around;
+        if (around !== undefined && (typeof around !== 'string' || !around || req.query.cursor !== undefined || req.query.direction !== undefined)) {
+          sendError(res, 400, 'invalid_around', 'around must be a message id without cursor or direction');
+          return;
+        }
+        const page = around
+          ? await getMessagesAround(channelId, around)
+          : await getMessages({
+              channelId,
+              cursor: req.query.cursor ?? null,
+              direction,
+              limit,
+            });
+        if (!page) {
+          sendError(res, 404, 'message_not_found', 'message not found in this channel');
+          return;
+        }
         res.status(200).json(page);
       } catch (error) {
         if (error instanceof InvalidCursorError) {
@@ -649,6 +668,36 @@ export const createApp = (): Express => {
       } catch (error) {
         logger.error({ err: error, messageId }, 'getReactions failed');
         sendError(res, 500, 'internal_error', 'unexpected error fetching reactions');
+      }
+    },
+  );
+
+  // Interno (servers, al reportar un mensaje): el gateway no expone /internal. Si
+  // INTERNAL_SERVICE_TOKEN está definido exige x-internal-token, igual que servers.
+  app.get(
+    '/internal/messages/:messageId',
+    async (req: Request<{ messageId: string }>, res: Response) => {
+      const internalToken = process.env.INTERNAL_SERVICE_TOKEN;
+      if (internalToken && req.header('x-internal-token') !== internalToken) {
+        sendError(res, 401, 'unauthorized', 'a valid x-internal-token is required');
+        return;
+      }
+      const { messageId } = req.params;
+      if (!UUID_RE.test(messageId)) {
+        sendError(res, 400, 'invalid_message_id', 'messageId must be a uuid');
+        return;
+      }
+
+      try {
+        const message = await getMessageForReport(messageId);
+        if (!message || (await isChannelDeleted(message.channelId))) {
+          sendError(res, 404, 'not_found', 'message not found or deleted');
+          return;
+        }
+        res.status(200).json(message);
+      } catch (error) {
+        logger.error({ err: error, messageId }, 'getMessageForReport failed');
+        sendError(res, 500, 'internal_error', 'unexpected error fetching message');
       }
     },
   );

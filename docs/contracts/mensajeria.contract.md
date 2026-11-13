@@ -73,6 +73,18 @@ Base: `/` dentro de `discordia-messaging` (enrutado por el gateway).
 GET /channels/{channelId}/messages?limit=50&cursor={cursor}&direction=before|after
 ```
 
+Para abrir un resultado de bÃºsqueda en su posiciÃ³n exacta:
+
+```
+GET /channels/{channelId}/messages?around={messageId}
+```
+
+`around` es un `timeuuid` de mensaje y no se combina con `cursor` ni `direction`.
+Devuelve el mensaje pedido con hasta 25 anteriores y 25 posteriores, en orden
+cronolÃ³gico. `nextCursor` permite cargar mensajes mÃ¡s antiguos; si el mensaje
+ya no existe en ese canal, responde `404`. El mismo control de membresÃ­a se
+aplica antes de leer el historial.
+
 - `direction=before` (default): página hacia atrás desde `cursor`. Sin `cursor` se abre en el **bucket actual** (más recientes).
 - `direction=after`: resume tras reconexión; se pide con el cursor = último `message_id` recibido.
 - `limit`: 1–100, default 50.
@@ -147,6 +159,22 @@ DELETE /channels/{channelId}/messages/{messageId}/reactions/{emoji}
 - Los conteos por mensaje se entregan en el `Message.reactionsCount` del historial; la UI pide "quién reaccionó" con:
   `GET /messages/{messageId}/reactions`.
 - `403` sin permiso de reaccionar en el canal; `404` si el mensaje o canal no existen.
+
+### Mensaje para un reporte (interno)
+
+```http
+GET /internal/messages/{messageId}
+```
+
+Lo usa discordia-servers al reportar un mensaje; el gateway no expone
+`/internal`. Si `INTERNAL_SERVICE_TOKEN` está definido exige el header
+`x-internal-token` (**401** si falta o no coincide). No chequea membresía:
+quién puede reportar lo decide servers.
+
+- **200** `{ "messageId", "channelId", "authorId", "content", "createdAt" }`
+  con el contenido vigente.
+- **404** si no existe, está borrado (soft delete) o su canal fue borrado.
+- **400** si `messageId` no es un UUID; **500** ante un error de Cassandra.
 
 ## Eventos de RabbitMQ
 

@@ -5,6 +5,7 @@ import { config } from '../config/index.js';
 import { ForbiddenMessageActionError } from '../data/messages.js';
 import { InvalidCursorError } from '../data/history.js';
 import { MembershipCheckError } from '../infra/membership.js';
+import type * as ActivityModule from '../data/activity.js';
 import type * as ChannelsModule from '../data/channels.js';
 import type * as HistoryModule from '../data/history.js';
 import type * as MembershipModule from '../infra/membership.js';
@@ -19,14 +20,22 @@ const mocks = vi.hoisted(() => ({
   checkChannelMembership: vi.fn(),
   resolveMentions: vi.fn(),
   getMessages: vi.fn(),
+  getMessagesAround: vi.fn(),
   sendMessage: vi.fn(),
   editMessage: vi.fn(),
   deleteMessage: vi.fn(),
+  getMessageForReport: vi.fn(),
   addReaction: vi.fn(),
   getReactions: vi.fn(),
   removeReaction: vi.fn(),
   publishEvent: vi.fn(),
   purgeMessage: vi.fn(),
+  recordActivityMessage: vi.fn(),
+}));
+
+vi.mock('../data/activity.js', async (importOriginal) => ({
+  ...await importOriginal<typeof ActivityModule>(),
+  recordActivityMessage: mocks.recordActivityMessage,
 }));
 
 vi.mock('../data/purge.js', () => ({ purgeMessage: mocks.purgeMessage }));
@@ -38,7 +47,7 @@ vi.mock('../data/channels.js', async (importOriginal) => {
 
 vi.mock('../data/history.js', async (importOriginal) => {
   const actual = await importOriginal<typeof HistoryModule>();
-  return { ...actual, getMessages: mocks.getMessages };
+  return { ...actual, getMessages: mocks.getMessages, getMessagesAround: mocks.getMessagesAround };
 });
 
 vi.mock('../infra/membership.js', async (importOriginal) => {
@@ -61,6 +70,7 @@ vi.mock('../data/messages.js', async (importOriginal) => {
     sendMessage: mocks.sendMessage,
     editMessage: mocks.editMessage,
     deleteMessage: mocks.deleteMessage,
+    getMessageForReport: mocks.getMessageForReport,
   };
 });
 
@@ -184,6 +194,7 @@ describe('channel authorization through the real Servers adapter', () => {
 describe('GET /channels/:channelId/messages', () => {
   beforeEach(() => {
     mocks.getMessages.mockReset();
+    mocks.getMessagesAround.mockReset();
     mocks.sendMessage.mockReset();
     mocks.editMessage.mockReset();
     mocks.deleteMessage.mockReset();
@@ -192,6 +203,35 @@ describe('GET /channels/:channelId/messages', () => {
     mocks.isChannelDeleted.mockResolvedValue(false);
     mocks.requireMembership.mockReset();
     mocks.requireMembership.mockResolvedValue(true);
+  });
+
+  it('loads the requested message window only for channel members', async () => {
+    const page = { items: [{ messageId: MESSAGE_ID }], nextCursor: null, prevCursor: null };
+    mocks.getMessagesAround.mockResolvedValue(page);
+    const url = `/channels/${CHANNEL}/messages?around=${MESSAGE_ID}`;
+    expect((await request(app).get(url).set('x-user-id', AUTHOR)).body).toEqual(page);
+    expect(mocks.getMessagesAround).toHaveBeenCalledWith(CHANNEL, MESSAGE_ID);
+    expect(mocks.getMessages).not.toHaveBeenCalled();
+
+    mocks.requireMembership.mockResolvedValue(false);
+    expect((await request(app).get(url).set('x-user-id', AUTHOR)).status).toBe(403);
+    expect(mocks.getMessagesAround).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns 404 when the requested message no longer exists', async () => {
+    mocks.getMessagesAround.mockResolvedValue(null);
+    const response = await request(app)
+      .get(`/channels/${CHANNEL}/messages?around=${MESSAGE_ID}`)
+      .set('x-user-id', AUTHOR);
+    expect(response.status).toBe(404);
+  });
+
+  it('rejects invalid target ids and conflicting history cursors', async () => {
+    const base = `/channels/${CHANNEL}/messages`;
+    expect((await request(app).get(`${base}?around=`).set('x-user-id', AUTHOR)).status).toBe(400);
+    expect((await request(app).get(`${base}?around=${MESSAGE_ID}&cursor=${MESSAGE_ID}`).set('x-user-id', AUTHOR)).status).toBe(400);
+    mocks.getMessagesAround.mockRejectedValue(new InvalidCursorError('invalid cursor'));
+    expect((await request(app).get(`${base}?around=bad`).set('x-user-id', AUTHOR)).status).toBe(400);
   });
 
   it('devuelve 200 con la página del historial', async () => {
@@ -383,6 +423,7 @@ describe('POST /channels/:channelId/messages', () => {
     expect(mocks.checkChannelMembership).toHaveBeenCalledTimes(1);
     expect(mocks.checkChannelMembership).toHaveBeenCalledWith(AUTHOR, CHANNEL);
     expect(mocks.requireMembership).not.toHaveBeenCalled();
+    expect(mocks.recordActivityMessage).toHaveBeenCalledWith(SERVER_ID, MESSAGE_ID, AUTHOR);
   });
 
   it('publica message.created sin el campo serverId cuando no viene', async () => {
@@ -1501,5 +1542,62 @@ describe('escrituras que compiten con el borrado del canal', () => {
       .send({ clientMsgId: 'client-1', content: 'hola' });
     expect(res.status).toBe(201);
     expect(mocks.purgeMessage).not.toHaveBeenCalled();
+  });
+});
+
+describe('GET /internal/messages/:messageId', () => {
+  const message = {
+    messageId: MESSAGE_ID,
+    channelId: CHANNEL,
+    authorId: AUTHOR,
+    content: 'hola',
+    createdAt: '2026-09-01T00:00:00.000Z',
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    delete process.env.INTERNAL_SERVICE_TOKEN;
+    mocks.isChannelDeleted.mockResolvedValue(false);
+    mocks.getMessageForReport.mockResolvedValue(message);
+  });
+
+  afterEach(() => {
+    delete process.env.INTERNAL_SERVICE_TOKEN;
+  });
+
+  it('devuelve el mensaje sin chequear membresía (lo decide servers)', async () => {
+    const res = await request(app).get(`/internal/messages/${MESSAGE_ID}`);
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual(message);
+    expect(mocks.getMessageForReport).toHaveBeenCalledWith(MESSAGE_ID);
+    expect(mocks.requireMembership).not.toHaveBeenCalled();
+  });
+
+  it('responde 404 si no existe, está borrado o su canal fue borrado', async () => {
+    mocks.getMessageForReport.mockResolvedValueOnce(null);
+    expect((await request(app).get(`/internal/messages/${MESSAGE_ID}`)).status).toBe(404);
+
+    mocks.isChannelDeleted.mockResolvedValueOnce(true);
+    expect((await request(app).get(`/internal/messages/${MESSAGE_ID}`)).status).toBe(404);
+  });
+
+  it('rechaza un messageId que no es uuid', async () => {
+    const res = await request(app).get('/internal/messages/nope');
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe('invalid_message_id');
+  });
+
+  it('exige x-internal-token cuando INTERNAL_SERVICE_TOKEN está definido', async () => {
+    process.env.INTERNAL_SERVICE_TOKEN = 'secreto';
+    expect((await request(app).get(`/internal/messages/${MESSAGE_ID}`)).status).toBe(401);
+    const res = await request(app)
+      .get(`/internal/messages/${MESSAGE_ID}`)
+      .set('x-internal-token', 'secreto');
+    expect(res.status).toBe(200);
+  });
+
+  it('responde 500 ante un error de Cassandra', async () => {
+    mocks.getMessageForReport.mockRejectedValueOnce(new Error('cassandra down'));
+    expect((await request(app).get(`/internal/messages/${MESSAGE_ID}`)).status).toBe(500);
   });
 });
