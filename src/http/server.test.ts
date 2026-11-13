@@ -5,6 +5,7 @@ import { config } from '../config/index.js';
 import { ForbiddenMessageActionError } from '../data/messages.js';
 import { InvalidCursorError } from '../data/history.js';
 import { MembershipCheckError } from '../infra/membership.js';
+import type * as ActivityModule from '../data/activity.js';
 import type * as ChannelsModule from '../data/channels.js';
 import type * as HistoryModule from '../data/history.js';
 import type * as MembershipModule from '../infra/membership.js';
@@ -28,6 +29,12 @@ const mocks = vi.hoisted(() => ({
   removeReaction: vi.fn(),
   publishEvent: vi.fn(),
   purgeMessage: vi.fn(),
+  recordActivityMessage: vi.fn(),
+}));
+
+vi.mock('../data/activity.js', async (importOriginal) => ({
+  ...await importOriginal<typeof ActivityModule>(),
+  recordActivityMessage: mocks.recordActivityMessage,
 }));
 
 vi.mock('../data/purge.js', () => ({ purgeMessage: mocks.purgeMessage }));
@@ -385,6 +392,7 @@ describe('POST /channels/:channelId/messages', () => {
     expect(mocks.checkChannelMembership).toHaveBeenCalledTimes(1);
     expect(mocks.checkChannelMembership).toHaveBeenCalledWith(AUTHOR, CHANNEL);
     expect(mocks.requireMembership).not.toHaveBeenCalled();
+    expect(mocks.recordActivityMessage).toHaveBeenCalledWith(SERVER_ID, MESSAGE_ID, AUTHOR);
   });
 
   it('publica message.created sin el campo serverId cuando no viene', async () => {
