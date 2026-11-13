@@ -243,3 +243,35 @@ export const getMessages = async ({
   const nextCursor = first ? first.messageId : null;
   return { items, nextCursor, prevCursor: null };
 };
+
+/** A bounded window containing the requested message, without scanning from the latest page. */
+export const getMessagesAround = async (
+  channelId: string,
+  messageId: string,
+): Promise<HistoryPage | null> => {
+  const { bucket } = decodeMessageCursor(messageId);
+  const client = getCassandraClient();
+  const [target, before, after] = await Promise.all([
+    client.execute(`${SELECT_MESSAGES_BASE} AND message_id = ?`, [channelId, bucket, messageId], { prepare: true }),
+    getMessages({ channelId, cursor: messageId, direction: 'before', limit: 25 }),
+    getMessages({ channelId, cursor: messageId, direction: 'after', limit: 25 }),
+  ]);
+  const row = target.rows[0];
+  if (!row) return null;
+  const raw: RawMessage = {
+    messageId: row.get('message_id') as types.Uuid,
+    authorId: row.get('author_id') as types.Uuid,
+    content: row.get('content') as string,
+    mentions: toUuidStringArray(row.get('mentions')),
+    mentionedRoles: toUuidStringArray(row.get('mentioned_roles')),
+    mentionsEveryone: row.get('mentions_everyone') === true,
+    edited: row.get('edited') as boolean,
+    deleted: row.get('deleted') as boolean,
+  };
+  const counts = await reactionCountsByIds([messageId]);
+  return {
+    items: [...before.items, toWireMessage(raw, channelId, counts.get(messageId) ?? 0), ...after.items],
+    nextCursor: before.nextCursor,
+    prevCursor: null,
+  };
+};

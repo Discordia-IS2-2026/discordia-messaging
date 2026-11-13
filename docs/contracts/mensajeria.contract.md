@@ -73,6 +73,18 @@ Base: `/` dentro de `discordia-messaging` (enrutado por el gateway).
 GET /channels/{channelId}/messages?limit=50&cursor={cursor}&direction=before|after
 ```
 
+Para abrir un resultado de bÃºsqueda en su posiciÃ³n exacta:
+
+```
+GET /channels/{channelId}/messages?around={messageId}
+```
+
+`around` es un `timeuuid` de mensaje y no se combina con `cursor` ni `direction`.
+Devuelve el mensaje pedido con hasta 25 anteriores y 25 posteriores, en orden
+cronolÃ³gico. `nextCursor` permite cargar mensajes mÃ¡s antiguos; si el mensaje
+ya no existe en ese canal, responde `404`. El mismo control de membresÃ­a se
+aplica antes de leer el historial.
+
 - `direction=before` (default): página hacia atrás desde `cursor`. Sin `cursor` se abre en el **bucket actual** (más recientes).
 - `direction=after`: resume tras reconexión; se pide con el cursor = último `message_id` recibido.
 - `limit`: 1–100, default 50.

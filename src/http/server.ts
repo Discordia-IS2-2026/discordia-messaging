@@ -5,7 +5,7 @@ import { isChannelDeleted } from '../data/channels.js';
 import { recordActivityMessage } from '../data/activity.js';
 import { purgeMessage } from '../data/purge.js';
 import { addReaction, getReactions, removeReaction } from '../data/reactions.js';
-import { InvalidCursorError, getMessages, type HistoryDirection } from '../data/history.js';
+import { InvalidCursorError, getMessages, getMessagesAround, type HistoryDirection } from '../data/history.js';
 import {
   extractMentionedRoleIds,
   extractMentionedUserIds,
@@ -458,12 +458,23 @@ export const createApp = (): Express => {
           return;
         }
 
-        const page = await getMessages({
-          channelId,
-          cursor: req.query.cursor ?? null,
-          direction,
-          limit,
-        });
+        const around = req.query.around;
+        if (around !== undefined && (typeof around !== 'string' || !around || req.query.cursor !== undefined || req.query.direction !== undefined)) {
+          sendError(res, 400, 'invalid_around', 'around must be a message id without cursor or direction');
+          return;
+        }
+        const page = around
+          ? await getMessagesAround(channelId, around)
+          : await getMessages({
+              channelId,
+              cursor: req.query.cursor ?? null,
+              direction,
+              limit,
+            });
+        if (!page) {
+          sendError(res, 404, 'message_not_found', 'message not found in this channel');
+          return;
+        }
         res.status(200).json(page);
       } catch (error) {
         if (error instanceof InvalidCursorError) {
