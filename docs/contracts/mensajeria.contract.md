@@ -126,6 +126,7 @@ POST /channels/{channelId}/messages
 
 - `201` → Message completo. Si el `client_msg_id` ya fue procesado → `200` con el Message original (idempotente, sin duplicar).
 - `400` content inválido (vacío, > 2000 chars). `403` sin permiso de enviar en el canal.
+- `403` con `code: "member_timed_out"` si el autor está aislado temporalmente (ver [Aislamiento temporal](#aislamiento-temporal-timeout)).
 - El cliente **no** manda `mentions`: el server las deriva del `content` y las valida (ver [Menciones](#menciones)).
 
 ### Editar mensaje (US 44 — E)
@@ -139,6 +140,7 @@ PATCH /channels/{channelId}/messages/{messageId}
 ```
 
 - `200` → Message con `edited=true`. Solo el autor. `404` si no existe, `403` si no es el autor.
+- `403` `member_timed_out` si el autor está aislado temporalmente.
 
 ### Eliminar mensaje (US 45 — E)
 
@@ -147,6 +149,7 @@ DELETE /channels/{channelId}/messages/{messageId}
 ```
 
 - `204` → soft delete, se propaga `message.deleted`. Autor o moderador (permiso de gestión de mensajes validado en `discordia-servers`).
+- Un miembro aislado temporalmente puede borrar sus mensajes (no suma contenido).
 
 ### Reacciones (US 48 — F)
 
@@ -159,6 +162,47 @@ DELETE /channels/{channelId}/messages/{messageId}/reactions/{emoji}
 - Los conteos por mensaje se entregan en el `Message.reactionsCount` del historial; la UI pide "quién reaccionó" con:
   `GET /messages/{messageId}/reactions`.
 - `403` sin permiso de reaccionar en el canal; `404` si el mensaje o canal no existen.
+- `PUT` responde `403` `member_timed_out` si el usuario está aislado temporalmente; `DELETE` (quitar su reacción) sigue permitido.
+
+### Aislamiento temporal (timeout)
+
+Mientras un miembro está aislado, `check-membership` responde sin `SEND_MESSAGES`
+(ni `MENTION_*`) y con `timedOutUntil` (ISO 8601 UTC). Con esa combinación, los
+caminos que suman contenido a un canal de servidor responden:
+
+```http
+HTTP/1.1 403 Forbidden
+```
+
+```json
+{
+  "error": {
+    "code": "member_timed_out",
+    "message": "member is timed out until 2026-11-14T12:10:00.000Z",
+    "until": "2026-11-14T12:10:00.000Z"
+  }
+}
+```
+
+| Camino | Aislado |
+|---|---|
+| `POST /channels/{id}/messages` | `403 member_timed_out` |
+| `PATCH /channels/{id}/messages/{messageId}` | `403 member_timed_out` |
+| `PUT .../reactions/{emoji}` | `403 member_timed_out` |
+| `DELETE /channels/{id}/messages/{messageId}` | permitido |
+| `DELETE .../reactions/{emoji}` | permitido |
+| Historial, reacciones (GET) y WebSocket | permitido (solo lectura) |
+| DMs (`/direct-messages`, `/direct-conversations`) | sin cambios: el aislamiento es por servidor |
+
+- Nunca es `401`: los clientes tratan el 401 como sesión vencida.
+- Si falta `SEND_MESSAGES` por otro motivo (sin `timedOutUntil`), se mantiene el
+  error previo de cada camino: `403 forbidden` al crear; editar y reaccionar no
+  exigían ese permiso y siguen igual.
+- Messaging no cachea ni compara fechas: consulta a servers en cada request, así
+  que el vencimiento (CA2) y el levantamiento (CA3) se reflejan en el siguiente
+  intento.
+- Socket.IO no tiene eventos de cliente que escriban (solo entrega), así que no
+  hay un error equivalente por socket. Un aislado sigue conectado y recibiendo.
 
 ### Mensaje para un reporte (interno)
 
@@ -227,6 +271,7 @@ Al conectar el WebSocket, el server primero valida contra el endpoint de `discor
 - Un array `permissions` ausente o malformado se trata como vacío para escritura: nunca se infiere `SEND_MESSAGES` de `allowed`. La lectura conserva la semántica de `allowed`.
 - Servers no disponible, timeout de 5 segundos, respuesta HTTP inesperada o cuerpo inválido: falla cerrado, conservando la respuesta HTTP 500 existente. Una denegación de permisos devuelve 403. No hay persistencia ni publicación en estos casos.
 - `serverId`: si viene y es un UUID, los handlers de mensajes (enviar, editar, eliminar) lo agregan a sus eventos. El adaptador tolera su ausencia en versiones anteriores.
+- `timedOutUntil` (opcional, ISO 8601): solo viene mientras el usuario está aislado. Se usa para responder `403 member_timed_out` al crear, editar y reaccionar (ver [Aislamiento temporal](#aislamiento-temporal-timeout)). Un valor inválido se ignora.
 - Socket.IO solo entrega mensajes; no hay un evento de cliente para crearlos. DM mantiene su autorización separada. No se implementa invalidación nueva de sockets abiertos.
 - `SKIP_MEMBERSHIP_CHECK=true` conserva el bypass explícito de desarrollo (lectura y envío, sin consultar Servers); debe estar desactivado para aplicar permisos reales.
 

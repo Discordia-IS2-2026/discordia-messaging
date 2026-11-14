@@ -20,7 +20,21 @@ export interface MembershipCheckResult {
    * válido. Un servers sin actualizar no lo manda: el chequeo sigue igual.
    */
   serverId?: string;
+  /**
+   * Fin del aislamiento temporal vigente (ISO 8601), si servers lo informa. Solo
+   * viene mientras dura; en ese caso `permissions` ya llega sin SEND_MESSAGES.
+   * Messaging no compara fechas: la expiración y el levantamiento los resuelve
+   * servers en cada consulta (sin caché).
+   */
+  timedOutUntil?: string;
 }
+
+const parseTimedOutUntil = (body: object): { timedOutUntil?: string } =>
+  'timedOutUntil' in body &&
+  typeof body.timedOutUntil === 'string' &&
+  !Number.isNaN(Date.parse(body.timedOutUntil))
+    ? { timedOutUntil: body.timedOutUntil }
+    : {};
 
 /**
  * GET /internal/channels/{channelId}/membership?userId={userId} en
@@ -63,8 +77,8 @@ const checkMembership = async (userId: string, channelId: string): Promise<Membe
       ? [...new Set(body.permissions)]
       : [];
   return 'serverId' in body && typeof body.serverId === 'string' && UUID_RE.test(body.serverId)
-    ? { allowed, permissions, serverId: body.serverId }
-    : { allowed, permissions };
+    ? { allowed, permissions, serverId: body.serverId, ...parseTimedOutUntil(body) }
+    : { allowed, permissions, ...parseTimedOutUntil(body) };
 };
 
 /**
@@ -101,6 +115,18 @@ export const checkChannelMembership = async (
     throw new MembershipCheckError('membership check failed');
   }
 };
+
+/**
+ * Fin del aislamiento si es la causa de que falte SEND_MESSAGES; si no, undefined.
+ * Lo usan los caminos que suman contenido a un canal (enviar, editar, reaccionar)
+ * para responder 403 member_timed_out en vez del error genérico.
+ */
+export const timedOutUntilBlockingSend = (
+  membership: MembershipCheckResult,
+): string | undefined =>
+  membership.allowed && !membership.permissions.includes('SEND_MESSAGES')
+    ? membership.timedOutUntil
+    : undefined;
 
 /**
  * Misma puerta, solo el boolean: la usan el WebSocket (src/ws/server.ts), el
