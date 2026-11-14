@@ -126,6 +126,7 @@ POST /channels/{channelId}/messages
 
 - `201` → Message completo. Si el `client_msg_id` ya fue procesado → `200` con el Message original (idempotente, sin duplicar).
 - `400` content inválido (vacío, > 2000 chars). `403` sin permiso de enviar en el canal.
+- `422` `blocked_words`: el content tiene palabras prohibidas en el servidor (ver [Filtro de palabras prohibidas](#filtro-de-palabras-prohibidas)). No se persiste nada.
 - El cliente **no** manda `mentions`: el server las deriva del `content` y las valida (ver [Menciones](#menciones)).
 
 ### Editar mensaje (US 44 — E)
@@ -139,6 +140,45 @@ PATCH /channels/{channelId}/messages/{messageId}
 ```
 
 - `200` → Message con `edited=true`. Solo el autor. `404` si no existe, `403` si no es el autor.
+- `422` `blocked_words`: el nuevo content tiene palabras prohibidas; el mensaje queda como estaba.
+
+### Filtro de palabras prohibidas
+
+Cada servidor puede tener una lista de palabras prohibidas, que administra el
+owner o un `ADMINISTRATOR` en `discordia-servers`
+(`PUT /servers/{serverId}/word-filter`). Messaging no la guarda ni la cachea: la
+recibe en el campo `blockedWords` del mismo `check-membership` que ya hace en
+cada envío y edición, así que un cambio de la lista se aplica al siguiente
+mensaje.
+
+Si el `content` de un `POST` o un `PATCH` contiene alguna:
+
+```jsonc
+// 422
+{
+  "error": {
+    "code": "blocked_words",
+    "message": "message contains words blocked in this server",
+    "words": ["troll"]   // las que chocaron, como están en la lista
+  }
+}
+```
+
+- El chequeo va **después** del de permisos (un 403 sigue siendo 403) y **antes**
+  de resolver menciones, persistir, registrar actividad o publicar eventos: un
+  mensaje bloqueado no deja rastro.
+- Coincidencia por **palabra completa**, sin distinguir mayúsculas ni tildes: el
+  content se pasa a minúsculas sin tildes y se parte en tokens de letras y
+  números. "TROLL!" y "camion" chocan con `troll` y `camión`; "trolling" no.
+- Los tokens de mención (`<@uuid>`, `<@&uuid>`) se excluyen: un UUID no puede
+  chocar con una palabra.
+- `words` trae cada palabra una vez, en el orden de la lista. El cliente la usa
+  para informarle el motivo al autor.
+- Un servers sin actualizar (sin `blockedWords`) o una lista malformada equivalen
+  a lista vacía: no se filtra nada. Si servers no responde, el envío ya falla
+  cerrado con 500 por el chequeo de membresía.
+- No aplica a mensajes directos (la lista es de un servidor), ni a mensajes ya
+  enviados, ni a los nombres de canales o usuarios.
 
 ### Eliminar mensaje (US 45 — E)
 
@@ -220,7 +260,9 @@ Los consumidores son idempotentes: mismos `eventId` → no-op (via `idempotency_
 ## Integración con `check-membership` (ticket transversal D–F)
 
 Al conectar el WebSocket, el server primero valida contra el endpoint de `discordia-servers`:
-`GET /internal/channels/{channelId}/membership?userId={userId}` → `200 { allowed: boolean, serverId: "uuid", channelType: "TEXT" | "VOICE", permissions: string[] }` / `403`.
+`GET /internal/channels/{channelId}/membership?userId={userId}` → `200 { allowed: boolean, serverId: "uuid", channelType: "TEXT" | "VOICE", permissions: string[], blockedWords: string[] }` / `403`.
+
+- `blockedWords`: palabras prohibidas del servidor (ver [Filtro de palabras prohibidas](#filtro-de-palabras-prohibidas)). Ausente o malformado se trata como `[]`.
 
 - `allowed` representa `VIEW_CHANNEL`: autoriza historial, reconexión y handshake WebSocket, sin exigir `SEND_MESSAGES`.
 - Para crear un mensaje de canal por HTTP se exige `allowed: true` y que los permisos efectivos incluyan **VIEW_CHANNEL y SEND_MESSAGES**. Se consulta una sola vez por envío, antes de persistir o publicar eventos. Messaging no recalcula roles ni agrega bypasses para owner/ADMINISTRATOR: Servers devuelve sus permisos efectivos.

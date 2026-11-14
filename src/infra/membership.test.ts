@@ -90,7 +90,7 @@ describe('checkChannelMembership', () => {
   it('devuelve el serverId cuando servers lo manda como UUID', async () => {
     fetchMock.mockResolvedValueOnce(ok({ allowed: true, permissions: [], serverId: SERVER_ID }));
     await expect(checkChannelMembership('user-a', 'ch-1')).resolves.toStrictEqual({
-      allowed: true, permissions: [],
+      allowed: true, permissions: [], blockedWords: [],
       serverId: SERVER_ID,
     });
   });
@@ -101,7 +101,7 @@ describe('checkChannelMembership', () => {
       permissions: ['SEND_MESSAGES', 'SEND_MESSAGES'],
     }));
     await expect(checkChannelMembership('user-a', 'ch-1')).resolves.toStrictEqual({
-      allowed: false, permissions: ['SEND_MESSAGES'],
+      allowed: false, permissions: ['SEND_MESSAGES'], blockedWords: [],
     });
   });
 
@@ -109,7 +109,7 @@ describe('checkChannelMembership', () => {
     'no concede permisos con un array ausente o malformado: %j', async (permissions) => {
       fetchMock.mockResolvedValueOnce(ok({ allowed: true, permissions }));
       await expect(checkChannelMembership('user-a', 'ch-1')).resolves.toStrictEqual({
-        allowed: true, permissions: [],
+        allowed: true, permissions: [], blockedWords: [],
       });
     },
   );
@@ -137,7 +137,7 @@ describe('checkChannelMembership', () => {
   it('acepta un serverId en mayúsculas (cualquier UUID con guiones)', async () => {
     fetchMock.mockResolvedValueOnce(ok({ allowed: true, permissions: [], serverId: SERVER_ID.toUpperCase() }));
     await expect(checkChannelMembership('user-a', 'ch-1')).resolves.toStrictEqual({
-      allowed: true, permissions: [],
+      allowed: true, permissions: [], blockedWords: [],
       serverId: SERVER_ID.toUpperCase(),
     });
   });
@@ -145,7 +145,7 @@ describe('checkChannelMembership', () => {
   it('también lo devuelve cuando no está permitido', async () => {
     fetchMock.mockResolvedValueOnce(ok({ allowed: false, permissions: [], serverId: SERVER_ID }));
     await expect(checkChannelMembership('user-a', 'ch-1')).resolves.toStrictEqual({
-      allowed: false, permissions: [],
+      allowed: false, permissions: [], blockedWords: [],
       serverId: SERVER_ID,
     });
   });
@@ -153,7 +153,7 @@ describe('checkChannelMembership', () => {
   it('sin serverId (servers sin actualizar) funciona igual que antes, sin el campo', async () => {
     fetchMock.mockResolvedValueOnce(ok({ allowed: true, permissions: [] }));
     const result = await checkChannelMembership('user-a', 'ch-1');
-    expect(result).toStrictEqual({ allowed: true, permissions: [] });
+    expect(result).toStrictEqual({ allowed: true, permissions: [], blockedWords: [] });
     expect('serverId' in result).toBe(false);
   });
 
@@ -166,21 +166,21 @@ describe('checkChannelMembership', () => {
   ])('ignora un serverId inválido: %s', async (_name, serverId) => {
     fetchMock.mockResolvedValueOnce(ok({ allowed: true, permissions: [], serverId }));
     await expect(checkChannelMembership('user-a', 'ch-1')).resolves.toStrictEqual({
-      allowed: true, permissions: [],
+      allowed: true, permissions: [], blockedWords: [],
     });
   });
 
   it('con 403 devuelve allowed=false sin serverId', async () => {
     fetchMock.mockResolvedValueOnce({ status: 403, json: async () => ({ serverId: SERVER_ID }) } as Response);
     await expect(checkChannelMembership('user-a', 'ch-1')).resolves.toStrictEqual({
-      allowed: false, permissions: [],
+      allowed: false, permissions: [], blockedWords: [],
     });
   });
 
   it('con SKIP_MEMBERSHIP_CHECK=true deja pasar sin serverId y sin llamar a la red', async () => {
     config.skipMembershipCheck = true;
     await expect(checkChannelMembership('user-a', 'ch-1')).resolves.toStrictEqual({
-      allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'],
+      allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'], blockedWords: [],
     });
     expect(fetchMock).not.toHaveBeenCalled();
     config.skipMembershipCheck = false;
@@ -202,6 +202,33 @@ describe('checkChannelMembership', () => {
     await expect(checkChannelMembership('user-a', 'ch-1')).rejects.toBeInstanceOf(
       MembershipCheckError,
     );
+  });
+
+  it('devuelve las palabras prohibidas del servidor que manda servers', async () => {
+    fetchMock.mockResolvedValueOnce(ok({
+      allowed: true, permissions: ['VIEW_CHANNEL'], serverId: SERVER_ID,
+      blockedWords: ['troll', 'camión'],
+    }));
+    await expect(checkChannelMembership('user-a', 'ch-1')).resolves.toStrictEqual({
+      allowed: true, permissions: ['VIEW_CHANNEL'], serverId: SERVER_ID,
+      blockedWords: ['troll', 'camión'],
+    });
+  });
+
+  it.each([undefined, null, 'troll', { troll: true }])(
+    'una lista ausente o malformada no filtra nada: %j', async (blockedWords) => {
+      fetchMock.mockResolvedValueOnce(ok({ allowed: true, permissions: [], blockedWords }));
+      await expect(checkChannelMembership('user-a', 'ch-1')).resolves.toStrictEqual({
+        allowed: true, permissions: [], blockedWords: [],
+      });
+    },
+  );
+
+  it('descarta entradas que no son strings o están vacías', async () => {
+    fetchMock.mockResolvedValueOnce(ok({ allowed: true, permissions: [], blockedWords: ['troll', '', 3, null] }));
+    await expect(checkChannelMembership('user-a', 'ch-1')).resolves.toStrictEqual({
+      allowed: true, permissions: [], blockedWords: ['troll'],
+    });
   });
 
   it('requireMembership sigue devolviendo solo el boolean aunque venga serverId', async () => {
