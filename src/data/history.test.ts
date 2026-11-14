@@ -96,9 +96,9 @@ describe('getMessages', () => {
     const page = await getMessages({ channelId: CHANNEL });
 
     expect(firstQuery()?.cql).toContain(`LIMIT ?`);
-    expect(firstParams()).toEqual([CHANNEL, currentBucket(), 50]);
+    expect(firstParams()).toEqual([CHANNEL, currentBucket(), 51]);
     expect(page.items.map((m) => m.content)).toEqual(['viejo', 'nuevo']);
-    expect(page.nextCursor).toBe(idViejo.toString());
+    expect(page.nextCursor).toBeNull();
     expect(page.prevCursor).toBeNull();
   });
 
@@ -139,26 +139,47 @@ describe('getMessages', () => {
 
     await getMessages({ channelId: CHANNEL, cursor: cursor.toString(), direction: 'before', limit: 2 });
 
-    expect(firstParams()).toEqual([CHANNEL, 202609, cursor.toString(), 2]);
+    expect(firstParams()).toEqual([CHANNEL, 202609, cursor.toString(), 3]);
   });
 
-  it('no avanza de bucket si la página llega llena', async () => {
-    const rows = Array.from({ length: 2 }, (_, i) => messageRow({ message_id: uuidOf(i + 10) }));
+  it('no avanza de bucket si ya hay una fila extra para el cursor', async () => {
+    const rows = Array.from({ length: 3 }, (_, i) => messageRow({ message_id: uuidOf(i + 10) }));
     state.messageRows = [rows];
 
-    await getMessages({ channelId: CHANNEL, limit: 2 });
+    const page = await getMessages({ channelId: CHANNEL, limit: 2 });
 
     expect(msgQueries().length).toBe(1);
+    expect(page.items).toHaveLength(2);
+    expect(page.nextCursor).toBe(page.items[0]!.messageId);
   });
 
   it('avanza al bucket anterior cuando la página no llega llena (tope 2 buckets)', async () => {
     state.messageRows = [[messageRow({ message_id: uuidOf(5) })], [messageRow({ message_id: uuidOf(3) })], []];
     state.countRows = [];
 
-    await getMessages({ channelId: CHANNEL, limit: 10 });
+    const page = await getMessages({ channelId: CHANNEL, limit: 10 });
 
-    expect(msgQueries().length).toBe(2);
+    expect(msgQueries().length).toBe(3);
     expect(msgQueries()[1]?.params[1]).toBe(currentBucket() - 1);
+    expect(page.nextCursor).toBeNull();
+  });
+
+  it('mantiene nextCursor si el bucket anterior al más viejo tiene mensajes', async () => {
+    const newest = uuidOf(20);
+    const oldest = uuidOf(10);
+    state.messageRows = [
+      [messageRow({ message_id: newest })],
+      [messageRow({ message_id: oldest })],
+      [messageRow({ message_id: uuidOf(5) })],
+    ];
+
+    const page = await getMessages({ channelId: CHANNEL, limit: 10 });
+
+    expect(page.items.map((m) => m.messageId)).toEqual([
+      oldest.toString(),
+      newest.toString(),
+    ]);
+    expect(page.nextCursor).toBe(oldest.toString());
   });
 
   it('direction=after sin cursor: error', async () => {
@@ -190,12 +211,12 @@ describe('getMessages', () => {
   it('clampa el limit a 1..100', async () => {
     state.messageRows = [[messageRow()]];
     await getMessages({ channelId: CHANNEL, limit: 999 });
-    expect(msgQueries()[0]?.params[2]).toBe(100);
+    expect(msgQueries()[0]?.params[2]).toBe(101);
 
     state.executed.length = 0;
     state.messageRows = [[messageRow()]];
     await getMessages({ channelId: CHANNEL, limit: 0 });
-    expect(msgQueries()[0]?.params[2]).toBe(1);
+    expect(msgQueries()[0]?.params[2]).toBe(2);
   });
 
   it('un mensaje eliminado se entrega delgado', async () => {
@@ -238,6 +259,7 @@ describe('getMessagesAround', () => {
       [messageRow({ message_id: target, content: 'target' })],
       Array.from({ length: 25 }, (_, i) => messageRow({ message_id: uuidOf(25 - i) })),
       Array.from({ length: 25 }, (_, i) => messageRow({ message_id: uuidOf(75 - i) })),
+      [messageRow({ message_id: uuidOf(0) })],
     ];
     const page = await getMessagesAround(CHANNEL, target.toString());
     if (!page) throw new Error('target message missing');

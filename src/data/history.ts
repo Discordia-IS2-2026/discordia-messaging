@@ -3,7 +3,7 @@ import type { types } from 'cassandra-driver';
 import { config } from '../config/index.js';
 import { getCassandraClient } from '../infra/cassandra.js';
 import { loggerFor } from '../logging/logger.js';
-import { currentBucket } from './bucket.js';
+import { currentBucket, nextBucket, previousBucket } from './bucket.js';
 import {
   bucketForMessageId,
   createdAtForMessageId,
@@ -207,18 +207,26 @@ export const getMessages = async ({
         ? { before: decoded.messageId }
         : { after: decoded.messageId };
   let remaining = pageSize;
+  let hasMore = false;
 
   for (let traversed = 0; traversed < MAX_BUCKETS_TRAVERSED && remaining > 0; traversed += 1) {
+    // Una fila extra permite distinguir una página llena de una que además
+    // tiene mensajes más viejos en el mismo bucket.
     const { rows, pageFull } = await fetchBucketPage(channelId, bucket, {
       ...bound,
-      limit: remaining,
+      limit: direction === 'before' ? remaining + 1 : remaining,
     });
+    if (direction === 'before' && rows.length > remaining) {
+      raw.push(...rows.slice(0, remaining));
+      hasMore = true;
+      break;
+    }
     raw.push(...rows);
     remaining -= rows.length;
     if (pageFull) {
       break;
     }
-    bucket += direction === 'before' ? -1 : 1;
+    bucket = direction === 'before' ? previousBucket(bucket) : nextBucket(bucket);
     bound = {};
   }
 
@@ -240,8 +248,19 @@ export const getMessages = async ({
   }
 
   const first = items[0];
-  const nextCursor = first ? first.messageId : null;
-  return { items, nextCursor, prevCursor: null };
+  if (!first) {
+    return { items: [], nextCursor: null, prevCursor: null };
+  }
+  if (!hasMore) {
+    // La próxima carga arranca en el bucket del mensaje más viejo (ya agotado)
+    // y solo llega a mirar el bucket anterior. Si ahí no hay nada, no hay más.
+    const olderBucket = previousBucket(bucketForMessageId(first.messageId));
+    if (olderBucket >= 202001) {
+      const probe = await fetchBucketPage(channelId, olderBucket, { limit: 1 });
+      hasMore = probe.rows.length > 0;
+    }
+  }
+  return { items, nextCursor: hasMore ? first.messageId : null, prevCursor: null };
 };
 
 /** A bounded window containing the requested message, without scanning from the latest page. */

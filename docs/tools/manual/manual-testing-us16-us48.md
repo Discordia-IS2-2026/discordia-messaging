@@ -146,7 +146,7 @@ CURSOR=$(curl -s -H "x-user-id: $ALICE" "$BASE/channels/$CHANNEL/messages?limit=
   | python3 -c 'import sys,json;print(json.load(sys.stdin)["nextCursor"])')
 curl -s -H "x-user-id: $ALICE" "$BASE/channels/$CHANNEL/messages?limit=2&cursor=$CURSOR&direction=before"
 ```
-Esperado: **200** con `["mensaje 1", "mensaje 2"]` ascendentes, **sin repetir** los de la página 1. Uniendo página 1 + página 2 queda el historial completo: `mensaje 1, 2, 3, 4`.
+Esperado: **200** con `["mensaje 1", "mensaje 2"]` ascendentes, **sin repetir** los de la página 1 y con `nextCursor: null` (ya no quedan mensajes más antiguos). Uniendo página 1 + página 2 queda el historial completo: `mensaje 1, 2, 3, 4`.
 
 **Verificación automática del orden (CA3):**
 ```bash

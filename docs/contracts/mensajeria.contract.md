@@ -93,7 +93,7 @@ aplica antes de leer el historial.
 ```jsonc
 {
   "items": [ /* Message */ ],
-  "nextCursor": "timeuuid",   // message_id del item más antiguo (scroll hacia atrás)
+  "nextCursor": "timeuuid",   // message_id del item más antiguo; null si no hay más antiguos
   "prevCursor": null          // siempre null (paginación hacia adelante no se soporta)
 }
 ```
