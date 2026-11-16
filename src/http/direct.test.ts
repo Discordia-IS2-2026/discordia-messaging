@@ -312,3 +312,38 @@ describe('editing, deleting and reacting to direct messages', () => {
     expect(mocks.editDirectMessage).not.toHaveBeenCalled();
   });
 });
+
+describe('aislamiento temporal en un servidor', () => {
+  it('no afecta a los DMs: no consultan servers y no devuelven member_timed_out', async () => {
+    // Si algo consultara el check de canales, servers respondería "aislado".
+    mocks.fetch.mockImplementation(async (url: string) =>
+      String(url).includes('/internal/channels/')
+        ? {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              allowed: true,
+              permissions: ['VIEW_CHANNEL'],
+              timedOutUntil: '2026-11-14T12:10:00.000Z',
+            }),
+          }
+        : { ok: true, json: async () => [{ id: B }] },
+    );
+    const responses = [
+      await request(app).post('/direct-messages').set('authorization', token())
+        .send({ recipientId: B, content: 'hola', clientMsgId: 'send-1' }),
+      await request(app).post(`${base}/messages`).set('authorization', token())
+        .send({ content: 'hola', clientMsgId: 'send-2' }),
+      await request(app).patch(messagePath).set('authorization', token()).send({ content: 'editado' }),
+      await request(app).put(`${messagePath}/reactions/${encodeURIComponent('👍')}`)
+        .set('authorization', token()),
+      await request(app).delete(messagePath).set('authorization', token()),
+    ];
+    for (const response of responses) {
+      expect(response.status).toBeLessThan(300);
+      expect(response.body?.error?.code).not.toBe('member_timed_out');
+    }
+    expect(mocks.fetch.mock.calls.some(([url]) => String(url).includes('/internal/channels/')))
+      .toBe(false);
+  });
+});

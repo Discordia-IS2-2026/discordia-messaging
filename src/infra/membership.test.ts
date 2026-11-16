@@ -10,7 +10,12 @@ const { config } = vi.hoisted(() => {
 
 vi.mock('../config/index.js', () => ({ config }));
 
-import { checkChannelMembership, requireMembership, MembershipCheckError } from './membership.js';
+import {
+  checkChannelMembership,
+  requireMembership,
+  MembershipCheckError,
+  timedOutUntilBlockingSend,
+} from './membership.js';
 
 const SERVER_ID = '99999999-8888-4777-8666-555555555555';
 
@@ -209,5 +214,59 @@ describe('checkChannelMembership', () => {
     await expect(requireMembership('user-a', 'ch-1')).resolves.toBe(true);
     fetchMock.mockResolvedValueOnce(ok({ allowed: false, permissions: [], serverId: SERVER_ID }));
     await expect(requireMembership('user-a', 'ch-1')).resolves.toBe(false);
+  });
+});
+
+describe('aislamiento temporal (timedOutUntil)', () => {
+  const fetchMock = vi.fn<typeof fetch>();
+  const UNTIL = '2026-11-14T12:10:00.000Z';
+
+  beforeEach(() => {
+    fetchMock.mockReset();
+    vi.stubGlobal('fetch', fetchMock);
+    config.skipMembershipCheck = false;
+    config.serversServiceUrl = 'http://servers:8080';
+  });
+
+  const reply = (body: unknown) =>
+    fetchMock.mockResolvedValueOnce({ status: 200, json: async () => body } as Response);
+
+  it('lo devuelve cuando servers lo informa, con o sin serverId', async () => {
+    reply({ allowed: true, serverId: SERVER_ID, permissions: ['VIEW_CHANNEL'], timedOutUntil: UNTIL });
+    await expect(checkChannelMembership('user-a', 'ch-1')).resolves.toEqual({
+      allowed: true,
+      permissions: ['VIEW_CHANNEL'],
+      serverId: SERVER_ID,
+      timedOutUntil: UNTIL,
+    });
+    reply({ allowed: true, permissions: ['VIEW_CHANNEL'], timedOutUntil: UNTIL });
+    await expect(checkChannelMembership('user-a', 'ch-1')).resolves.toEqual({
+      allowed: true,
+      permissions: ['VIEW_CHANNEL'],
+      timedOutUntil: UNTIL,
+    });
+  });
+
+  it.each([undefined, null, 42, '', 'mañana'])('descarta un valor ausente o inválido: %j', async (value) => {
+    reply({ allowed: true, permissions: ['VIEW_CHANNEL'], timedOutUntil: value });
+    const result = await checkChannelMembership('user-a', 'ch-1');
+    expect('timedOutUntil' in result).toBe(false);
+  });
+
+  it('timedOutUntilBlockingSend solo lo devuelve si falta SEND_MESSAGES en un canal accesible', () => {
+    expect(
+      timedOutUntilBlockingSend({ allowed: true, permissions: ['VIEW_CHANNEL'], timedOutUntil: UNTIL }),
+    ).toBe(UNTIL);
+    expect(
+      timedOutUntilBlockingSend({
+        allowed: true,
+        permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'],
+        timedOutUntil: UNTIL,
+      }),
+    ).toBeUndefined();
+    expect(
+      timedOutUntilBlockingSend({ allowed: false, permissions: [], timedOutUntil: UNTIL }),
+    ).toBeUndefined();
+    expect(timedOutUntilBlockingSend({ allowed: true, permissions: ['VIEW_CHANNEL'] })).toBeUndefined();
   });
 });
