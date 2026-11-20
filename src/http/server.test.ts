@@ -1226,8 +1226,11 @@ describe('PUT /channels/:channelId/messages/:messageId/reactions/:emoji', () => 
     mocks.publishEvent.mockReset();
     mocks.isChannelDeleted.mockReset();
     mocks.isChannelDeleted.mockResolvedValue(false);
-    mocks.requireMembership.mockReset();
-    mocks.requireMembership.mockResolvedValue(true);
+    mocks.checkChannelMembership.mockReset();
+    mocks.checkChannelMembership.mockResolvedValue({
+      allowed: true,
+      permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'],
+    });
   });
 
   it('añade la reacción y publica reaction.added con 201', async () => {
@@ -1296,7 +1299,7 @@ describe('PUT /channels/:channelId/messages/:messageId/reactions/:emoji', () => 
 
     expect(res.status).toBe(404);
     expect(res.body.error.code).toBe('channel_deleted');
-    expect(mocks.requireMembership).not.toHaveBeenCalled();
+    expect(mocks.checkChannelMembership).not.toHaveBeenCalled();
     expect(mocks.addReaction).not.toHaveBeenCalled();
   });
 
@@ -1314,7 +1317,7 @@ describe('PUT /channels/:channelId/messages/:messageId/reactions/:emoji', () => 
   });
 
   it('rechaza con 403 si el usuario no es miembro del canal', async () => {
-    mocks.requireMembership.mockResolvedValue(false);
+    mocks.checkChannelMembership.mockResolvedValue({ allowed: false, permissions: [] });
 
     const res = await request(app)
       .put(`/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(EMOJI)}`)
@@ -1689,5 +1692,168 @@ describe('GET /internal/messages/:messageId', () => {
   it('responde 500 ante un error de Cassandra', async () => {
     mocks.getMessageForReport.mockRejectedValueOnce(new Error('cassandra down'));
     expect((await request(app).get(`/internal/messages/${MESSAGE_ID}`)).status).toBe(500);
+  });
+});
+
+describe('aislamiento temporal (member timeout) con el adaptador real de Servers', () => {
+  const originalUrl = config.serversServiceUrl;
+  const originalSkip = config.skipMembershipCheck;
+  const fetchMock = vi.fn<typeof fetch>();
+  const UNTIL = '2026-11-14T12:10:00.000Z';
+  const EMOJI = '👍';
+  const reactionPath = `/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(EMOJI)}`;
+  const messagePath = `/channels/${CHANNEL}/messages/${MESSAGE_ID}`;
+  const storedMessage = {
+    channelId: CHANNEL,
+    messageId: MESSAGE_ID,
+    authorId: AUTHOR,
+    content: 'hola',
+    edited: false,
+    deleted: false,
+    createdAt: '2026-11-14T12:00:00.000Z',
+  };
+  /** Lo que devuelve servers (paso 1) mientras el aislamiento está vigente. */
+  const timedOut = {
+    allowed: true,
+    serverId: SERVER_ID,
+    channelType: 'TEXT',
+    permissions: ['CONNECT_VOICE', 'VIEW_CHANNEL'],
+    timedOutUntil: UNTIL,
+  };
+  const notTimedOut = {
+    allowed: true,
+    serverId: SERVER_ID,
+    channelType: 'TEXT',
+    permissions: ['CONNECT_VOICE', 'MENTION_ROLES', 'SEND_MESSAGES', 'VIEW_CHANNEL'],
+  };
+  const reply = (body: unknown) => {
+    fetchMock.mockResolvedValue({ status: 200, json: async () => body } as Response);
+  };
+  const create = () =>
+    request(app)
+      .post(`/channels/${CHANNEL}/messages`)
+      .set('x-user-id', AUTHOR)
+      .send({ clientMsgId: 'client-1', content: 'hola' });
+  const edit = () =>
+    request(app).patch(messagePath).set('x-user-id', AUTHOR).send({ content: 'editado' });
+  const remove = () => request(app).delete(messagePath).set('x-user-id', AUTHOR);
+  const react = () => request(app).put(reactionPath).set('x-user-id', AUTHOR);
+  const unreact = () => request(app).delete(reactionPath).set('x-user-id', AUTHOR);
+  const expectTimedOut = (res: request.Response) => {
+    expect(res.status).toBe(403);
+    expect(res.body).toEqual({
+      error: {
+        code: 'member_timed_out',
+        message: `member is timed out until ${UNTIL}`,
+        until: UNTIL,
+      },
+    });
+  };
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    config.serversServiceUrl = 'http://servers:4020';
+    config.skipMembershipCheck = false;
+    fetchMock.mockReset();
+    vi.stubGlobal('fetch', fetchMock);
+    const actual = await vi.importActual<typeof MembershipModule>('../infra/membership.js');
+    mocks.checkChannelMembership.mockImplementation(actual.checkChannelMembership);
+    mocks.requireMembership.mockImplementation(actual.requireMembership);
+    mocks.isChannelDeleted.mockResolvedValue(false);
+    mocks.sendMessage.mockResolvedValue({ message: storedMessage, wasReplayed: false });
+    mocks.editMessage.mockResolvedValue({ ...storedMessage, content: 'editado', edited: true });
+    mocks.deleteMessage.mockResolvedValue({ ...storedMessage, content: '', deleted: true });
+    mocks.addReaction.mockResolvedValue({ added: true });
+    mocks.removeReaction.mockResolvedValue({ removed: true });
+    mocks.publishEvent.mockResolvedValue(undefined);
+    mocks.recordActivityMessage.mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    config.serversServiceUrl = originalUrl;
+    config.skipMembershipCheck = originalSkip;
+    vi.unstubAllGlobals();
+    mocks.checkChannelMembership.mockReset();
+    mocks.requireMembership.mockReset();
+  });
+
+  it('aislado: crear, editar y reaccionar responden 403 member_timed_out con until', async () => {
+    reply(timedOut);
+    expectTimedOut(await create());
+    expectTimedOut(await edit());
+    expectTimedOut(await react());
+    expect(mocks.sendMessage).not.toHaveBeenCalled();
+    expect(mocks.editMessage).not.toHaveBeenCalled();
+    expect(mocks.addReaction).not.toHaveBeenCalled();
+    expect(mocks.publishEvent).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('aislado: borrar su mensaje y quitar su reacción siguen permitidos', async () => {
+    reply(timedOut);
+    expect((await remove()).status).toBe(204);
+    expect(mocks.deleteMessage).toHaveBeenCalledWith({ messageId: MESSAGE_ID, authorId: AUTHOR });
+    expect((await unreact()).status).toBe(204);
+    expect(mocks.removeReaction).toHaveBeenCalledWith({
+      channelId: CHANNEL,
+      messageId: MESSAGE_ID,
+      userId: AUTHOR,
+      emoji: EMOJI,
+    });
+  });
+
+  it('aislado: puede seguir leyendo el historial', async () => {
+    reply(timedOut);
+    mocks.getMessages.mockResolvedValue({ items: [], nextCursor: null, prevCursor: null });
+    expect(
+      (await request(app).get(`/channels/${CHANNEL}/messages`).set('x-user-id', AUTHOR)).status,
+    ).toBe(200);
+  });
+
+  it('sin aislamiento (timedOutUntil ausente) todo funciona como antes', async () => {
+    reply(notTimedOut);
+    expect((await create()).status).toBe(201);
+    expect((await edit()).status).toBe(200);
+    expect((await react()).status).toBe(201);
+    expect((await remove()).status).toBe(204);
+    expect((await unreact()).status).toBe(204);
+  });
+
+  it('sin SEND_MESSAGES por otro motivo mantiene los resultados de siempre', async () => {
+    // Por ejemplo, un override de canal que niega SEND_MESSAGES (canal de anuncios).
+    reply({ ...notTimedOut, permissions: ['CONNECT_VOICE', 'VIEW_CHANNEL'] });
+    const created = await create();
+    expect(created.status).toBe(403);
+    expect(created.body.error.code).toBe('forbidden');
+    expect(created.body.error.until).toBeUndefined();
+    // Editar y reaccionar nunca exigieron SEND_MESSAGES: no cambian.
+    expect((await edit()).status).toBe(200);
+    expect((await react()).status).toBe(201);
+  });
+
+  it('sin acceso al canal responde el forbidden de siempre aunque venga timedOutUntil', async () => {
+    reply({ ...timedOut, allowed: false, permissions: ['CONNECT_VOICE'] });
+    for (const res of [await create(), await edit(), await react()]) {
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('forbidden');
+    }
+  });
+
+  it('ignora un timedOutUntil inválido o con SEND_MESSAGES presente', async () => {
+    reply({ ...timedOut, timedOutUntil: 'mañana' });
+    const invalid = await create();
+    expect(invalid.status).toBe(403);
+    expect(invalid.body.error.code).toBe('forbidden');
+
+    reply({ ...notTimedOut, timedOutUntil: UNTIL });
+    expect((await create()).status).toBe(201);
+  });
+
+  it('CA2/CA3: al vencer o levantarse, servers deja de informarlo y vuelve a enviar sin caché', async () => {
+    reply(timedOut);
+    expectTimedOut(await create());
+    reply(notTimedOut);
+    expect((await create()).status).toBe(201);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });

@@ -21,7 +21,11 @@ import {
   sendMessage,
 } from '../data/messages.js';
 import { findBlockedWords } from '../data/word-filter.js';
-import { checkChannelMembership, requireMembership } from '../infra/membership.js';
+import {
+  checkChannelMembership,
+  requireMembership,
+  timedOutUntilBlockingSend,
+} from '../infra/membership.js';
 import { resolveMentions } from '../infra/mentions.js';
 import { publishEvent } from '../infra/rabbitmq.js';
 import type {
@@ -44,7 +48,7 @@ const logger = loggerFor('http');
 const AUTHOR_ID_HEADER = 'x-user-id';
 
 interface ErrorBody {
-  error: { message: string; code: string; words?: string[] };
+  error: { message: string; code: string; words?: string[]; until?: string };
 }
 
 const sendError = (
@@ -74,6 +78,20 @@ const rejectBlockedWords = (
   if (words.length === 0) return false;
   sendError(res, 422, 'blocked_words', BLOCKED_WORDS_MESSAGE, { words });
   return true;
+};
+
+/**
+ * Aislamiento temporal (servers lo informa con timedOutUntil y sin SEND_MESSAGES):
+ * 403 con un código propio y el fin del aislamiento, para que el cliente muestre
+ * "Aislado hasta HH:MM". Nunca 401: los clientes lo tratan como sesión vencida.
+ */
+export const MEMBER_TIMED_OUT = 'member_timed_out';
+
+const sendMemberTimedOut = (res: Response, until: string): void => {
+  const body: ErrorBody = {
+    error: { code: MEMBER_TIMED_OUT, message: `member is timed out until ${until}`, until },
+  };
+  res.status(403).json(body);
 };
 
 const extractAuthorId = (req: Request): string | undefined => {
@@ -177,6 +195,11 @@ export const createApp = (): Express => {
         !membership.permissions?.includes('VIEW_CHANNEL') ||
         !membership.permissions?.includes('SEND_MESSAGES')
       ) {
+        const timedOutUntil = timedOutUntilBlockingSend(membership);
+        if (timedOutUntil && membership.permissions.includes('VIEW_CHANNEL')) {
+          sendMemberTimedOut(res, timedOutUntil);
+          return;
+        }
         sendError(
           res,
           403,
@@ -298,6 +321,13 @@ export const createApp = (): Express => {
             'forbidden',
             `user ${authorId} is not a member of channel ${channelId}`,
           );
+          return;
+        }
+        // Editar suma contenido: un miembro aislado no puede. Sin aislamiento se
+        // conserva el comportamiento previo (solo membresía + autoría).
+        const timedOutUntil = timedOutUntilBlockingSend(membership);
+        if (timedOutUntil) {
+          sendMemberTimedOut(res, timedOutUntil);
           return;
         }
 
@@ -538,14 +568,22 @@ export const createApp = (): Express => {
           return;
         }
 
-        const isMember = await requireMembership(userId, channelId);
-        if (!isMember) {
+        // checkChannelMembership (no requireMembership) para conocer el aislamiento.
+        const membership = await checkChannelMembership(userId, channelId);
+        if (!membership.allowed) {
           sendError(
             res,
             403,
             'forbidden',
             `user ${userId} is not a member of channel ${channelId}`,
           );
+          return;
+        }
+        // Reaccionar suma contenido: un miembro aislado no puede. Quitar su propia
+        // reacción (DELETE) sigue permitido.
+        const timedOutUntil = timedOutUntilBlockingSend(membership);
+        if (timedOutUntil) {
+          sendMemberTimedOut(res, timedOutUntil);
           return;
         }
 
