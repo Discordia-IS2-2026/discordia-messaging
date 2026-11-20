@@ -20,6 +20,7 @@ import {
   getMessageForReport,
   sendMessage,
 } from '../data/messages.js';
+import { findBlockedWords } from '../data/word-filter.js';
 import {
   checkChannelMembership,
   requireMembership,
@@ -47,12 +48,36 @@ const logger = loggerFor('http');
 const AUTHOR_ID_HEADER = 'x-user-id';
 
 interface ErrorBody {
-  error: { message: string; code: string; until?: string };
+  error: { message: string; code: string; words?: string[]; until?: string };
 }
 
-const sendError = (res: Response, status: number, code: string, message: string): void => {
-  const body: ErrorBody = { error: { message, code } };
+const sendError = (
+  res: Response,
+  status: number,
+  code: string,
+  message: string,
+  details: { words?: string[] } = {},
+): void => {
+  const body: ErrorBody = { error: { message, code, ...details } };
   res.status(status).json(body);
+};
+
+const BLOCKED_WORDS_MESSAGE = 'message contains words blocked in this server';
+
+/**
+ * Filtro de palabras prohibidas (CA1): si el content tiene alguna, responde 422
+ * `blocked_words` con las palabras que chocaron y devuelve true. El handler corta
+ * antes de persistir, publicar eventos o registrar actividad.
+ */
+const rejectBlockedWords = (
+  res: Response,
+  content: string,
+  blockedWords: readonly string[] | undefined,
+): boolean => {
+  const words = findBlockedWords(content, blockedWords ?? []);
+  if (words.length === 0) return false;
+  sendError(res, 422, 'blocked_words', BLOCKED_WORDS_MESSAGE, { words });
+  return true;
 };
 
 /**
@@ -184,6 +209,8 @@ export const createApp = (): Express => {
         return;
       }
 
+      if (rejectBlockedWords(res, content, membership.blockedWords)) return;
+
       // Validación server-side de menciones (CA1 usuarios, CA2 roles, CA3
       // @everyone): el cliente no decide a quién menciona. Sin serverId (servers
       // sin actualizar o SKIP_MEMBERSHIP_CHECK) no hay contra qué validar, así
@@ -303,6 +330,9 @@ export const createApp = (): Express => {
           sendMemberTimedOut(res, timedOutUntil);
           return;
         }
+
+        // Editar no puede colar una palabra prohibida en un mensaje ya enviado.
+        if (rejectBlockedWords(res, content, membership.blockedWords)) return;
 
         const updated = await editMessage({
           messageId,

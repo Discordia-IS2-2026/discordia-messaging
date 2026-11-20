@@ -154,6 +154,21 @@ describe('channel authorization through the real Servers adapter', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  it('applies the blockedWords returned by check-membership on every send (CA2)', async () => {
+    const base = { allowed: true, serverId: SERVER_ID, channelType: 'TEXT',
+      permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'] };
+    reply({ ...base, blockedWords: ['hola'] });
+    const blocked = await post();
+    expect(blocked.status).toBe(422);
+    expect(blocked.body.error.words).toEqual(['hola']);
+    expect(mocks.sendMessage).not.toHaveBeenCalled();
+
+    // El moderador la quitó: el siguiente envío ya no la ve.
+    reply({ ...base, blockedWords: [] });
+    expect((await post()).status).toBe(201);
+    expect(mocks.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
   it.each([
     { allowed: true },
     { allowed: true, permissions: null },
@@ -768,6 +783,61 @@ describe('POST /channels/:channelId/messages', () => {
     },
   );
 
+  it('rechaza con 422 blocked_words un mensaje con palabras prohibidas (CA1)', async () => {
+    mocks.checkChannelMembership.mockResolvedValue({
+      allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'], serverId: SERVER_ID,
+      blockedWords: ['troll', 'camión'],
+    });
+    mocks.recordActivityMessage.mockClear();
+
+    const res = await request(app)
+      .post(`/channels/${CHANNEL}/messages`)
+      .set('x-user-id', AUTHOR)
+      .send({ clientMsgId: 'client-1', content: `Sos un TROLL con camion <@${AUTHOR}>` });
+
+    expect(res.status).toBe(422);
+    expect(res.body).toEqual({
+      error: {
+        code: 'blocked_words',
+        message: 'message contains words blocked in this server',
+        words: ['troll', 'camión'],
+      },
+    });
+    expect(mocks.resolveMentions).not.toHaveBeenCalled();
+    expect(mocks.sendMessage).not.toHaveBeenCalled();
+    expect(mocks.recordActivityMessage).not.toHaveBeenCalled();
+    expect(mocks.publishEvent).not.toHaveBeenCalled();
+  });
+
+  it('envía normal si ninguna palabra prohibida aparece completa', async () => {
+    mocks.checkChannelMembership.mockResolvedValue({
+      allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'], blockedWords: ['troll'],
+    });
+    mocks.sendMessage.mockResolvedValue({ message: createdMessage, wasReplayed: false });
+
+    const res = await request(app)
+      .post(`/channels/${CHANNEL}/messages`)
+      .set('x-user-id', AUTHOR)
+      .send({ clientMsgId: 'client-1', content: 'trolling no es la palabra' });
+
+    expect(res.status).toBe(201);
+    expect(mocks.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it('sin permiso de enviar responde 403 antes de mirar las palabras', async () => {
+    mocks.checkChannelMembership.mockResolvedValue({
+      allowed: true, permissions: ['VIEW_CHANNEL'], blockedWords: ['troll'],
+    });
+
+    const res = await request(app)
+      .post(`/channels/${CHANNEL}/messages`)
+      .set('x-user-id', AUTHOR)
+      .send({ clientMsgId: 'client-1', content: 'troll' });
+
+    expect(res.status).toBe(403);
+    expect(res.body.error.code).toBe('forbidden');
+  });
+
   it('devuelve 404 channel_deleted si el canal está borrado', async () => {
     mocks.isChannelDeleted.mockResolvedValue(true);
 
@@ -953,6 +1023,26 @@ describe('PATCH /channels/:channelId/messages/:messageId', () => {
     expect(res.status).toBe(403);
     expect(res.body.error.code).toBe('forbidden');
     expect(mocks.editMessage).not.toHaveBeenCalled();
+  });
+
+  it('rechaza con 422 una edición que agrega una palabra prohibida', async () => {
+    mocks.checkChannelMembership.mockResolvedValue({
+      allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'], blockedWords: ['spoiler'],
+    });
+
+    const res = await request(app)
+      .patch(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`)
+      .set('x-user-id', AUTHOR)
+      .send({ content: 'ahora con SPOILER.' });
+
+    expect(res.status).toBe(422);
+    expect(res.body.error).toEqual({
+      code: 'blocked_words',
+      message: 'message contains words blocked in this server',
+      words: ['spoiler'],
+    });
+    expect(mocks.editMessage).not.toHaveBeenCalled();
+    expect(mocks.publishEvent).not.toHaveBeenCalled();
   });
 
   it('mapea el autor incorrecto a 403', async () => {

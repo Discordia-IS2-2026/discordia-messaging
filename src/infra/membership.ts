@@ -21,6 +21,11 @@ export interface MembershipCheckResult {
    */
   serverId?: string;
   /**
+   * Palabras prohibidas del servidor (filtro automático). Servers las manda en
+   * check-membership; un servers sin actualizar no las manda y queda `[]`.
+   */
+  blockedWords: string[];
+  /**
    * Fin del aislamiento temporal vigente (ISO 8601), si servers lo informa. Solo
    * viene mientras dura; en ese caso `permissions` ya llega sin SEND_MESSAGES.
    * Messaging no compara fechas: la expiración y el levantamiento los resuelve
@@ -54,7 +59,7 @@ const checkMembership = async (userId: string, channelId: string): Promise<Membe
   const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
 
   if (response.status === 403) {
-    return { allowed: false, permissions: [] };
+    return { allowed: false, permissions: [], blockedWords: [] };
   }
   if (response.status !== 200) {
     throw new MembershipCheckError(`unexpected check-membership response: ${response.status}`);
@@ -76,9 +81,15 @@ const checkMembership = async (userId: string, channelId: string): Promise<Membe
       typeof permission === 'string' && permission.length > 0)
       ? [...new Set(body.permissions)]
       : [];
+  // Un array malformado o ausente se trata como lista vacía: no filtra nada.
+  const blockedWords =
+    'blockedWords' in body && Array.isArray(body.blockedWords)
+      ? body.blockedWords.filter((word): word is string =>
+        typeof word === 'string' && word.length > 0)
+      : [];
   return 'serverId' in body && typeof body.serverId === 'string' && UUID_RE.test(body.serverId)
-    ? { allowed, permissions, serverId: body.serverId, ...parseTimedOutUntil(body) }
-    : { allowed, permissions, ...parseTimedOutUntil(body) };
+    ? { allowed, permissions, blockedWords, serverId: body.serverId, ...parseTimedOutUntil(body) }
+    : { allowed, permissions, blockedWords, ...parseTimedOutUntil(body) };
 };
 
 /**
@@ -95,7 +106,7 @@ export const checkChannelMembership = async (
   channelId: string,
 ): Promise<MembershipCheckResult> => {
   if (config.skipMembershipCheck) {
-    return { allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'] };
+    return { allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'], blockedWords: [] };
   }
   if (!config.serversServiceUrl) {
     logger.error(
