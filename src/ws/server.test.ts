@@ -29,6 +29,8 @@ vi.mock('../config/index.js', () => ({ config: mocks.config }));
 vi.mock('../data/channels.js', () => ({ isChannelDeleted: mocks.isChannelDeleted }));
 vi.mock('../infra/membership.js', () => ({ requireMembership: mocks.requireMembership }));
 vi.mock('@socket.io/redis-adapter', () => ({ createAdapter: () => undefined }));
+// "Está escribiendo…" tiene sus propios tests (typing.test.ts).
+vi.mock('./typing.js', () => ({ registerChannelTyping: () => {}, registerDirectTyping: () => {} }));
 vi.mock('../infra/redis.js', () => ({
   getRedisPubClient: () => ({ get: mocks.redisGet }),
   getRedisSubClient: () => ({}),
