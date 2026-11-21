@@ -286,6 +286,27 @@ quién puede reportar lo decide servers.
 - **404** si no existe, está borrado (soft delete) o su canal fue borrado.
 - **400** si `messageId` no es un UUID; **500** ante un error de Cassandra.
 
+## "Está escribiendo…" (Socket.IO, sin RabbitMQ)
+
+Efímero: no se persiste ni pasa por RabbitMQ. Viaja por el mismo socket del
+canal (un socket = un canal); el adapter de Redis lo reparte entre instancias.
+Implementado en [src/ws/typing.ts](../../src/ws/typing.ts).
+
+| Dirección | Evento | Payload |
+|---|---|---|
+| cliente → server | `typing.start` | — |
+| server → resto del canal | `typing` | `{ "channelId": "uuid", "userId": "uuid" }` |
+
+- Lo reciben los demás sockets del canal; el emisor no (`socket.to`). Otra
+  pestaña del mismo usuario sí lo recibe: el cliente filtra su propio `userId`.
+- Solo avisa quien puede escribir: `check-membership` con `SEND_MESSAGES`
+  (alguien aislado o sin permiso no aparece). El resultado se reutiliza 30 s
+  por socket; si servers falla, no se avisa (falla cerrado).
+- Avisos del mismo socket con menos de 2 s de diferencia se descartan. El
+  cliente los manda como mucho cada 3 s mientras escribe.
+- No hay evento de "dejó de escribir": el cliente borra el aviso a los 8 s sin
+  avisos nuevos, o cuando llega el `message.created` de ese autor.
+
 ## Eventos de RabbitMQ
 
 Exchange `discordia.messaging` (topic), mensajes en JSON con `eventId` para idempotencia en los consumidores.

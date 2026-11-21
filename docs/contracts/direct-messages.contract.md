@@ -203,6 +203,22 @@ el handshake del namespace. Hay una conexión privada por pestaña en Messages,
 compartida por la lista y el chat activo. No requiere nuevas variables ni rutas
 de Gateway/Infra.
 
+### "Está escribiendo…"
+
+Efímero, por el namespace `/direct` (sin persistencia ni RabbitMQ).
+
+| Dirección | Evento | Payload |
+|---|---|---|
+| cliente → server | `dm.typing.start` | `{ "conversationId": "uuid" }` |
+| server → el otro participante | `dm.typing` | `{ "conversationId": "uuid", "userId": "uuid" }` |
+
+- El destino sale de la conversación guardada (`getDirectConversation`), nunca
+  de un id del cliente: un tercero que no participa no puede avisar.
+- Con un bloqueo en cualquier sentido no se avisa (mismo criterio que enviar).
+- Participante y bloqueo se reutilizan 30 s por socket y conversación; avisos
+  de la misma conversación con menos de 2 s de diferencia se descartan.
+- Un `conversationId` que no es UUID se ignora sin respuesta.
+
 ### Entrega durable de nuevos MD
 
 Antes de escribir el mensaje, Messaging guarda un intent en

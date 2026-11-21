@@ -13,6 +13,7 @@ import { isTokenRevoked } from '../infra/revocation.js';
 import { loggerFor } from '../logging/logger.js';
 import { UUID_RE } from '../validation.js';
 import { userRoom } from './rooms.js';
+import { registerChannelTyping, registerDirectTyping } from './typing.js';
 
 const logger = loggerFor('ws');
 
@@ -102,6 +103,7 @@ export const createSocketServer = (httpServer: HttpServer): Server => {
   direct.on('connection', (socket) => {
     const userId = socket.data.authenticatedUserId as string;
     void socket.join(userRoom(userId));
+    registerDirectTyping(socket, direct);
     logger.info({ socketId: socket.id, userId }, 'direct inbox connected');
   });
 
@@ -164,6 +166,7 @@ export const createSocketServer = (httpServer: HttpServer): Server => {
 
     socket.join(channelId);
     socket.join(userRoom(userId));
+    registerChannelTyping(socket);
     logger.info({ socketId: socket.id, userId, channelId }, 'socket connected');
 
     socket.on('disconnect', (reason) => {
