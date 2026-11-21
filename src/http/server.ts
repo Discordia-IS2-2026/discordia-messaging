@@ -21,6 +21,7 @@ import {
   sendMessage,
 } from '../data/messages.js';
 import { findBlockedWords } from '../data/word-filter.js';
+import { InvalidReplyTargetError, resolveReplyTarget, type ReplyReference } from '../data/replies.js';
 import {
   checkChannelMembership,
   requireMembership,
@@ -35,7 +36,7 @@ import type {
   ReactionEventPayload,
 } from '../infra/rabbitmq.js';
 import { loggerFor } from '../logging/logger.js';
-import { UUID_RE } from '../validation.js';
+import { TIMEUUID_RE, UUID_RE } from '../validation.js';
 import { createDirectRouter } from './direct.js';
 import { createActivityRouter } from './activity.js';
 import { createSearchRouter } from './search.js';
@@ -169,9 +170,11 @@ export const createApp = (): Express => {
       return;
     }
 
-    const { clientMsgId, content } = req.body as {
+    const { clientMsgId, content, replyToMessageId, mentionReplied } = req.body as {
       clientMsgId?: unknown;
       content?: unknown;
+      replyToMessageId?: unknown;
+      mentionReplied?: unknown;
     };
     if (typeof clientMsgId !== 'string' || clientMsgId.length === 0) {
       sendError(res, 400, 'invalid_client_msg_id', 'clientMsgId is required');
@@ -179,6 +182,20 @@ export const createApp = (): Express => {
     }
     if (!isValidContent(content)) {
       sendError(res, 400, 'invalid_content', 'content must be between 1 and 2000 characters');
+      return;
+    }
+    // Responder: replyToMessageId opcional (null = no es respuesta). mentionReplied
+    // (default true, como Discord) menciona al autor del original.
+    if (
+      replyToMessageId !== undefined &&
+      replyToMessageId !== null &&
+      (typeof replyToMessageId !== 'string' || !TIMEUUID_RE.test(replyToMessageId))
+    ) {
+      sendError(res, 400, 'invalid_reply_to', 'replyToMessageId must be a message id');
+      return;
+    }
+    if (mentionReplied !== undefined && typeof mentionReplied !== 'boolean') {
+      sendError(res, 400, 'invalid_mention_replied', 'mentionReplied must be a boolean');
       return;
     }
 
@@ -211,11 +228,41 @@ export const createApp = (): Express => {
 
       if (rejectBlockedWords(res, content, membership.blockedWords)) return;
 
+      // El mensaje citado se valida después de la membresía: sin acceso al canal
+      // no se revela si un id existe. Tiene que ser del mismo canal y no borrado.
+      let replyTo: ReplyReference | null = null;
+      if (typeof replyToMessageId === 'string') {
+        try {
+          replyTo = await resolveReplyTarget(channelId, replyToMessageId.toLowerCase());
+        } catch (replyError) {
+          if (replyError instanceof InvalidReplyTargetError) {
+            sendError(
+              res,
+              400,
+              'invalid_reply_to',
+              'the replied message does not exist, was deleted or is in another channel',
+            );
+            return;
+          }
+          throw replyError;
+        }
+      }
+
       // Validación server-side de menciones (CA1 usuarios, CA2 roles, CA3
       // @everyone): el cliente no decide a quién menciona. Sin serverId (servers
       // sin actualizar o SKIP_MEMBERSHIP_CHECK) no hay contra qué validar, así
       // que quedan vacías. resolveMentions es fail-soft: nunca lanza.
       const userCandidates = extractMentionedUserIds(content, authorId);
+      // Responder con mención (default): el autor del original pasa por la misma
+      // validación que una mención escrita (tiene que seguir siendo miembro).
+      if (
+        replyTo?.authorId &&
+        mentionReplied !== false &&
+        replyTo.authorId !== authorId.toLowerCase() &&
+        !userCandidates.includes(replyTo.authorId)
+      ) {
+        userCandidates.push(replyTo.authorId);
+      }
       const roleCandidates = extractMentionedRoleIds(content);
       const everyoneCandidate = extractMentionsEveryone(content);
       const resolved =
@@ -236,6 +283,7 @@ export const createApp = (): Express => {
         mentions: resolved.userIds,
         mentionedRoles: resolved.roleIds,
         mentionsEveryone: resolved.everyone,
+        replyTo,
       });
 
       if (await discardIfChannelDeleted(channelId, message.messageId)) {
@@ -258,6 +306,7 @@ export const createApp = (): Express => {
             mentions: message.mentions,
             mentionedRoles: message.mentionedRoles ?? [],
             mentionsEveryone: message.mentionsEveryone ?? false,
+            replyTo: message.replyTo ?? null,
             edited: message.edited,
             deleted: message.deleted,
             createdAt: message.createdAt,

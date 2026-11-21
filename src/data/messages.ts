@@ -4,6 +4,7 @@ import { config } from '../config/index.js';
 import { getCassandraClient } from '../infra/cassandra.js';
 import { loggerFor } from '../logging/logger.js';
 import { bucketFor } from './bucket.js';
+import { getReplyReferences, type ReplyReference } from './replies.js';
 import { indexSearchDocument } from './search-index.js';
 
 const logger = loggerFor('messages');
@@ -25,6 +26,11 @@ export interface Message {
   mentionedRoles?: string[];
   /** `true` si `@everyone` fue validado (CA3); ausente equivale a `false`. */
   mentionsEveryone?: boolean;
+  /**
+   * Cita del mensaje al que responde (null/ausente si no es una respuesta).
+   * Se resuelve al leer (src/data/replies.ts).
+   */
+  replyTo?: ReplyReference | null;
   edited: boolean;
   deleted: boolean;
   createdAt: string;
@@ -71,6 +77,7 @@ const redactIfDeleted = (message: Message): Message =>
         mentions: [],
         mentionedRoles: [],
         mentionsEveryone: false,
+        replyTo: null,
         reactionsCount: 0,
       }
     : message;
@@ -100,8 +107,9 @@ const INSERT_IDEMPOTENCY_CQL = `
 
 const INSERT_MESSAGE_BY_CHANNEL_CQL = `
   INSERT INTO ${KEYSPACE}.messages_by_channel
-    (channel_id, bucket, message_id, author_id, content, mentions, mentioned_roles, mentions_everyone, edited, deleted)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, false, false)
+    (channel_id, bucket, message_id, author_id, content, mentions, mentioned_roles, mentions_everyone,
+     reply_to_message_id, edited, deleted)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, false, false)
 `;
 
 const INSERT_MESSAGE_BY_ID_CQL = `
@@ -110,7 +118,8 @@ const INSERT_MESSAGE_BY_ID_CQL = `
 `;
 
 const SELECT_MESSAGE_BY_CHANNEL_CQL = `
-  SELECT author_id, content, mentions, mentioned_roles, mentions_everyone, edited, deleted
+  SELECT author_id, content, mentions, mentioned_roles, mentions_everyone, reply_to_message_id,
+    edited, deleted
   FROM ${KEYSPACE}.messages_by_channel
   WHERE channel_id = ? AND bucket = ? AND message_id = ?
 `;
@@ -148,7 +157,16 @@ export interface SendMessageInput {
   mentionedRoles?: string[];
   /** `true` si `@everyone` fue validado (CA3); default false. */
   mentionsEveryone?: boolean;
+  /** Mensaje citado, ya validado (resolveReplyTarget): mismo canal y no borrado. */
+  replyTo?: ReplyReference | null;
 }
+
+/** Cita del reply_to_message_id de una fila, o null si no es una respuesta. */
+const replyFromRow = async (value: unknown): Promise<ReplyReference | null> => {
+  if (value === null || value === undefined) return null;
+  const id = String(value);
+  return (await getReplyReferences([id])).get(id) ?? null;
+};
 
 export interface SendMessageResult {
   message: Message;
@@ -164,6 +182,7 @@ export const sendMessage = async ({
   mentions,
   mentionedRoles = [],
   mentionsEveryone = false,
+  replyTo = null,
 }: SendMessageInput): Promise<SendMessageResult> => {
   const client = getCassandraClient();
   const now = new Date();
@@ -235,6 +254,7 @@ export const sendMessage = async ({
         mentions: toUuidStringArray(row.get('mentions')),
         mentionedRoles: toUuidStringArray(row.get('mentioned_roles')),
         mentionsEveryone: (row.get('mentions_everyone') as boolean | null) === true,
+        replyTo: await replyFromRow(row.get('reply_to_message_id')),
         edited: row.get('edited') as boolean,
         deleted: row.get('deleted') as boolean,
         createdAt: TimeUuid.fromString(existing.messageId).getDate().toISOString(),
@@ -250,7 +270,18 @@ export const sendMessage = async ({
   await Promise.all([
     client.execute(
       INSERT_MESSAGE_BY_CHANNEL_CQL,
-      [channelId, bucket, messageId, authorId, content, mentions, mentionedRoles, mentionsEveryone],
+      [
+        channelId,
+        bucket,
+        messageId,
+        authorId,
+        content,
+        mentions,
+        mentionedRoles,
+        mentionsEveryone,
+        // unset en vez de null: un mensaje que no es respuesta no deja tombstone.
+        replyTo ? replyTo.messageId : types.unset,
+      ],
       { prepare: true },
     ),
     client.execute(INSERT_MESSAGE_BY_ID_CQL, [messageId, channelId, bucket, authorId], {
@@ -271,6 +302,7 @@ export const sendMessage = async ({
       mentions,
       mentionedRoles,
       mentionsEveryone,
+      replyTo,
       edited: false,
       deleted: false,
       createdAt: messageId.getDate().toISOString(),
@@ -325,6 +357,7 @@ export const editMessage = async ({
   const mentions = currentRow ? toUuidStringArray(currentRow.get('mentions')) : [];
   const mentionedRoles = currentRow ? toUuidStringArray(currentRow.get('mentioned_roles')) : [];
   const mentionsEveryone = currentRow ? currentRow.get('mentions_everyone') === true : false;
+  const replyTo = currentRow ? await replyFromRow(currentRow.get('reply_to_message_id')) : null;
 
   // Retain old postings for concurrent edits/backfills; searches recheck live content.
   await indexSearchDocument({ channelId, messageId, authorId: realAuthorId,
@@ -354,6 +387,7 @@ export const editMessage = async ({
     mentions,
     mentionedRoles,
     mentionsEveryone,
+    replyTo,
     edited: true,
     deleted,
     createdAt: TimeUuid.fromString(messageId).getDate().toISOString(),

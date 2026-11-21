@@ -30,12 +30,13 @@
   "mentions": ["uuid"],         // ids de usuarios mencionados, validados server-side
   "mentionedRoles": ["uuid"],   // ids de roles mencionados (<@&roleId>), validados server-side
   "mentionsEveryone": false,    // @everyone validado server-side (CA3)
+  "replyTo": null,              // cita del mensaje al que responde (ver Responder mensajes)
   "clientMsgId": "uuid"         // se devuelve para dedupe del reintento
 }
 ```
 
 Reglas:
-- Un mensaje con `deleted=true` se entrega delgado: `authorId`, `edited`, `deleted=true`, `content=''`, `mentions=[]`, `mentionedRoles=[]`, `mentionsEveryone=false`, `reactionsCount=0` y su `createdAt`. Es soft delete: preserva orden y paginación.
+- Un mensaje con `deleted=true` se entrega delgado: `authorId`, `edited`, `deleted=true`, `content=''`, `mentions=[]`, `mentionedRoles=[]`, `mentionsEveryone=false`, `replyTo=null`, `reactionsCount=0` y su `createdAt`. Es soft delete: preserva orden y paginación.
 - No se retornan campos internos (nunca `bucket` en la respuesta del body a los clientes, solo dentro del cursor).
 - `content` válido: 1 a 2000 caracteres; vacío solo si el mensaje viene marcado `deleted` (los adjuntos son historia optativa de otro checkpoint).
 - `mentions` es la lista de ids de usuarios mencionados **validados contra los miembros reales del servidor** (ver [Menciones](#menciones)). Es `[]` cuando no hay menciones válidas. No incluye al autor por auto-mención.
@@ -62,6 +63,25 @@ Reglas:
 - Para evaluar el permiso, Messaging manda el autor en el header `x-user-id` al endpoint interno de resolución. El endpoint devuelve los roles aceptados; Messaging descarta cualquier rol que no haya pedido.
 - **Todo el servidor (CA3):** `@everyone` se detecta como palabra completa (case-insensitive; no matchea `foo@everyone`). Se resuelve solo si el **autor** tiene `MENTION_EVERYONE` (opt-in: owner/`ADMINISTRATOR` o un rol que lo conceda). Aceptado, Servers expande a todos los miembros del servidor en `mentions` y Messaging persiste `mentionsEveryone: true` para el chip. Sin permiso, el token queda como texto plano y `mentionsEveryone: false`; el envío no falla.
 - **Fail-soft:** si la validación no se puede completar (p. ej. `discordia-servers` caído o timeout), el mensaje se persiste igual con `mentions: []` y `mentionedRoles: []`. Un fallo de validación nunca tumba el envío.
+
+## Responder mensajes
+
+Un mensaje de canal puede responder a otro **del mismo canal** (como "Responder" en Discord). Solo canales: los mensajes directos no tienen respuestas.
+
+```jsonc
+// Message.replyTo: null si no es una respuesta
+{
+  "messageId": "timeuuid",   // el mensaje citado
+  "authorId": "uuid",        // null solo si el original ya no existe (purgado)
+  "content": "extracto",     // hasta 200 caracteres (+ "…"); '' si el original está borrado
+  "mentions": ["uuid"],      // menciones del original, para mostrar @Nombre en el extracto
+  "deleted": false           // true si el original se borró: el cliente muestra "Mensaje original eliminado"
+}
+```
+
+- Se guarda solo el id (`messages_by_channel.reply_to_message_id`) y la cita **se resuelve al leer** (historial, `around`, editar, replay idempotente). Así refleja ediciones y borrados del original.
+- En `message.created` viaja la cita resuelta al enviar. Si después el original cambia, el cliente puede preferir su copia local del original si la tiene cargada.
+- **Mención al autor (`mentionReplied`, default `true`):** el autor del original se suma a `mentions` y pasa por la misma validación que una mención escrita ([Menciones](#menciones)): tiene que seguir siendo miembro. Responderse a uno mismo no se auto-menciona. Con `mentionReplied: false` la respuesta no notifica al autor del original.
 
 ## Endpoints REST
 
@@ -121,7 +141,12 @@ POST /channels/{channelId}/messages
 ```
 
 ```jsonc
-{ "clientMsgId": "uuid", "content": "texto" }
+{
+  "clientMsgId": "uuid",
+  "content": "texto",
+  "replyToMessageId": "timeuuid",  // opcional: responder a ese mensaje (null = mensaje normal)
+  "mentionReplied": true           // opcional, default true (ver Responder mensajes)
+}
 ```
 
 - `201` → Message completo. Si el `client_msg_id` ya fue procesado → `200` con el Message original (idempotente, sin duplicar).
@@ -129,6 +154,7 @@ POST /channels/{channelId}/messages
 - `403` con `code: "member_timed_out"` si el autor está aislado temporalmente (ver [Aislamiento temporal](#aislamiento-temporal-timeout)).
 - `422` `blocked_words`: el content tiene palabras prohibidas en el servidor (ver [Filtro de palabras prohibidas](#filtro-de-palabras-prohibidas)). No se persiste nada.
 - El cliente **no** manda `mentions`: el server las deriva del `content` y las valida (ver [Menciones](#menciones)).
+- `400` `invalid_reply_to`: `replyToMessageId` no es un id de mensaje, o el mensaje no existe, está borrado o es de otro canal. Se valida **después** del permiso del canal (sin acceso, `403` sin revelar si el id existe). `400` `invalid_mention_replied` si `mentionReplied` no es booleano.
 
 ### Editar mensaje (US 44 — E)
 
@@ -275,6 +301,7 @@ Exchange `discordia.messaging` (topic), mensajes en JSON con `eventId` para idem
   "mentions": ["uuid"],   // ids de usuarios mencionados, validados server-side
   "mentionedRoles": ["uuid"],   // ids de roles mencionados (<@&roleId>), validados (CA2)
   "mentionsEveryone": false,    // @everyone validado server-side (CA3)
+  "replyTo": null,     // cita del mensaje al que responde, o null (ver Responder mensajes)
   "serverId": "uuid"   // opcional: ver abajo
 }
 ```
@@ -283,7 +310,7 @@ Exchange `discordia.messaging` (topic), mensajes en JSON con `eventId` para idem
 - `message.updated` — edit (`content`, `edited=true`). Mismos campos que `message.created`, sin `clientMsgId`.
 - `message.deleted` — soft delete (`deleted=true`). Mismos campos que `message.updated`.
 
-`mentions`, `mentionedRoles` y `mentionsEveryone` viajan **solo en `message.created`**: editar o eliminar un mensaje no recalcula las menciones ni re-notifica (fuera de alcance, ver ADR-0002). `mentions` incluye a los miembros expandidos de `mentionedRoles` y de `@everyone`.
+`mentions`, `mentionedRoles`, `mentionsEveryone` y `replyTo` viajan **solo en `message.created`**: editar o eliminar un mensaje no recalcula las menciones ni re-notifica (fuera de alcance, ver ADR-0002). `mentions` incluye a los miembros expandidos de `mentionedRoles` y de `@everyone`.
 
 **`serverId` (opcional) en `message.created`, `message.updated` y `message.deleted`:** servidor dueño del canal. Sale del chequeo de membresía que el handler ya hace contra `discordia-servers` (`check-membership`, ver abajo); no se hace ninguna llamada extra para obtenerlo. El campo **no está presente** (no viene `null`) cuando servers no lo devuelve o no es un UUID válido (un servers sin actualizar), o con `SKIP_MEMBERSHIP_CHECK=true`. Los consumidores tienen que tolerar su ausencia.
 

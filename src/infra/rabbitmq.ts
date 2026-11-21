@@ -4,6 +4,7 @@ import type { ConsumeMessage } from 'amqplib';
 import { types } from 'cassandra-driver';
 
 import { config } from '../config/index.js';
+import type { ReplyReference } from '../data/replies.js';
 import { loggerFor } from '../logging/logger.js';
 import { getCassandraClient } from './cassandra.js';
 import { RabbitMQConnection } from './rabbitmq-connection.js';
@@ -150,6 +151,8 @@ export interface MessageCreatedEventPayload {
   mentionedRoles: string[];
   /** `true` si `@everyone` fue aceptado server-side (CA3). */
   mentionsEveryone: boolean;
+  /** Cita del mensaje al que responde, o null (src/data/replies.ts). */
+  replyTo: ReplyReference | null;
   edited: boolean;
   deleted: boolean;
   createdAt: string;

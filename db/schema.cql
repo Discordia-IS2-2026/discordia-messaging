@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS messages_by_channel (
     mentions     set<uuid>,    -- ids de usuarios mencionados, validados server-side
     mentioned_roles set<uuid>, -- ids de roles mencionados (CA2), validados server-side
     mentions_everyone boolean,  -- @everyone validado server-side (CA3)
+    reply_to_message_id timeuuid, -- mensaje del mismo canal al que responde (null si no es respuesta)
     edited       boolean,
     deleted      boolean,
     PRIMARY KEY ((channel_id, bucket), message_id)

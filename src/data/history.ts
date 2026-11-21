@@ -10,6 +10,7 @@ import {
   toUuidStringArray,
   type Message,
 } from './messages.js';
+import { getReplyReferences, type ReplyReference } from './replies.js';
 
 const logger = loggerFor('history');
 const KEYSPACE = config.cassandra.keyspace;
@@ -67,12 +68,14 @@ interface RawMessage {
   mentions: string[];
   mentionedRoles: string[];
   mentionsEveryone: boolean;
+  replyToMessageId: string | null;
   edited: boolean;
   deleted: boolean;
 }
 
 const SELECT_MESSAGES_BASE = `
-  SELECT message_id, author_id, content, mentions, mentioned_roles, mentions_everyone, edited, deleted
+  SELECT message_id, author_id, content, mentions, mentioned_roles, mentions_everyone,
+    reply_to_message_id, edited, deleted
   FROM ${KEYSPACE}.messages_by_channel
   WHERE channel_id = ? AND bucket = ?
 `;
@@ -83,6 +86,17 @@ const selectMessagesCql = (bound: 'lt' | 'gt' | null): string =>
     : bound === 'gt'
       ? `${SELECT_MESSAGES_BASE} AND message_id > ? LIMIT ?`
       : `${SELECT_MESSAGES_BASE} LIMIT ?`;
+
+const replyIdFromRow = (value: unknown): string | null =>
+  value === null || value === undefined ? null : String(value);
+
+/** Citas de los mensajes de la página que son respuestas (los borrados no muestran la suya). */
+const replyReferencesFor = (rows: RawMessage[]): Promise<Map<string, ReplyReference>> =>
+  getReplyReferences(
+    rows
+      .filter((row) => !row.deleted && row.replyToMessageId !== null)
+      .map((row) => row.replyToMessageId!),
+  );
 
 const fetchBucketPage = async (
   channelId: string,
@@ -110,6 +124,7 @@ const fetchBucketPage = async (
     mentions: toUuidStringArray(row.get('mentions')),
     mentionedRoles: toUuidStringArray(row.get('mentioned_roles')),
     mentionsEveryone: row.get('mentions_everyone') === true,
+    replyToMessageId: replyIdFromRow(row.get('reply_to_message_id')),
     edited: row.get('edited') as boolean,
     deleted: row.get('deleted') as boolean,
   }));
@@ -139,7 +154,12 @@ const reactionCountsByIds = async (messageIds: string[]): Promise<Map<string, nu
   return counts;
 };
 
-const toWireMessage = (raw: RawMessage, channelId: string, reactionsCount: number): Message => {
+const toWireMessage = (
+  raw: RawMessage,
+  channelId: string,
+  reactionsCount: number,
+  replies: ReadonlyMap<string, ReplyReference>,
+): Message => {
   const messageId = raw.messageId.toString();
   const createdAt = createdAtForMessageId(messageId);
   if (raw.deleted) {
@@ -153,6 +173,7 @@ const toWireMessage = (raw: RawMessage, channelId: string, reactionsCount: numbe
       mentions: [],
       mentionedRoles: [],
       mentionsEveryone: false,
+      replyTo: null,
       createdAt,
       reactionsCount: 0,
     };
@@ -165,6 +186,7 @@ const toWireMessage = (raw: RawMessage, channelId: string, reactionsCount: numbe
     mentions: raw.mentions,
     mentionedRoles: raw.mentionedRoles,
     mentionsEveryone: raw.mentionsEveryone,
+    replyTo: raw.replyToMessageId ? (replies.get(raw.replyToMessageId) ?? null) : null,
     edited: raw.edited,
     deleted: false,
     createdAt,
@@ -235,12 +257,15 @@ export const getMessages = async ({
     return { items: [], nextCursor: null, prevCursor: null };
   }
 
-  const counts = await reactionCountsByIds(raw.map((r) => r.messageId.toString()));
+  const [counts, replies] = await Promise.all([
+    reactionCountsByIds(raw.map((r) => r.messageId.toString())),
+    replyReferencesFor(raw),
+  ]);
 
   // El clustering es DESC; se revierte para entregar la página cronológica ascendente (CA3).
   raw.reverse();
   const items = raw.map((r) =>
-    toWireMessage(r, channelId, counts.get(r.messageId.toString()) ?? 0),
+    toWireMessage(r, channelId, counts.get(r.messageId.toString()) ?? 0, replies),
   );
 
   if (direction === 'after') {
@@ -284,12 +309,16 @@ export const getMessagesAround = async (
     mentions: toUuidStringArray(row.get('mentions')),
     mentionedRoles: toUuidStringArray(row.get('mentioned_roles')),
     mentionsEveryone: row.get('mentions_everyone') === true,
+    replyToMessageId: replyIdFromRow(row.get('reply_to_message_id')),
     edited: row.get('edited') as boolean,
     deleted: row.get('deleted') as boolean,
   };
-  const counts = await reactionCountsByIds([messageId]);
+  const [counts, replies] = await Promise.all([
+    reactionCountsByIds([messageId]),
+    replyReferencesFor([raw]),
+  ]);
   return {
-    items: [...before.items, toWireMessage(raw, channelId, counts.get(messageId) ?? 0), ...after.items],
+    items: [...before.items, toWireMessage(raw, channelId, counts.get(messageId) ?? 0, replies), ...after.items],
     nextCursor: before.nextCursor,
     prevCursor: null,
   };
