@@ -5,6 +5,15 @@ const state = vi.hoisted(() => ({
   messageRows: [] as Array<Array<Record<string, unknown>>>,
   countRows: [] as Array<Record<string, unknown>>,
   executed: [] as Array<{ cql: string; params: unknown[] }>,
+  replies: new Map<string, unknown>(),
+  replyLookups: [] as string[][],
+}));
+
+vi.mock('./replies.js', () => ({
+  getReplyReferences: vi.fn(async (ids: string[]) => {
+    state.replyLookups.push([...ids]);
+    return new Map(ids.flatMap((id) => (state.replies.has(id) ? [[id, state.replies.get(id)]] : [])));
+  }),
 }));
 
 vi.mock('../infra/cassandra.js', () => ({
@@ -273,5 +282,65 @@ describe('getMessagesAround', () => {
   it('does not fabricate a message that was removed after search', async () => {
     state.messageRows = [[], [], []];
     expect(await getMessagesAround(CHANNEL, uuidOf(50).toString())).toBeNull();
+  });
+});
+
+describe('getMessages con respuestas', () => {
+  const ORIGINAL = uuidOf(1);
+  const reply = {
+    messageId: ORIGINAL.toString(),
+    authorId: MENTIONED,
+    content: 'el original',
+    mentions: [],
+    deleted: false,
+  };
+
+  beforeEach(() => {
+    state.messageRows = [];
+    state.countRows = [];
+    state.executed = [];
+    state.replies = new Map([[ORIGINAL.toString(), reply]]);
+    state.replyLookups = [];
+  });
+
+  it('adjunta la cita a las respuestas y deja replyTo null en el resto', async () => {
+    state.messageRows.push([
+      messageRow({ message_id: uuidOf(3), reply_to_message_id: ORIGINAL }),
+      messageRow({ message_id: uuidOf(2) }),
+    ]);
+
+    const page = await getMessages({ channelId: CHANNEL, cursor: uuidOf(9).toString() });
+
+    expect(state.executed[0]!.cql).toContain('reply_to_message_id');
+    expect(state.replyLookups).toEqual([[ORIGINAL.toString()]]);
+    expect(page.items.map((item) => item.replyTo)).toEqual([null, reply]);
+  });
+
+  it('un mensaje borrado no entrega su cita ni la busca', async () => {
+    state.messageRows.push([
+      messageRow({ message_id: uuidOf(3), reply_to_message_id: ORIGINAL, deleted: true }),
+    ]);
+
+    const page = await getMessages({ channelId: CHANNEL, cursor: uuidOf(9).toString() });
+
+    expect(state.replyLookups).toEqual([[]]);
+    expect(page.items[0]!.replyTo).toBeNull();
+  });
+
+  it('getMessagesAround también resuelve la cita del mensaje buscado', async () => {
+    const target = uuidOf(5);
+    // target, página "before" (vacía + sondeo) y página "after" (vacía).
+    state.messageRows.push(
+      [messageRow({ message_id: target, reply_to_message_id: ORIGINAL })],
+      [],
+      [],
+      [],
+      [],
+      [],
+    );
+
+    const page = await getMessagesAround(CHANNEL, target.toString());
+
+    expect(page?.items.find((item) => item.messageId === target.toString())?.replyTo).toEqual(reply);
   });
 });

@@ -3,6 +3,18 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('./search-index.js', () => ({ indexSearchDocument: vi.fn().mockResolvedValue(undefined) }));
 
+const REPLIED = '0b1c7e40-c6d1-11f0-8de9-0242ac120002';
+const replyRef = vi.hoisted(() => ({
+  messageId: '0b1c7e40-c6d1-11f0-8de9-0242ac120002',
+  authorId: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',
+  content: 'el original',
+  mentions: [] as string[],
+  deleted: false,
+}));
+vi.mock('./replies.js', () => ({
+  getReplyReferences: vi.fn(async (ids: string[]) => new Map(ids.map((id) => [id, { ...replyRef, messageId: id }]))),
+}));
+
 const state = vi.hoisted(() => ({
   idempotencyApplied: true as boolean,
   storedContextRaw: undefined as string | undefined,
@@ -11,6 +23,7 @@ const state = vi.hoisted(() => ({
   currentRow: undefined as Record<string, unknown> | undefined,
   countRow: undefined as Record<string, unknown> | undefined,
   executed: [] as string[],
+  params: [] as unknown[][],
 }));
 
 vi.mock('../infra/cassandra.js', () => {
@@ -21,8 +34,9 @@ vi.mock('../infra/cassandra.js', () => {
 
   return {
     getCassandraClient: () => ({
-      execute: vi.fn(async (cql: string) => {
+      execute: vi.fn(async (cql: string, params?: unknown[]) => {
         state.executed.push(cql);
+        state.params.push(params ?? []);
         if (cql.includes('idempotency_store')) {
           return {
             wasApplied: () => state.idempotencyApplied,
@@ -72,6 +86,68 @@ describe('sendMessage', () => {
     state.currentRow = undefined;
     state.countRow = undefined;
     state.executed = [];
+    state.params = [];
+  });
+
+  /** Parámetros del INSERT en messages_by_channel. */
+  const insertParams = () =>
+    state.params[state.executed.findIndex((cql) => cql.includes('INSERT INTO') && cql.includes('messages_by_channel'))]!;
+
+  it('guarda reply_to_message_id y devuelve la cita si es una respuesta', async () => {
+    const result = await sendMessage({
+      channelId: CHANNEL,
+      authorId: AUTHOR,
+      content: 'respuesta',
+      clientMsgId: 'client-reply',
+      mentions: [],
+      replyTo: replyRef,
+    });
+
+    expect(insertParams().at(-1)).toBe(REPLIED);
+    expect(result.message.replyTo).toEqual(replyRef);
+  });
+
+  it('un mensaje que no es respuesta no escribe la columna (unset, sin tombstone)', async () => {
+    const result = await sendMessage({
+      channelId: CHANNEL,
+      authorId: AUTHOR,
+      content: 'hola',
+      clientMsgId: 'client-plain',
+      mentions: [],
+    });
+
+    expect(insertParams().at(-1)).toBe(types.unset);
+    expect(result.message.replyTo).toBeNull();
+  });
+
+  it('el replay devuelve la cita guardada', async () => {
+    state.idempotencyApplied = false;
+    state.storedContextRaw = JSON.stringify({
+      type: 'message.send',
+      channelId: CHANNEL,
+      bucket: 202609,
+      messageId: MESSAGE_ID.toString(),
+      status: 'persisted',
+    });
+    state.byChannelRow = {
+      author_id: uuidRow(AUTHOR),
+      content: 'respuesta',
+      mentions: null,
+      reply_to_message_id: types.TimeUuid.fromString(REPLIED),
+      edited: false,
+      deleted: false,
+    };
+
+    const result = await sendMessage({
+      channelId: CHANNEL,
+      authorId: AUTHOR,
+      content: 'respuesta',
+      clientMsgId: 'client-reply',
+      mentions: [],
+    });
+
+    expect(result.wasReplayed).toBe(true);
+    expect(result.message.replyTo).toEqual({ ...replyRef, messageId: REPLIED });
   });
 
   it('persiste con LWT y devuelve el mensaje nuevo (wasReplayed=false)', async () => {
@@ -246,6 +322,7 @@ describe('editMessage', () => {
       authorId: AUTHOR,
       newContent: 'nuevo texto',
     });
+    expect(result?.replyTo).toBeNull();
 
     expect(result).toMatchObject({
       messageId: MESSAGE_ID.toString(),
@@ -363,5 +440,25 @@ describe('getMessageForReport', () => {
     state.indexRow = { channel_id: uuidRow(CHANNEL), bucket: 202609, author_id: uuidRow(AUTHOR) };
     state.currentRow = { author_id: uuidRow(AUTHOR), content: 'x', deleted: true };
     await expect(getMessageForReport(MESSAGE_ID.toString())).resolves.toBeNull();
+  });
+});
+
+describe('editMessage de una respuesta', () => {
+  it('devuelve la cita vigente', async () => {
+    state.indexRow = { channel_id: uuidRow(CHANNEL), bucket: 202609, author_id: uuidRow(AUTHOR) };
+    state.currentRow = {
+      deleted: false,
+      mentions: null,
+      reply_to_message_id: types.TimeUuid.fromString(REPLIED),
+    };
+    state.countRow = { count: types.Long.fromNumber(0) };
+
+    const result = await editMessage({
+      messageId: MESSAGE_ID.toString(),
+      authorId: AUTHOR,
+      newContent: 'editada',
+    });
+
+    expect(result?.replyTo).toEqual({ ...replyRef, messageId: REPLIED });
   });
 });
