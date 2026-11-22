@@ -4,6 +4,7 @@ import { loggerFor } from '../logging/logger.js';
 import { deleteMediaObjects } from '../infra/media.js';
 import { attachmentsFromColumn, objectKeyForAttachment } from './attachments.js';
 import { bucketFor, currentBucket } from './bucket.js';
+import { purgeChannelPins, purgeMessagePin } from './pins.js';
 import { purgePoll } from './polls.js';
 
 const logger = loggerFor('purge');
@@ -45,7 +46,7 @@ export const firstBucketToPurge = (channelCreatedAt: Date | undefined): number =
     ? bucketFor(new Date(channelCreatedAt.getTime() - CLOCK_SKEW_MS))
     : config.purgeFloorBucket;
 
-/** Borra un mensaje y todo lo que cuelga de él: reacciones, encuesta, índice por id y la fila. */
+/** Borra un mensaje y todo lo que cuelga de él: reacciones, encuesta, fijado, índice por id y la fila. */
 export const purgeMessage = async (
   channelId: string,
   bucket: number,
@@ -54,6 +55,7 @@ export const purgeMessage = async (
   const client = getCassandraClient();
   await client.execute(DELETE_REACTIONS_CQL, [messageId], { prepare: true });
   await purgePoll(messageId);
+  await purgeMessagePin(channelId, messageId);
   await client.execute(DELETE_MESSAGE_INDEX_CQL, [messageId], { prepare: true });
   await client.execute(DELETE_MESSAGE_CQL, [channelId, bucket, messageId], { prepare: true });
 };
@@ -111,6 +113,8 @@ export const purgeChannel = async (
     } while (pageState);
     await client.execute(DELETE_PARTITION_CQL, [channelId, bucket], { prepare: true });
   }
+  // Los fijados son una sola partición por canal: se borran al final, con los mensajes ya purgados.
+  await purgeChannelPins(channelId);
 
   logger.info({ channelId, buckets: buckets.length, messages }, 'channel messages purged');
   return { buckets: buckets.length, messages };

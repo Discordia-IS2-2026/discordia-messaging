@@ -11,6 +11,7 @@ const state = vi.hoisted(() => ({
   outbox: new Map<string, Record<string, unknown>>(),
   reactions: new Map<string, Record<string, unknown>>(),
   blocks: new Set<string>(),
+  pins: new Map<string, Record<string, unknown>>(),
   failBlockCheck: false,
   failInbox: false,
   failOutbox: false,
@@ -125,6 +126,14 @@ vi.mock('../infra/cassandra.js', () => {
             if (state.failMessage) { state.failMessage = false; throw new Error('message write failed'); }
             const key = params.slice(0, 3).join(':');
             if (state.messages.has(key)) return result();
+            if (cql.includes('system_type')) {
+              state.messages.set(key, {
+                conversation_id: uuid(params[0]), bucket: params[1], message_id: timeuuid(params[2]),
+                author_id: uuid(params[3]), content: '', attachments: null,
+                system_type: params[4], system_ref: timeuuid(params[5]), edited: false, deleted: false,
+              });
+              return result([], true);
+            }
             state.messages.set(key, {
               conversation_id: uuid(params[0]), bucket: params[1], message_id: timeuuid(params[2]),
               author_id: uuid(params[3]), content: params[4], attachments: column(params[5]), edited: false, deleted: false,
@@ -150,6 +159,19 @@ vi.mock('../infra/cassandra.js', () => {
           filtered.sort((a, b) => (millis(a.message_id) - millis(b.message_id)) * (cql.includes(' ASC') ? 1 : -1));
           return result(filtered.slice(0, Number(params.at(-1))));
         }
+        if (cql.includes('.direct_pins_by_conversation')) {
+          if (cql.startsWith('INSERT')) {
+            state.pins.set(`${params[0]}:${params[1]}`, {
+              conversation_id: uuid(params[0]), message_id: timeuuid(params[1]),
+              pinned_by: uuid(params[2]), pinned_at: params[3],
+            });
+            return result();
+          }
+          if (cql.startsWith('DELETE')) { state.pins.delete(`${params[0]}:${params[1]}`); return result(); }
+          const rows = [...state.pins.values()].filter((value) => String(value.conversation_id) === params[0]);
+          return result(cql.includes('message_id = ?')
+            ? rows.filter((value) => String(value.message_id) === params[1]) : rows);
+        }
         throw new Error(`unexpected CQL ${cql}`);
       },
     }),
@@ -160,8 +182,9 @@ import {
   changeDirectReaction, deleteDirectMessage, directConversationId, editDirectMessage,
   getDirectConversation, getDirectHistory, getDirectMessage, getDirectReactions,
   listDirectConversations, sendDirectMessage,
-  recoverDirectSend, completeDirectEvent,
+  recoverDirectSend, completeDirectEvent, pinDirectMessage, createDirectSystemMessage,
 } from './direct.js';
+import { deleteDirectPin, listDirectPins } from './direct-pins.js';
 import { isDirectBlocked, setDirectBlock } from './direct-blocks.js';
 import { pendingDirectEvents } from './direct-outbox.js';
 import { DirectEventRelay } from '../jobs/direct-event-relay.js';
@@ -180,7 +203,7 @@ beforeEach(() => {
   state.keys.clear(); state.reactions.clear(); state.executed = []; state.failInbox = false;
   state.outbox.clear(); state.failOutbox = false; state.failMessage = false;
   state.failReceipt = false; state.failRemoval = false;
-  state.blocks.clear(); state.failBlockCheck = false;
+  state.blocks.clear(); state.failBlockCheck = false; state.pins.clear();
 });
 
 describe('durable DM event delivery', () => {
@@ -491,5 +514,59 @@ describe('private message operations', () => {
     const { conversation } = await send();
     await expect(getDirectHistory({ conversation, direction: 'after', limit: 10 })).rejects.toThrow('requires a cursor');
     await expect(getDirectHistory({ conversation, direction: 'before', limit: 10, cursor: 'bad' })).rejects.toThrow('invalid cursor');
+  });
+});
+
+describe('direct pinned messages', () => {
+  it('either participant pins a message by the other one, idempotently, and history marks it', async () => {
+    const { conversation, message } = await send();
+    const first = await pinDirectMessage(conversation, message.messageId, B);
+    expect(first).toMatchObject({ created: true, pin: { messageId: message.messageId, pinnedBy: B } });
+    const again = await pinDirectMessage(conversation, message.messageId, A);
+    expect(again).toEqual({ created: false, pin: first.pin });
+    expect((await listDirectPins(conversation.conversationId)).map((pin) => pin.pinnedBy)).toEqual([B]);
+
+    const history = await getDirectHistory({ conversation, direction: 'before', limit: 10 });
+    expect(history.items[0]).toMatchObject({ messageId: message.messageId, pinned: true });
+
+    expect(await deleteDirectPin(conversation.conversationId, message.messageId)).toBe(true);
+    expect(await deleteDirectPin(conversation.conversationId, message.messageId)).toBe(false);
+  });
+
+  it('rejects deleted messages, blocked conversations and the pin limit', async () => {
+    const { conversation, message } = await send();
+    await setDirectBlock(B, A, true);
+    await expect(pinDirectMessage(conversation, message.messageId, A))
+      .rejects.toMatchObject({ status: 403, code: 'direct_message_blocked' });
+    await setDirectBlock(B, A, false);
+
+    for (let i = 0; i < 50; i += 1) {
+      state.pins.set(`${conversation.conversationId}:p${i}`, {
+        conversation_id: { toString: () => conversation.conversationId },
+        message_id: { toString: () => `p${i}` }, pinned_by: { toString: () => B },
+        pinned_at: new Date('2026-01-01T00:00:00Z'),
+      });
+    }
+    await expect(pinDirectMessage(conversation, message.messageId, A))
+      .rejects.toMatchObject({ status: 409, code: 'pin_limit_reached' });
+
+    state.pins.clear();
+    await deleteDirectMessage(conversation.conversationId, message.messageId, A);
+    await expect(pinDirectMessage(conversation, message.messageId, A)).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('the pin notice is a system message: in history, never editable nor pinnable', async () => {
+    const { conversation, message } = await send();
+    const notice = await createDirectSystemMessage(
+      conversation.conversationId, B, { type: 'pin', pinnedMessageId: message.messageId },
+    );
+    expect(notice).toMatchObject({ authorId: B, content: '', system: { type: 'pin', pinnedMessageId: message.messageId } });
+    const history = await getDirectHistory({ conversation, direction: 'before', limit: 10 });
+    expect(history.items.find((item) => item.messageId === notice.messageId))
+      .toMatchObject({ content: '', system: notice.system });
+    await expect(editDirectMessage(conversation.conversationId, notice.messageId, B, 'x'))
+      .rejects.toMatchObject({ status: 400, code: 'system_message_not_editable' });
+    await expect(pinDirectMessage(conversation, notice.messageId, A))
+      .rejects.toMatchObject({ status: 400, code: 'system_message_not_pinnable' });
   });
 });

@@ -62,8 +62,10 @@ vi.mock('../infra/cassandra.js', () => {
 });
 
 import {
+  createSystemMessage,
   ForbiddenMessageActionError,
   PollNotEditableError,
+  SystemMessageNotEditableError,
   deleteMessage,
   editMessage,
   getMessageForReport,
@@ -424,6 +426,16 @@ describe('editMessage', () => {
     expect(state.executed.some((cql) => cql.includes('UPDATE'))).toBe(false);
   });
 
+  it('no edita un aviso del sistema', async () => {
+    state.indexRow = { channel_id: uuidRow(CHANNEL), bucket: 202609, author_id: uuidRow(AUTHOR) };
+    state.currentRow = { system_type: 'pin', deleted: false };
+
+    await expect(
+      editMessage({ messageId: MESSAGE_ID.toString(), authorId: AUTHOR, newContent: 'x' }),
+    ).rejects.toBeInstanceOf(SystemMessageNotEditableError);
+    expect(state.executed.some((cql) => cql.includes('UPDATE'))).toBe(false);
+  });
+
   it('actualiza el contenido y devuelve el mensaje editado con reactionsCount', async () => {
     state.indexRow = {
       channel_id: uuidRow(CHANNEL),
@@ -580,5 +592,33 @@ describe('editMessage de una respuesta', () => {
     });
 
     expect(result?.replyTo).toEqual({ ...replyRef, messageId: REPLIED });
+  });
+});
+
+describe('createSystemMessage', () => {
+  beforeEach(() => {
+    state.executed = [];
+    state.params = [];
+  });
+
+  it('guarda el aviso sin texto en el canal y en el índice por id, sin indexarlo para buscar', async () => {
+    vi.mocked(indexSearchDocument).mockClear();
+    const message = await createSystemMessage({
+      channelId: CHANNEL,
+      authorId: AUTHOR,
+      system: { type: 'pin', pinnedMessageId: REPLIED },
+    });
+
+    expect(message).toMatchObject({
+      channelId: CHANNEL,
+      authorId: AUTHOR,
+      content: '',
+      deleted: false,
+      system: { type: 'pin', pinnedMessageId: REPLIED },
+    });
+    const insert = state.executed.findIndex((cql) => cql.includes('INSERT INTO') && cql.includes('messages_by_channel'));
+    expect(state.params[insert]!.slice(4)).toEqual(['pin', REPLIED]);
+    expect(state.executed.some((cql) => cql.includes('INSERT INTO') && cql.includes('messages_by_id'))).toBe(true);
+    expect(indexSearchDocument).not.toHaveBeenCalled();
   });
 });

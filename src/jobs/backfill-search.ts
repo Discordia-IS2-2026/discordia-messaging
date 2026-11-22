@@ -13,13 +13,14 @@ export async function backfillSearch(client: Client): Promise<number> {
   let pageState: string | undefined;
   do {
     const page = await client.execute(
-      `SELECT channel_id, message_id, author_id, content, deleted
+      `SELECT channel_id, message_id, author_id, content, deleted, system_type
       FROM ${config.cassandra.keyspace}.messages_by_channel`,
       [],
       { fetchSize: 100, pageState },
     );
     for (const row of page.rows) {
-      if (row.get("deleted")) continue;
+      // Los avisos del sistema no tienen texto ni se buscan por autor.
+      if (row.get("deleted") || row.get("system_type")) continue;
       await indexSearchDocument({
         channelId: String(row.get("channel_id")),
         messageId: String(row.get("message_id")),

@@ -6,6 +6,7 @@ import { types } from 'cassandra-driver';
 import { config } from '../config/index.js';
 import type { Poll } from '../data/polls.js';
 import type { MessageAttachment } from '../data/attachments.js';
+import type { Message } from '../data/messages.js';
 import type { ReplyReference } from '../data/replies.js';
 import { loggerFor } from '../logging/logger.js';
 import { getCassandraClient } from './cassandra.js';
@@ -207,6 +208,28 @@ export interface PollUpdatedEventPayload {
   /** Quién votó, quitó su voto o la terminó. */
   userId: string;
   poll: Poll;
+  serverId?: string;
+}
+
+/** Un mensaje del canal quedó fijado: lleva el mensaje para sumarlo a la lista sin recargarla. */
+export interface MessagePinnedEventPayload {
+  channelId: string;
+  messageId: string;
+  /** Quién lo fijó. */
+  userId: string;
+  pinnedAt: string;
+  message: Message;
+  /** Aviso "X fijó un mensaje" que quedó en el canal (null si no se pudo crear). */
+  systemMessage: Message | null;
+  serverId?: string;
+}
+
+/** Se desfijó un mensaje (a mano o porque se borró). */
+export interface MessageUnpinnedEventPayload {
+  channelId: string;
+  messageId: string;
+  /** Quién lo desfijó (o borró el mensaje). */
+  userId: string;
   serverId?: string;
 }
 

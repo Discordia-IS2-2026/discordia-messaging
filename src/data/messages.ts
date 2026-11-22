@@ -13,6 +13,22 @@ const logger = loggerFor('messages');
 const { TimeUuid } = types;
 const KEYSPACE = config.cassandra.keyspace;
 
+/**
+ * Aviso del sistema (como los de Discord): un mensaje sin texto propio que la UI
+ * muestra como "X fijó un mensaje en este canal". Lo genera el servicio, nunca
+ * el cliente; no se edita ni se fija, pero su autor (quien fijó) lo puede borrar.
+ */
+export interface SystemMessageInfo {
+  type: 'pin';
+  /** El mensaje que se fijó. */
+  pinnedMessageId: string;
+}
+
+export const systemFromColumns = (type: unknown, ref: unknown): SystemMessageInfo | undefined =>
+  type === 'pin' && ref !== null && ref !== undefined
+    ? { type: 'pin', pinnedMessageId: String(ref) }
+    : undefined;
+
 /** Wire-format Message entity (docs/contracts/mensajeria.contract.md). */
 export interface Message {
   messageId: string;
@@ -39,6 +55,13 @@ export interface Message {
   attachments?: MessageAttachment[];
   edited: boolean;
   deleted: boolean;
+  /**
+   * Fijado en el canal (src/data/pins.ts). Lo completa el historial; ausente
+   * equivale a `false` (mensajes recién enviados, borrados y DMs).
+   */
+  pinned?: boolean;
+  /** Solo en los avisos del sistema (ver SystemMessageInfo). */
+  system?: SystemMessageInfo;
   createdAt: string;
   reactionsCount: number;
   /**
@@ -54,6 +77,14 @@ export class ForbiddenMessageActionError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'ForbiddenMessageActionError';
+  }
+}
+
+/** Los avisos del sistema no se editan; la capa HTTP lo mapea a 400. */
+export class SystemMessageNotEditableError extends Error {
+  constructor(message = 'system messages cannot be edited') {
+    super(message);
+    this.name = 'SystemMessageNotEditableError';
   }
 }
 
@@ -135,7 +166,7 @@ const INSERT_MESSAGE_BY_ID_CQL = `
 
 const SELECT_MESSAGE_BY_CHANNEL_CQL = `
   SELECT author_id, content, mentions, mentioned_roles, mentions_everyone, reply_to_message_id,
-    has_poll, attachments, edited, deleted
+    has_poll, system_type, attachments, edited, deleted
   FROM ${KEYSPACE}.messages_by_channel
   WHERE channel_id = ? AND bucket = ? AND message_id = ?
 `;
@@ -389,6 +420,9 @@ export const editMessage = async ({
   if (currentRow?.get('has_poll') === true) {
     throw new PollNotEditableError();
   }
+  if (currentRow?.get('system_type')) {
+    throw new SystemMessageNotEditableError();
+  }
   const deleted = currentRow ? (currentRow.get('deleted') as boolean) : false;
   // Editar no recalcula menciones (fuera de alcance re-notificar por edición):
   // se devuelven las persistidas tal cual.
@@ -533,5 +567,54 @@ export const getMessageForReport = async (messageId: string): Promise<MessageFor
     authorId: (row.get('author_id') as types.Uuid).toString(),
     content: row.get('content') as string,
     createdAt: createdAtForMessageId(messageId),
+  };
+};
+
+const INSERT_SYSTEM_MESSAGE_CQL = `
+  INSERT INTO ${KEYSPACE}.messages_by_channel
+    (channel_id, bucket, message_id, author_id, content, system_type, system_ref, edited, deleted)
+  VALUES (?, ?, ?, ?, '', ?, ?, false, false)
+`;
+
+/**
+ * Agrega un aviso del sistema al canal (p. ej. "X fijó un mensaje"). Va al
+ * historial como cualquier mensaje, con `authorId` = quien hizo la acción, y al
+ * índice por id (así su autor lo puede borrar). No se indexa para la búsqueda
+ * ni publica message.created: no notifica ni cuenta como actividad.
+ */
+export const createSystemMessage = async (input: {
+  channelId: string;
+  authorId: string;
+  system: SystemMessageInfo;
+}): Promise<Message> => {
+  const client = getCassandraClient();
+  const now = new Date();
+  const messageId = TimeUuid.fromDate(now);
+  const bucket = bucketFor(now);
+  await client.execute(
+    INSERT_SYSTEM_MESSAGE_CQL,
+    [input.channelId, bucket, messageId, input.authorId, input.system.type, input.system.pinnedMessageId],
+    { prepare: true },
+  );
+  await client.execute(
+    INSERT_MESSAGE_BY_ID_CQL,
+    [messageId, input.channelId, bucket, input.authorId],
+    { prepare: true },
+  );
+  return {
+    messageId: messageId.toString(),
+    channelId: input.channelId,
+    authorId: input.authorId,
+    content: '',
+    mentions: [],
+    mentionedRoles: [],
+    mentionsEveryone: false,
+    replyTo: null,
+    attachments: [],
+    edited: false,
+    deleted: false,
+    system: input.system,
+    createdAt: now.toISOString(),
+    reactionsCount: 0,
   };
 };

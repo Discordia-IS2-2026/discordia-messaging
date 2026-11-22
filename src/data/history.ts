@@ -8,9 +8,12 @@ import { currentBucket, nextBucket, previousBucket } from './bucket.js';
 import {
   bucketForMessageId,
   createdAtForMessageId,
+  systemFromColumns,
   toUuidStringArray,
   type Message,
+  type SystemMessageInfo,
 } from './messages.js';
+import { getPinnedMessageIds } from './pins.js';
 import { getPolls, type Poll } from './polls.js';
 import { getReplyReferences, type ReplyReference } from './replies.js';
 
@@ -72,6 +75,7 @@ interface RawMessage {
   mentionsEveryone: boolean;
   replyToMessageId: string | null;
   hasPoll: boolean;
+  system: SystemMessageInfo | undefined;
   attachments: MessageAttachment[];
   edited: boolean;
   deleted: boolean;
@@ -79,7 +83,7 @@ interface RawMessage {
 
 const SELECT_MESSAGES_BASE = `
   SELECT message_id, author_id, content, mentions, mentioned_roles, mentions_everyone,
-    reply_to_message_id, has_poll, attachments, edited, deleted
+    reply_to_message_id, has_poll, system_type, system_ref, attachments, edited, deleted
   FROM ${KEYSPACE}.messages_by_channel
   WHERE channel_id = ? AND bucket = ?
 `;
@@ -106,6 +110,21 @@ const replyReferencesFor = (rows: RawMessage[]): Promise<Map<string, ReplyRefere
 const pollsFor = (rows: RawMessage[]): Promise<Map<string, Poll>> =>
   getPolls(rows.filter((row) => !row.deleted && row.hasPoll).map((row) => row.messageId.toString()));
 
+const rawFromRow = (row: types.Row): RawMessage => ({
+  messageId: row.get('message_id') as types.Uuid,
+  authorId: row.get('author_id') as types.Uuid,
+  content: row.get('content') as string,
+  mentions: toUuidStringArray(row.get('mentions')),
+  mentionedRoles: toUuidStringArray(row.get('mentioned_roles')),
+  mentionsEveryone: row.get('mentions_everyone') === true,
+  replyToMessageId: replyIdFromRow(row.get('reply_to_message_id')),
+  hasPoll: row.get('has_poll') === true,
+  system: systemFromColumns(row.get('system_type'), row.get('system_ref')),
+  attachments: attachmentsFromColumn(row.get('attachments')),
+  edited: row.get('edited') as boolean,
+  deleted: row.get('deleted') as boolean,
+});
+
 const fetchBucketPage = async (
   channelId: string,
   bucket: number,
@@ -125,19 +144,7 @@ const fetchBucketPage = async (
   const result = await client.execute(selectMessagesCql(bound), params, {
     prepare: true,
   });
-  const rows: RawMessage[] = result.rows.map((row) => ({
-    messageId: row.get('message_id') as types.Uuid,
-    authorId: row.get('author_id') as types.Uuid,
-    content: row.get('content') as string,
-    mentions: toUuidStringArray(row.get('mentions')),
-    mentionedRoles: toUuidStringArray(row.get('mentioned_roles')),
-    mentionsEveryone: row.get('mentions_everyone') === true,
-    replyToMessageId: replyIdFromRow(row.get('reply_to_message_id')),
-    hasPoll: row.get('has_poll') === true,
-    attachments: attachmentsFromColumn(row.get('attachments')),
-    edited: row.get('edited') as boolean,
-    deleted: row.get('deleted') as boolean,
-  }));
+  const rows: RawMessage[] = result.rows.map(rawFromRow);
   return { rows, pageFull: rows.length >= opts.limit };
 };
 
@@ -170,6 +177,7 @@ const toWireMessage = (
   reactionsCount: number,
   replies: ReadonlyMap<string, ReplyReference>,
   polls: ReadonlyMap<string, Poll> = new Map(),
+  pinned: ReadonlySet<string> = new Set(),
 ): Message => {
   const messageId = raw.messageId.toString();
   const createdAt = createdAtForMessageId(messageId);
@@ -187,6 +195,8 @@ const toWireMessage = (
       replyTo: null,
       poll: null,
       attachments: [],
+      // Un aviso borrado sigue marcado: la UI lo oculta en vez de mostrar "eliminado".
+      ...(raw.system ? { system: raw.system } : {}),
       createdAt,
       reactionsCount: 0,
     };
@@ -204,6 +214,8 @@ const toWireMessage = (
     attachments: raw.attachments,
     edited: raw.edited,
     deleted: false,
+    pinned: pinned.has(messageId),
+    ...(raw.system ? { system: raw.system } : {}),
     createdAt,
     reactionsCount,
   };
@@ -272,16 +284,17 @@ export const getMessages = async ({
     return { items: [], nextCursor: null, prevCursor: null };
   }
 
-  const [counts, replies, polls] = await Promise.all([
+  const [counts, replies, polls, pinned] = await Promise.all([
     reactionCountsByIds(raw.map((r) => r.messageId.toString())),
     replyReferencesFor(raw),
     pollsFor(raw),
+    getPinnedMessageIds(channelId),
   ]);
 
   // El clustering es DESC; se revierte para entregar la página cronológica ascendente (CA3).
   raw.reverse();
   const items = raw.map((r) =>
-    toWireMessage(r, channelId, counts.get(r.messageId.toString()) ?? 0, replies, polls),
+    toWireMessage(r, channelId, counts.get(r.messageId.toString()) ?? 0, replies, polls, pinned),
   );
 
   if (direction === 'after') {
@@ -318,27 +331,55 @@ export const getMessagesAround = async (
   ]);
   const row = target.rows[0];
   if (!row) return null;
-  const raw: RawMessage = {
-    messageId: row.get('message_id') as types.Uuid,
-    authorId: row.get('author_id') as types.Uuid,
-    content: row.get('content') as string,
-    mentions: toUuidStringArray(row.get('mentions')),
-    mentionedRoles: toUuidStringArray(row.get('mentioned_roles')),
-    mentionsEveryone: row.get('mentions_everyone') === true,
-    replyToMessageId: replyIdFromRow(row.get('reply_to_message_id')),
-    hasPoll: row.get('has_poll') === true,
-    attachments: attachmentsFromColumn(row.get('attachments')),
-    edited: row.get('edited') as boolean,
-    deleted: row.get('deleted') as boolean,
-  };
-  const [counts, replies, polls] = await Promise.all([
+  const raw = rawFromRow(row);
+  const [counts, replies, polls, pinned] = await Promise.all([
     reactionCountsByIds([messageId]),
     replyReferencesFor([raw]),
     pollsFor([raw]),
+    getPinnedMessageIds(channelId),
   ]);
   return {
-    items: [...before.items, toWireMessage(raw, channelId, counts.get(messageId) ?? 0, replies, polls), ...after.items],
+    items: [
+      ...before.items,
+      toWireMessage(raw, channelId, counts.get(messageId) ?? 0, replies, polls, pinned),
+      ...after.items,
+    ],
     nextCursor: before.nextCursor,
     prevCursor: null,
   };
+};
+
+/**
+ * Mensajes del canal por id, en el orden pedido. Los que no existen (o son de
+ * otro canal) no vuelven; los borrados vuelven con deleted=true y sin contenido.
+ * Lo usa la lista de mensajes fijados (src/data/pins.ts).
+ */
+export const getChannelMessagesByIds = async (
+  channelId: string,
+  messageIds: readonly string[],
+): Promise<Message[]> => {
+  if (messageIds.length === 0) return [];
+  const client = getCassandraClient();
+  const results = await Promise.all(
+    messageIds.map((messageId) =>
+      client.execute(
+        `${SELECT_MESSAGES_BASE} AND message_id = ?`,
+        [channelId, bucketForMessageId(messageId), messageId],
+        { prepare: true },
+      ),
+    ),
+  );
+  const raw = results
+    .map((result) => result.rows[0])
+    .filter((row): row is types.Row => row !== undefined)
+    .map(rawFromRow);
+  const [counts, replies, polls] = await Promise.all([
+    reactionCountsByIds(raw.map((r) => r.messageId.toString())),
+    replyReferencesFor(raw),
+    pollsFor(raw),
+  ]);
+  const pinned = new Set(messageIds.map((id) => id.toLowerCase()));
+  return raw.map((r) =>
+    toWireMessage(r, channelId, counts.get(r.messageId.toString()) ?? 0, replies, polls, pinned),
+  );
 };
