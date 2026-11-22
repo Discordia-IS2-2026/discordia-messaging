@@ -14,10 +14,18 @@ export interface DmCreatedPayload {
 }
 export type DirectEventType =
   | 'dm.updated' | 'dm.deleted'
-  | 'dm.reaction.added' | 'dm.reaction.removed';
+  | 'dm.reaction.added' | 'dm.reaction.removed'
+  | 'dm.pinned' | 'dm.unpinned';
 export type DirectEventPayload = { conversation: DirectConversation } & (
   { message: DirectMessage } |
-  { messageId: string; emoji: string; userId: string; reactions: ReactionGroup[] }
+  { messageId: string; emoji: string; userId: string; reactions: ReactionGroup[] } |
+  // dm.pinned: el mensaje y el aviso "X fijó un mensaje" (null si no se pudo crear).
+  {
+    messageId: string; userId: string; pinnedAt: string;
+    message: DirectMessage; systemMessage: DirectMessage | null;
+  } |
+  // dm.unpinned: a mano o porque se borró el mensaje.
+  { messageId: string; userId: string }
 );
 
 // Mutation snapshots remain best effort. dm.created uses the durable relay.

@@ -97,6 +97,29 @@ se consultan como lista vacía.
 Agregar una reacción devuelve 201, o 200 si ya existía. Quitarla devuelve 204,
 incluso si no existía. Codificar `emoji` como componente de URL.
 
+### Mensajes fijados
+
+Como en Discord, cualquiera de los dos participantes fija y desfija mensajes de
+cualquiera de los dos (hasta 50 por chat, en `direct_pins_by_conversation`):
+
+- `GET /direct-conversations/{conversationId}/pins` → `200 { conversationId, items }`,
+  con `items: [{ messageId, pinnedBy, pinnedAt, message }]` del fijado más reciente al
+  más viejo; los mensajes borrados o inexistentes no aparecen.
+- `PUT /direct-conversations/{conversationId}/pins/{messageId}` → `201 { conversationId,
+  messageId, pinnedBy, pinnedAt, message, systemMessage }` y publica `dm.pinned`; si ya
+  estaba fijado, `200` con el fijado original, sin aviso ni evento. `403`
+  `direct_message_blocked` si hay un bloqueo en cualquier sentido, `404` si el mensaje
+  no existe o está borrado, `409` `pin_limit_reached`, `400`
+  `system_message_not_pinnable` para un aviso del sistema.
+- `DELETE /direct-conversations/{conversationId}/pins/{messageId}` → `204`; si estaba
+  fijado publica `dm.unpinned`. Se puede desfijar aunque haya un bloqueo.
+- Borrar un mensaje fijado lo desfija (y publica `dm.unpinned`).
+- El historial marca `pinned: true` en los fijados.
+- Fijar deja un **aviso del sistema** en el chat: un mensaje con `content: ''`,
+  `authorId` = quien fijó y `system: { type: 'pin', pinnedMessageId }` ("X fijó un
+  mensaje"). No pasa por `dm.created` (no notifica); su autor lo puede borrar; no se
+  edita (`400` `system_message_not_editable`). Un aviso borrado conserva `system`.
+
 ## Paginación
 
 Conversaciones: `?limit=50&cursor=<conversationId>`; límite 1–100. Respuesta
@@ -166,6 +189,9 @@ Messaging publica en el exchange existente `discordia.messaging` (topic):
 - `dm.reaction.added`, `dm.reaction.removed`:
   `{ eventId, type, conversation, messageId, userId, emoji, reactions }`, con el
   estado agrupado completo de las reacciones.
+- `dm.pinned`: `{ eventId, type, conversation, messageId, userId, pinnedAt, message,
+  systemMessage }` (`systemMessage` es el aviso que quedó en el chat, o `null`).
+- `dm.unpinned`: `{ eventId, type, conversation, messageId, userId }`.
 
 `conversation` contiene los dos participantes canónicos obtenidos de Cassandra;
 el cliente no puede elegir destinatarios del evento. Reintentos de envío y

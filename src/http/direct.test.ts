@@ -11,11 +11,14 @@ const mocks = vi.hoisted(() => ({
   getDirectHistory: vi.fn(), getDirectMessage: vi.fn(), editDirectMessage: vi.fn(),
   deleteDirectMessage: vi.fn(), getDirectReactions: vi.fn(), changeDirectReaction: vi.fn(),
   revoked: vi.fn(), fetch: vi.fn(), publishEvent: vi.fn(), directBlocked: vi.fn(), setBlock: vi.fn(),
+  pinDirectMessage: vi.fn(), createDirectSystemMessage: vi.fn(), listDirectPins: vi.fn(), deleteDirectPin: vi.fn(),
 }));
+const NOT_DIRECT = vi.hoisted(() => ['revoked', 'fetch', 'publishEvent', 'directBlocked', 'setBlock', 'listDirectPins', 'deleteDirectPin']);
 vi.mock('../data/direct.js', async (original) => ({
   ...await original<typeof DirectModule>(),
-  ...Object.fromEntries(Object.entries(mocks).filter(([name]) => !['revoked', 'fetch', 'publishEvent', 'directBlocked', 'setBlock'].includes(name))),
+  ...Object.fromEntries(Object.entries(mocks).filter(([name]) => !NOT_DIRECT.includes(name))),
 }));
+vi.mock('../data/direct-pins.js', () => ({ listDirectPins: mocks.listDirectPins, deleteDirectPin: mocks.deleteDirectPin }));
 vi.mock('../data/direct-blocks.js', () => ({ isDirectBlocked: mocks.directBlocked, setDirectBlock: mocks.setBlock }));
 vi.mock('../infra/revocation.js', () => ({ isTokenRevoked: mocks.revoked }));
 vi.mock('../infra/rabbitmq.js', () => ({ publishEvent: mocks.publishEvent }));
@@ -51,6 +54,8 @@ beforeEach(() => {
   mocks.listDirectConversations.mockResolvedValue({ items: [conversation], nextCursor: null });
   mocks.getDirectReactions.mockResolvedValue({ conversationId: CONVERSATION, reactions: [] });
   mocks.changeDirectReaction.mockResolvedValue(true);
+  mocks.listDirectPins.mockResolvedValue([]);
+  mocks.deleteDirectPin.mockResolvedValue(false);
 });
 
 describe('direct message RabbitMQ events', () => {
@@ -345,5 +350,67 @@ describe('aislamiento temporal en un servidor', () => {
     }
     expect(mocks.fetch.mock.calls.some(([url]) => String(url).includes('/internal/channels/')))
       .toBe(false);
+  });
+});
+
+describe('direct pinned messages', () => {
+  const pin = { messageId: MESSAGE, pinnedBy: B, pinnedAt: '2026-10-02T00:00:00.000Z' };
+  const notice = { ...message, messageId: '681d3c50-bccb-11f1-8de9-0242ac120002', authorId: B, content: '',
+    clientMsgId: undefined, system: { type: 'pin', pinnedMessageId: MESSAGE } };
+  const pinPath = `${base}/pins/${MESSAGE}`;
+
+  it('lists pins with their messages, skipping deleted or missing ones', async () => {
+    const gone = '781d3c50-bccb-11f1-8de9-0242ac120002';
+    const removed = '881d3c50-bccb-11f1-8de9-0242ac120002';
+    mocks.listDirectPins.mockResolvedValue([pin, { ...pin, messageId: gone }, { ...pin, messageId: removed }]);
+    mocks.getDirectMessage.mockImplementation(async (_conversationId: string, messageId: string) => {
+      if (messageId === gone) throw new DirectError(404, 'not_found', 'message not found');
+      return messageId === removed ? { ...message, messageId, deleted: true } : { ...message, pinned: true };
+    });
+    const response = await request(app).get(`${base}/pins`).set('authorization', token(B));
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({ conversationId: CONVERSATION, items: [{ ...pin, message: { ...message, pinned: true } }] });
+  });
+
+  it('pins the other participant message, leaves a notice and publishes dm.pinned', async () => {
+    mocks.pinDirectMessage.mockResolvedValue({ pin, created: true });
+    mocks.createDirectSystemMessage.mockResolvedValue(notice);
+    const response = await request(app).put(pinPath).set('authorization', token(B));
+    expect(response.status).toBe(201);
+    expect(mocks.pinDirectMessage).toHaveBeenCalledWith(conversation, MESSAGE, B);
+    expect(mocks.createDirectSystemMessage).toHaveBeenCalledWith(CONVERSATION, B, { type: 'pin', pinnedMessageId: MESSAGE });
+    expect(response.body).toMatchObject({ conversationId: CONVERSATION, ...pin, systemMessage: { system: notice.system } });
+    expect(mocks.publishEvent).toHaveBeenCalledWith('dm.pinned', expect.objectContaining({
+      conversation, messageId: MESSAGE, userId: B, pinnedAt: pin.pinnedAt,
+    }));
+  });
+
+  it('an existing pin answers 200 without a new notice or event', async () => {
+    mocks.pinDirectMessage.mockResolvedValue({ pin, created: false });
+    expect((await request(app).put(pinPath).set('authorization', token())).status).toBe(200);
+    expect(mocks.createDirectSystemMessage).not.toHaveBeenCalled();
+    expect(mocks.publishEvent).not.toHaveBeenCalled();
+  });
+
+  it('maps pin errors and only lets participants in', async () => {
+    mocks.pinDirectMessage.mockRejectedValue(new DirectError(409, 'pin_limit_reached', 'too many'));
+    expect((await request(app).put(pinPath).set('authorization', token())).body.error.code).toBe('pin_limit_reached');
+    expect((await request(app).put(`${base}/pins/bad`).set('authorization', token())).status).toBe(400);
+    mocks.getDirectConversation.mockRejectedValue(new DirectError(403, 'forbidden', 'only participants'));
+    expect((await request(app).get(`${base}/pins`).set('authorization', token(C))).status).toBe(403);
+  });
+
+  it('unpins and publishes dm.unpinned only when it was pinned', async () => {
+    mocks.deleteDirectPin.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    expect((await request(app).delete(pinPath).set('authorization', token())).status).toBe(204);
+    expect((await request(app).delete(pinPath).set('authorization', token())).status).toBe(204);
+    expect(mocks.publishEvent).toHaveBeenCalledTimes(1);
+    expect(mocks.publishEvent).toHaveBeenCalledWith('dm.unpinned', { conversation, messageId: MESSAGE, userId: A });
+  });
+
+  it('deleting a pinned message also unpins it', async () => {
+    mocks.deleteDirectPin.mockResolvedValue(true);
+    expect((await request(app).delete(messagePath).set('authorization', token())).status).toBe(204);
+    expect(mocks.publishEvent).toHaveBeenCalledWith('dm.unpinned', { conversation, messageId: MESSAGE, userId: A });
   });
 });

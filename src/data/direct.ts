@@ -9,9 +9,13 @@ import {
 } from './attachments.js';
 import { bucketFor } from './bucket.js';
 import { decodeMessageCursor, InvalidCursorError, type HistoryDirection } from './history.js';
-import type { Message } from './messages.js';
+import { systemFromColumns, type Message, type SystemMessageInfo } from './messages.js';
 import type { ReactionGroup } from './reactions.js';
 import { isDirectBlocked } from './direct-blocks.js';
+import {
+  getDirectPinnedIds, insertDirectPin, listDirectPins, MAX_PINS_PER_CONVERSATION,
+} from './direct-pins.js';
+import type { PinRow } from './pins.js';
 import { enqueueDirectEvent, removeDirectEvent } from './direct-outbox.js';
 import type { PendingDirectEvent } from './direct-outbox.js';
 
@@ -111,21 +115,28 @@ const ensureConversation = async (authorId: string, recipientId: string, created
   return conversation;
 };
 
-const toMessage = (row: types.Row, conversationId: string, reactionsCount = 0): DirectMessage => {
+const toMessage = (
+  row: types.Row, conversationId: string, reactionsCount = 0, pinned?: ReadonlySet<string>,
+): DirectMessage => {
   const messageId = (row.get('message_id') as types.TimeUuid).toString();
   const deleted = row.get('deleted') as boolean;
+  const system = systemFromColumns(row.get('system_type'), row.get('system_ref'));
   return {
     conversationId, messageId,
     authorId: (row.get('author_id') as types.Uuid).toString(),
     content: deleted ? '' : row.get('content') as string,
     attachments: deleted ? [] : attachmentsFromColumn(row.get('attachments')),
     edited: row.get('edited') as boolean, deleted,
+    // Solo el historial y los fijados lo saben: el resto de las lecturas no lo trae.
+    ...(pinned && !deleted ? { pinned: pinned.has(messageId) } : {}),
+    // Un aviso borrado sigue marcado: la UI lo oculta en vez de mostrar "eliminado".
+    ...(system ? { system } : {}),
     createdAt: types.TimeUuid.fromString(messageId).getDate().toISOString(),
     reactionsCount: deleted ? 0 : reactionsCount,
   };
 };
 
-const messageRow = async (conversationId: string, messageId: string): Promise<types.Row> => {
+export const directMessageRow = async (conversationId: string, messageId: string): Promise<types.Row> => {
   const bucket = bucketFor(types.TimeUuid.fromString(messageId).getDate());
   const row = (await getCassandraClient().execute(
     `SELECT * FROM ${keyspace}.direct_messages WHERE conversation_id = ? AND bucket = ? AND message_id = ?`,
@@ -136,7 +147,7 @@ const messageRow = async (conversationId: string, messageId: string): Promise<ty
 };
 
 export const getDirectReactions = async (conversationId: string, messageId: string) => {
-  const row = await messageRow(conversationId, messageId);
+  const row = await directMessageRow(conversationId, messageId);
   if (row.get('deleted')) return { conversationId, reactions: [] as ReactionGroup[] };
   const result = await getCassandraClient().execute(
     `SELECT emoji, user_id FROM ${keyspace}.direct_reactions WHERE message_id = ?`, [messageId], options,
@@ -154,10 +165,35 @@ export const getDirectReactions = async (conversationId: string, messageId: stri
   };
 };
 
-export const getDirectMessage = async (conversationId: string, messageId: string) => {
-  const row = await messageRow(conversationId, messageId);
+export const getDirectMessage = async (
+  conversationId: string, messageId: string, pinned?: ReadonlySet<string>,
+) => {
+  const row = await directMessageRow(conversationId, messageId);
   const { reactions } = await getDirectReactions(conversationId, messageId);
-  return toMessage(row, conversationId, reactions.reduce((total, group) => total + group.count, 0));
+  return toMessage(row, conversationId, reactions.reduce((total, group) => total + group.count, 0), pinned);
+};
+
+/**
+ * Aviso del sistema en el chat privado ("X fijó un mensaje"), con `authorId` =
+ * quien hizo la acción. No pasa por las claves de envío ni por la outbox de
+ * dm.created: no notifica. Su autor lo puede borrar como cualquier mensaje.
+ */
+export const createDirectSystemMessage = async (
+  conversationId: string, authorId: string, system: SystemMessageInfo,
+): Promise<DirectMessage> => {
+  const now = new Date();
+  const messageId = types.TimeUuid.fromDate(now);
+  await getCassandraClient().execute(
+    `INSERT INTO ${keyspace}.direct_messages
+      (conversation_id, bucket, message_id, author_id, content, system_type, system_ref, edited, deleted)
+      VALUES (?, ?, ?, ?, '', ?, ?, false, false)`,
+    [conversationId, bucketFor(now), messageId, authorId, system.type, system.pinnedMessageId],
+    durableOptions,
+  );
+  return {
+    conversationId, messageId: messageId.toString(), authorId, content: '', attachments: [],
+    edited: false, deleted: false, system, createdAt: now.toISOString(), reactionsCount: 0,
+  };
 };
 
 /** Columna de adjuntos como se guarda, o null: para comparar reintentos. */
@@ -271,11 +307,14 @@ export async function completeDirectEvent(intent: PendingDirectEvent): Promise<v
 export const editDirectMessage = async (
   conversationId: string, messageId: string, authorId: string, content: string,
 ) => {
-  const row = await messageRow(conversationId, messageId);
+  const row = await directMessageRow(conversationId, messageId);
   if ((row.get('author_id') as types.Uuid).toString() !== authorId) {
     throw new DirectError(403, 'forbidden', 'only the author may edit this message');
   }
   if (row.get('deleted')) throw new DirectError(404, 'not_found', 'message was deleted');
+  if (row.get('system_type')) {
+    throw new DirectError(400, 'system_message_not_editable', 'system messages cannot be edited');
+  }
   const result = await getCassandraClient().execute(
     `UPDATE ${keyspace}.direct_messages SET content = ?, edited = true
       WHERE conversation_id = ? AND bucket = ? AND message_id = ? IF deleted = false`,
@@ -286,7 +325,7 @@ export const editDirectMessage = async (
 };
 
 export const deleteDirectMessage = async (conversationId: string, messageId: string, authorId: string) => {
-  const row = await messageRow(conversationId, messageId);
+  const row = await directMessageRow(conversationId, messageId);
   if ((row.get('author_id') as types.Uuid).toString() !== authorId) {
     throw new DirectError(403, 'forbidden', 'only the author may delete this message');
   }
@@ -304,7 +343,7 @@ export const deleteDirectMessage = async (conversationId: string, messageId: str
 export const changeDirectReaction = async (
   conversationId: string, messageId: string, userId: string, emoji: string, add: boolean,
 ) => {
-  const row = await messageRow(conversationId, messageId);
+  const row = await directMessageRow(conversationId, messageId);
   if (row.get('deleted')) throw new DirectError(404, 'not_found', 'message was deleted');
   const result = await getCassandraClient().execute(
     add
@@ -345,11 +384,45 @@ export const getDirectHistory = async (input: {
     bound = undefined;
   }
   if (direction === 'before') rows.reverse();
+  const pinned = await getDirectPinnedIds(conversation.conversationId);
   const items = await Promise.all(rows.map(async (row) => {
     const messageId = (row.get('message_id') as types.TimeUuid).toString();
     const { reactions } = await getDirectReactions(conversation.conversationId, messageId);
-    return toMessage(row, conversation.conversationId, reactions.reduce((sum, group) => sum + group.count, 0));
+    return toMessage(
+      row, conversation.conversationId, reactions.reduce((sum, group) => sum + group.count, 0), pinned,
+    );
   }));
   const boundary = direction === 'before' ? items[0] : items.at(-1);
   return { items, nextCursor: items.length === limit ? boundary!.messageId : null, prevCursor: null };
+};
+
+/**
+ * Fija un mensaje del chat: cualquiera de los dos participantes puede (como en
+ * Discord). Idempotente: si ya estaba fijado devuelve el fijado original. Con un
+ * bloqueo en cualquier sentido no se puede fijar (deja un aviso en el chat).
+ */
+export const pinDirectMessage = async (
+  conversation: DirectConversation, messageId: string, userId: string,
+): Promise<{ pin: PinRow; created: boolean }> => {
+  const otherId = conversation.participantIds.find((id) => id !== userId)!;
+  const blocks = await Promise.all([isDirectBlocked(otherId, userId), isDirectBlocked(userId, otherId)]);
+  if (blocks.some(Boolean)) {
+    throw new DirectError(403, 'direct_message_blocked', 'cannot pin messages in this conversation');
+  }
+  const row = await directMessageRow(conversation.conversationId, messageId);
+  if (row.get('deleted')) throw new DirectError(404, 'not_found', 'message was deleted');
+  if (row.get('system_type')) {
+    throw new DirectError(400, 'system_message_not_pinnable', 'system messages cannot be pinned');
+  }
+  const existing = await listDirectPins(conversation.conversationId);
+  const current = existing.find((pin) => pin.messageId.toLowerCase() === messageId);
+  if (current) return { pin: current, created: false };
+  if (existing.length >= MAX_PINS_PER_CONVERSATION) {
+    throw new DirectError(
+      409, 'pin_limit_reached', `a conversation can have at most ${MAX_PINS_PER_CONVERSATION} pinned messages`,
+    );
+  }
+  const pinnedAt = new Date();
+  await insertDirectPin(conversation.conversationId, messageId, userId, pinnedAt);
+  return { pin: { messageId, pinnedBy: userId, pinnedAt: pinnedAt.toISOString() }, created: true };
 };

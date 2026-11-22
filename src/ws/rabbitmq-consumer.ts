@@ -38,6 +38,8 @@ const ROUTING_KEYS = [
   'dm.deleted',
   'dm.reaction.added',
   'dm.reaction.removed',
+  'dm.pinned',
+  'dm.unpinned',
 ];
 
 const handleFanoutMessage = async (

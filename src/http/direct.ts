@@ -9,9 +9,10 @@ import {
 import {
   DirectError, changeDirectReaction, deleteDirectMessage, editDirectMessage,
   getDirectConversation, getDirectHistory, getDirectMessage, getDirectReactions,
-  listDirectConversations, sendDirectMessage,
+  listDirectConversations, pinDirectMessage, sendDirectMessage, createDirectSystemMessage,
 } from '../data/direct.js';
-import type { DirectConversation } from '../data/direct.js';
+import { deleteDirectPin, listDirectPins } from '../data/direct-pins.js';
+import type { DirectConversation, DirectMessage } from '../data/direct.js';
 import { InvalidCursorError } from '../data/history.js';
 import { isTokenRevoked } from '../infra/revocation.js';
 import { loggerFor } from '../logging/logger.js';
@@ -196,6 +197,68 @@ export const createDirectRouter = (): Router => {
     await publishDirectEvent('dm.deleted', () => ({
       conversation: res.locals.directConversation as DirectConversation, message,
     }));
+    // Un mensaje borrado deja de estar fijado (best effort, nunca falla el 204).
+    try {
+      if (await deleteDirectPin(conversationId, messageId)) {
+        await publishDirectEvent('dm.unpinned', () => ({
+          conversation: res.locals.directConversation as DirectConversation, messageId, userId,
+        }));
+      }
+    } catch (error) {
+      logger.error({ err: error, conversationId, messageId }, 'failed to unpin deleted direct message');
+    }
+    res.status(204).send();
+  });
+
+  // Fijados del chat (como en Discord): los ven y los manejan los dos participantes.
+  router.get('/direct-conversations/:conversationId/pins', async (_req, res) => {
+    const { conversationId } = res.locals.directConversation as DirectConversation;
+    const pins = await listDirectPins(conversationId);
+    const pinned = new Set(pins.map((pin) => pin.messageId.toLowerCase()));
+    const items = (await Promise.all(pins.map(async (pin) => {
+      try {
+        const message = await getDirectMessage(conversationId, pin.messageId, pinned);
+        return message.deleted ? [] : [{ ...pin, message }];
+      } catch (error) {
+        // Un fijado cuyo mensaje ya no está no se muestra.
+        if (error instanceof DirectError && error.status === 404) return [];
+        throw error;
+      }
+    }))).flat();
+    res.json({ conversationId, items });
+  });
+  const pinPath = '/direct-conversations/:conversationId/pins/:messageId';
+  router.use(pinPath, (req, _res, next) => {
+    if (!TIMEUUID_RE.test(req.params.messageId)) throw new DirectError(400, 'invalid_message_id', 'messageId must be a timeuuid');
+    next();
+  });
+  router.put(pinPath, async (req, res) => {
+    const conversation = res.locals.directConversation as DirectConversation;
+    const { conversationId, messageId, userId } = ids(req, res);
+    const { pin, created } = await pinDirectMessage(conversation, messageId, userId);
+    const message = await getDirectMessage(conversationId, messageId, new Set([messageId]));
+    let systemMessage: DirectMessage | null = null;
+    if (created) {
+      try {
+        systemMessage = await createDirectSystemMessage(
+          conversationId, userId, { type: 'pin', pinnedMessageId: messageId },
+        );
+      } catch (error) {
+        logger.error({ err: error, conversationId, messageId }, 'failed to create direct pin notice');
+      }
+      await publishDirectEvent('dm.pinned', () => ({
+        conversation, messageId, userId, pinnedAt: pin.pinnedAt, message, systemMessage,
+      }));
+    }
+    res.status(created ? 201 : 200).json({ conversationId, ...pin, message, systemMessage });
+  });
+  router.delete(pinPath, async (req, res) => {
+    const { conversationId, messageId, userId } = ids(req, res);
+    if (await deleteDirectPin(conversationId, messageId)) {
+      await publishDirectEvent('dm.unpinned', () => ({
+        conversation: res.locals.directConversation as DirectConversation, messageId, userId,
+      }));
+    }
     res.status(204).send();
   });
   router.get(`${messagePath}/reactions`, async (req, res) => {
