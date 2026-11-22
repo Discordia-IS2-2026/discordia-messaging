@@ -4,6 +4,7 @@ import type { ConsumeMessage } from 'amqplib';
 import { types } from 'cassandra-driver';
 
 import { config } from '../config/index.js';
+import type { Poll } from '../data/polls.js';
 import type { ReplyReference } from '../data/replies.js';
 import { loggerFor } from '../logging/logger.js';
 import { getCassandraClient } from './cassandra.js';
@@ -153,6 +154,8 @@ export interface MessageCreatedEventPayload {
   mentionsEveryone: boolean;
   /** Cita del mensaje al que responde, o null (src/data/replies.ts). */
   replyTo: ReplyReference | null;
+  /** Encuesta del mensaje, o null (src/data/polls.ts). */
+  poll: Poll | null;
   edited: boolean;
   deleted: boolean;
   createdAt: string;
@@ -192,6 +195,16 @@ export interface ReactionEventPayload {
   messageId: string;
   userId: string;
   emoji: string;
+}
+
+/** Votos o fin de una encuesta: lleva la encuesta completa, ya actualizada. */
+export interface PollUpdatedEventPayload {
+  channelId: string;
+  messageId: string;
+  /** Quién votó, quitó su voto o la terminó. */
+  userId: string;
+  poll: Poll;
+  serverId?: string;
 }
 
 /** Ids del payload que se pueden loguear (nunca content). */

@@ -63,6 +63,7 @@ vi.mock('../infra/cassandra.js', () => {
 
 import {
   ForbiddenMessageActionError,
+  PollNotEditableError,
   deleteMessage,
   editMessage,
   getMessageForReport,
@@ -105,6 +106,46 @@ describe('sendMessage', () => {
 
     expect(insertParams().at(-1)).toBe(REPLIED);
     expect(result.message.replyTo).toEqual(replyRef);
+  });
+
+  it('una encuesta guarda la encuesta antes que el mensaje y marca has_poll', async () => {
+    const result = await sendMessage({
+      channelId: CHANNEL,
+      authorId: AUTHOR,
+      content: '¿Qué comemos?',
+      clientMsgId: 'client-poll',
+      mentions: [],
+      poll: {
+        question: '¿Qué comemos?',
+        answers: [{ text: 'Pizza', emoji: null }, { text: 'Empanadas', emoji: null }],
+        allowMultiselect: false,
+        durationHours: 1,
+      },
+    });
+
+    const pollAt = state.executed.findIndex((cql) => cql.includes('INSERT INTO') && cql.includes('polls_by_message'));
+    const messageAt = state.executed.findIndex((cql) => cql.includes('INSERT INTO') && cql.includes('messages_by_channel'));
+    expect(pollAt).toBeGreaterThan(-1);
+    expect(pollAt).toBeLessThan(messageAt);
+    expect(insertParams().at(-2)).toBe(true);
+    expect(result.message.poll).toMatchObject({
+      question: '¿Qué comemos?',
+      answers: [{ answerId: 1, text: 'Pizza' }, { answerId: 2, text: 'Empanadas' }],
+      endedAt: null,
+    });
+  });
+
+  it('un mensaje sin encuesta no escribe has_poll (unset)', async () => {
+    const result = await sendMessage({
+      channelId: CHANNEL,
+      authorId: AUTHOR,
+      content: 'hola',
+      clientMsgId: 'client-plain',
+      mentions: [],
+    });
+
+    expect(insertParams().at(-2)).toBe(types.unset);
+    expect(result.message).not.toHaveProperty('poll');
   });
 
   it('un mensaje que no es respuesta no escribe la columna (unset, sin tombstone)', async () => {
@@ -302,6 +343,16 @@ describe('editMessage', () => {
         newContent: 'x',
       }),
     ).rejects.toBeInstanceOf(ForbiddenMessageActionError);
+  });
+
+  it('no edita una encuesta', async () => {
+    state.indexRow = { channel_id: uuidRow(CHANNEL), bucket: 202609, author_id: uuidRow(AUTHOR) };
+    state.currentRow = { has_poll: true, deleted: false };
+
+    await expect(
+      editMessage({ messageId: MESSAGE_ID.toString(), authorId: AUTHOR, newContent: 'x' }),
+    ).rejects.toBeInstanceOf(PollNotEditableError);
+    expect(state.executed.some((cql) => cql.includes('UPDATE'))).toBe(false);
   });
 
   it('actualiza el contenido y devuelve el mensaje editado con reactionsCount', async () => {

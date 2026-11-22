@@ -80,6 +80,8 @@ describe('purgeChannel', () => {
     const indexDeletes = deletes().filter(({ cql }) => cql.includes('messages_by_id'));
     expect(reactionDeletes.map(({ params }) => params[0])).toEqual(['m1', 'm2', 'm3', 'm4']);
     expect(indexDeletes.map(({ params }) => params[0])).toEqual(['m1', 'm2', 'm3', 'm4']);
+    const pollDeletes = deletes().filter(({ cql }) => cql.includes('polls_by_message'));
+    expect(pollDeletes.map(({ params }) => params[0])).toEqual(['m1', 'm2', 'm3', 'm4']);
 
     const partitionDeletes = deletes().filter(({ cql }) => cql.includes('messages_by_channel'));
     expect(partitionDeletes.map(({ params }) => params)).toEqual([
@@ -116,11 +118,13 @@ describe('purgeMessage', () => {
     state.executed = [];
   });
 
-  it('borra las reacciones, el índice y la fila del mensaje', async () => {
+  it('borra las reacciones, la encuesta, el índice y la fila del mensaje', async () => {
     await purgeMessage(CHANNEL, 202610, 'm1');
     expect(state.executed.map(({ cql, params }) => [cql.trim().split(/\s+/)[2], params])).toEqual(
       [
         [expect.stringContaining('reactions_by_message'), ['m1']],
+        [expect.stringContaining('poll_votes_by_message'), ['m1']],
+        [expect.stringContaining('polls_by_message'), ['m1']],
         [expect.stringContaining('messages_by_id'), ['m1']],
         [expect.stringContaining('messages_by_channel'), [CHANNEL, 202610, 'm1']],
       ],

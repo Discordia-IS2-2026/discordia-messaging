@@ -415,6 +415,7 @@ describe('POST /channels/:channelId/messages', () => {
       mentionedRoles: [],
       mentionsEveryone: false,
       replyTo: null,
+      poll: null,
       edited: false,
       deleted: false,
       createdAt: createdMessage.createdAt,

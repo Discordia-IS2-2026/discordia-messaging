@@ -285,7 +285,7 @@ describe('repository schema files', () => {
     const { schemaCql: schema, migrations } = await loadSchemaFiles();
 
     expect(keyspaceStatement(schema, 'discordia_messaging')).toMatch(/^CREATE KEYSPACE IF NOT EXISTS discordia_messaging/);
-    expect(migrations.map((item) => item.version)).toEqual(['0001', '0002', '0003']);
+    expect(migrations.map((item) => item.version)).toEqual(['0001', '0002', '0003', '0004']);
     expect(splitCqlStatements(migrations[0]!.cql)).toEqual([
       'ALTER TABLE messages_by_channel ADD mentions set<uuid>',
       'ALTER TABLE messages_by_channel ADD mentioned_roles set<uuid>',
@@ -297,6 +297,9 @@ describe('repository schema files', () => {
     expect(splitCqlStatements(migrations[2]!.cql)).toEqual([
       'ALTER TABLE messages_by_channel ADD reply_to_message_id timeuuid',
     ]);
+    expect(splitCqlStatements(migrations[3]!.cql)).toEqual([
+      'ALTER TABLE messages_by_channel ADD has_poll boolean',
+    ]);
     // Toda columna que agrega una migración también está en el schema completo.
     for (const column of [
       'mentions ',
@@ -304,6 +307,7 @@ describe('repository schema files', () => {
       'mentions_everyone ',
       'event_published ',
       'reply_to_message_id ',
+      'has_poll ',
     ]) {
       expect(schema).toContain(column);
     }

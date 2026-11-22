@@ -2,6 +2,7 @@ import { config } from '../config/index.js';
 import { getCassandraClient } from '../infra/cassandra.js';
 import { loggerFor } from '../logging/logger.js';
 import { bucketFor, currentBucket } from './bucket.js';
+import { purgePoll } from './polls.js';
 
 const logger = loggerFor('purge');
 const KEYSPACE = config.cassandra.keyspace;
@@ -42,7 +43,7 @@ export const firstBucketToPurge = (channelCreatedAt: Date | undefined): number =
     ? bucketFor(new Date(channelCreatedAt.getTime() - CLOCK_SKEW_MS))
     : config.purgeFloorBucket;
 
-/** Borra un mensaje y todo lo que cuelga de él: reacciones, índice por id y la fila. */
+/** Borra un mensaje y todo lo que cuelga de él: reacciones, encuesta, índice por id y la fila. */
 export const purgeMessage = async (
   channelId: string,
   bucket: number,
@@ -50,6 +51,7 @@ export const purgeMessage = async (
 ): Promise<void> => {
   const client = getCassandraClient();
   await client.execute(DELETE_REACTIONS_CQL, [messageId], { prepare: true });
+  await purgePoll(messageId);
   await client.execute(DELETE_MESSAGE_INDEX_CQL, [messageId], { prepare: true });
   await client.execute(DELETE_MESSAGE_CQL, [channelId, bucket, messageId], { prepare: true });
 };
@@ -91,6 +93,7 @@ export const purgeChannel = async (
       for (const row of page.rows) {
         const messageId = String(row.get('message_id'));
         await client.execute(DELETE_REACTIONS_CQL, [messageId], { prepare: true });
+        await purgePoll(messageId);
         await client.execute(DELETE_MESSAGE_INDEX_CQL, [messageId], { prepare: true });
         messages++;
       }

@@ -18,8 +18,22 @@ import {
   editMessage,
   ForbiddenMessageActionError,
   getMessageForReport,
+  PollNotEditableError,
   sendMessage,
 } from '../data/messages.js';
+import {
+  endPoll,
+  InvalidPollError,
+  InvalidVoteError,
+  parsePollInput,
+  PollEndedError,
+  PollForbiddenError,
+  PollNotFoundError,
+  pollText,
+  votePoll,
+  type Poll,
+  type PollInput,
+} from '../data/polls.js';
 import { findBlockedWords } from '../data/word-filter.js';
 import { InvalidReplyTargetError, resolveReplyTarget, type ReplyReference } from '../data/replies.js';
 import {
@@ -33,6 +47,7 @@ import type {
   MessageCreatedEventPayload,
   MessageDeletedEventPayload,
   MessageUpdatedEventPayload,
+  PollUpdatedEventPayload,
   ReactionEventPayload,
 } from '../infra/rabbitmq.js';
 import { loggerFor } from '../logging/logger.js';
@@ -170,16 +185,34 @@ export const createApp = (): Express => {
       return;
     }
 
-    const { clientMsgId, content, replyToMessageId, mentionReplied } = req.body as {
+    const { clientMsgId, replyToMessageId, mentionReplied, poll: rawPoll } = req.body as {
       clientMsgId?: unknown;
       content?: unknown;
       replyToMessageId?: unknown;
       mentionReplied?: unknown;
+      poll?: unknown;
     };
     if (typeof clientMsgId !== 'string' || clientMsgId.length === 0) {
       sendError(res, 400, 'invalid_client_msg_id', 'clientMsgId is required');
       return;
     }
+    // Encuesta: el mensaje no lleva texto propio; content es la pregunta (así la
+    // ven la búsqueda, las notificaciones y los clientes viejos).
+    let poll: PollInput | null = null;
+    if (rawPoll !== undefined && rawPoll !== null) {
+      try {
+        poll = parsePollInput(rawPoll);
+      } catch (pollError) {
+        if (!(pollError instanceof InvalidPollError)) throw pollError;
+        sendError(res, 400, 'invalid_poll', pollError.message);
+        return;
+      }
+      if (replyToMessageId !== undefined && replyToMessageId !== null) {
+        sendError(res, 400, 'invalid_poll', 'a poll cannot reply to another message');
+        return;
+      }
+    }
+    const content = poll ? poll.question : (req.body as { content?: unknown }).content;
     if (!isValidContent(content)) {
       sendError(res, 400, 'invalid_content', 'content must be between 1 and 2000 characters');
       return;
@@ -226,7 +259,7 @@ export const createApp = (): Express => {
         return;
       }
 
-      if (rejectBlockedWords(res, content, membership.blockedWords)) return;
+      if (rejectBlockedWords(res, poll ? pollText(poll) : content, membership.blockedWords)) return;
 
       // El mensaje citado se valida después de la membresía: sin acceso al canal
       // no se revela si un id existe. Tiene que ser del mismo canal y no borrado.
@@ -252,7 +285,8 @@ export const createApp = (): Express => {
       // @everyone): el cliente no decide a quién menciona. Sin serverId (servers
       // sin actualizar o SKIP_MEMBERSHIP_CHECK) no hay contra qué validar, así
       // que quedan vacías. resolveMentions es fail-soft: nunca lanza.
-      const userCandidates = extractMentionedUserIds(content, authorId);
+      // Una encuesta no menciona a nadie (como en Discord).
+      const userCandidates = poll ? [] : extractMentionedUserIds(content, authorId);
       // Responder con mención (default): el autor del original pasa por la misma
       // validación que una mención escrita (tiene que seguir siendo miembro).
       if (
@@ -263,8 +297,8 @@ export const createApp = (): Express => {
       ) {
         userCandidates.push(replyTo.authorId);
       }
-      const roleCandidates = extractMentionedRoleIds(content);
-      const everyoneCandidate = extractMentionsEveryone(content);
+      const roleCandidates = poll ? [] : extractMentionedRoleIds(content);
+      const everyoneCandidate = poll ? false : extractMentionsEveryone(content);
       const resolved =
         (userCandidates.length > 0 || roleCandidates.length > 0 || everyoneCandidate) &&
         membership.serverId
@@ -284,6 +318,7 @@ export const createApp = (): Express => {
         mentionedRoles: resolved.roleIds,
         mentionsEveryone: resolved.everyone,
         replyTo,
+        poll,
       });
 
       if (await discardIfChannelDeleted(channelId, message.messageId)) {
@@ -307,6 +342,7 @@ export const createApp = (): Express => {
             mentionedRoles: message.mentionedRoles ?? [],
             mentionsEveryone: message.mentionsEveryone ?? false,
             replyTo: message.replyTo ?? null,
+            poll: message.poll ?? null,
             edited: message.edited,
             deleted: message.deleted,
             createdAt: message.createdAt,
@@ -420,6 +456,10 @@ export const createApp = (): Express => {
 
         res.status(200).json(updated);
       } catch (error) {
+        if (error instanceof PollNotEditableError) {
+          sendError(res, 400, 'poll_not_editable', error.message);
+          return;
+        }
         if (error instanceof ForbiddenMessageActionError) {
           sendError(res, 403, 'forbidden', error.message);
           return;
@@ -594,6 +634,116 @@ export const createApp = (): Express => {
         sendError(res, 500, 'internal_error', 'unexpected error fetching messages');
       }
     },
+  );
+
+  /**
+   * Votar, quitar el voto o terminar una encuesta. Mismo control que reaccionar:
+   * miembro del canal y sin aislamiento (salvo quitar el voto propio).
+   */
+  const pollAction =
+    (
+      action: 'vote' | 'unvote' | 'end',
+      run: (input: { channelId: string; messageId: string; userId: string; body: unknown }) => Promise<Poll>,
+    ) =>
+    async (req: Request<MessageParams>, res: Response): Promise<void> => {
+      const { channelId, messageId } = req.params;
+      const userId = extractAuthorId(req);
+      if (!userId) {
+        sendError(res, 400, 'missing_author', `missing ${AUTHOR_ID_HEADER} header`);
+        return;
+      }
+      if (!UUID_RE.test(channelId)) {
+        sendError(res, 400, 'invalid_channel_id', 'channelId must be a uuid');
+        return;
+      }
+      if (!TIMEUUID_RE.test(messageId)) {
+        sendError(res, 400, 'invalid_message_id', 'messageId must be a message id');
+        return;
+      }
+
+      try {
+        if (await isChannelDeleted(channelId)) {
+          sendError(res, 404, 'channel_deleted', 'channel has been deleted');
+          return;
+        }
+        const membership = await checkChannelMembership(userId, channelId);
+        if (!membership.allowed) {
+          sendError(res, 403, 'forbidden', `user ${userId} is not a member of channel ${channelId}`);
+          return;
+        }
+        const timedOutUntil = action === 'unvote' ? null : timedOutUntilBlockingSend(membership);
+        if (timedOutUntil) {
+          sendMemberTimedOut(res, timedOutUntil);
+          return;
+        }
+
+        const poll = await run({ channelId, messageId: messageId.toLowerCase(), userId, body: req.body });
+        if (await discardIfChannelDeleted(channelId, messageId)) {
+          sendError(res, 404, 'channel_deleted', 'channel has been deleted');
+          return;
+        }
+
+        try {
+          const payload: PollUpdatedEventPayload = {
+            channelId,
+            messageId: messageId.toLowerCase(),
+            userId,
+            poll,
+            ...serverIdField(membership.serverId),
+          };
+          await publishEvent('poll.updated', payload);
+        } catch (publishError) {
+          logger.error({ err: publishError, channelId, messageId }, 'failed to publish poll.updated');
+        }
+
+        res.status(200).json({ channelId, messageId: messageId.toLowerCase(), poll });
+      } catch (error) {
+        if (error instanceof PollNotFoundError) {
+          sendError(res, 404, 'not_found', 'poll not found or deleted');
+          return;
+        }
+        if (error instanceof PollEndedError) {
+          sendError(res, 409, 'poll_ended', error.message);
+          return;
+        }
+        if (error instanceof PollForbiddenError) {
+          sendError(res, 403, 'forbidden', error.message);
+          return;
+        }
+        if (error instanceof InvalidVoteError) {
+          sendError(res, 400, 'invalid_answers', error.message);
+          return;
+        }
+        logger.error({ err: error, channelId, messageId, action }, 'poll action failed');
+        sendError(res, 500, 'internal_error', 'unexpected error updating poll');
+      }
+    };
+
+  const parseAnswerIds = (body: unknown): number[] => {
+    const { answerIds } = (body ?? {}) as { answerIds?: unknown };
+    if (
+      !Array.isArray(answerIds) ||
+      answerIds.length === 0 ||
+      !answerIds.every((answerId) => Number.isInteger(answerId))
+    ) {
+      throw new InvalidVoteError('answerIds must be a non-empty array of answer ids');
+    }
+    return answerIds as number[];
+  };
+
+  app.put(
+    '/channels/:channelId/messages/:messageId/poll/votes',
+    pollAction('vote', ({ body, ...target }) => votePoll({ ...target, answerIds: parseAnswerIds(body) })),
+  );
+
+  app.delete(
+    '/channels/:channelId/messages/:messageId/poll/votes',
+    pollAction('unvote', (target) => votePoll({ ...target, answerIds: [] })),
+  );
+
+  app.post(
+    '/channels/:channelId/messages/:messageId/poll/end',
+    pollAction('end', (target) => endPoll(target)),
   );
 
   app.put(
