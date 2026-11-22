@@ -6,7 +6,7 @@ const OTHER = 'bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee';
 const MESSAGE_ID = '0b1c7e40-c6d1-11f0-8de9-0242ac120002';
 
 const state = vi.hoisted(() => ({
-  target: null as { deleted: boolean } | null,
+  target: null as { deleted: boolean; system_type?: string } | null,
   pins: [] as Array<{ message_id: string; pinned_by: string; pinned_at: Date }>,
   executed: [] as Array<{ cql: string; params: unknown[] }>,
 }));
@@ -52,6 +52,7 @@ import {
   MAX_PINS_PER_CHANNEL,
   PinLimitError,
   pinMessage,
+  PinSystemMessageError,
   PinTargetNotFoundError,
   purgeChannelPins,
   unpinMessage,
@@ -120,6 +121,13 @@ describe('pinMessage', () => {
       pinMessage({ channelId: CHANNEL, messageId: MESSAGE_ID, userId: USER }),
     ).rejects.toBeInstanceOf(PinTargetNotFoundError);
     expect(state.pins).toEqual([]);
+  });
+
+  it('no fija un aviso del sistema', async () => {
+    state.target = { deleted: false, system_type: 'pin' };
+    await expect(
+      pinMessage({ channelId: CHANNEL, messageId: MESSAGE_ID, userId: USER }),
+    ).rejects.toBeInstanceOf(PinSystemMessageError);
   });
 
   it(`no deja pasar de ${MAX_PINS_PER_CHANNEL} fijados por canal`, async () => {

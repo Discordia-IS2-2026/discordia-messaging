@@ -19,6 +19,14 @@ export class PinTargetNotFoundError extends Error {
   }
 }
 
+/** Los avisos del sistema no se fijan. */
+export class PinSystemMessageError extends Error {
+  constructor() {
+    super('system messages cannot be pinned');
+    this.name = 'PinSystemMessageError';
+  }
+}
+
 /** El canal ya tiene MAX_PINS_PER_CHANNEL mensajes fijados. */
 export class PinLimitError extends Error {
   constructor() {
@@ -57,7 +65,7 @@ const DELETE_CHANNEL_PINS_CQL = `
 `;
 
 const SELECT_TARGET_CQL = `
-  SELECT deleted FROM ${KEYSPACE}.messages_by_channel
+  SELECT deleted, system_type FROM ${KEYSPACE}.messages_by_channel
   WHERE channel_id = ? AND bucket = ? AND message_id = ?
 `;
 
@@ -116,6 +124,7 @@ export const pinMessage = async ({
     })
   ).first();
   if (!target || target.get('deleted') === true) throw new PinTargetNotFoundError();
+  if (target.get('system_type')) throw new PinSystemMessageError();
 
   const existing = await listPins(channelId);
   const current = existing.find((pin) => pin.messageId.toLowerCase() === messageId);

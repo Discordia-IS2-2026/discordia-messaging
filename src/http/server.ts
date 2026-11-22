@@ -33,7 +33,10 @@ import {
   ForbiddenMessageActionError,
   getMessageForReport,
   PollNotEditableError,
+  createSystemMessage,
   sendMessage,
+  SystemMessageNotEditableError,
+  type Message,
 } from '../data/messages.js';
 import {
   endPoll,
@@ -52,6 +55,7 @@ import {
   listPins,
   PinLimitError,
   pinMessage,
+  PinSystemMessageError,
   PinTargetNotFoundError,
   unpinMessage,
 } from '../data/pins.js';
@@ -524,6 +528,10 @@ export const createApp = (): Express => {
           sendError(res, 400, 'poll_not_editable', error.message);
           return;
         }
+        if (error instanceof SystemMessageNotEditableError) {
+          sendError(res, 400, 'system_message_not_editable', error.message);
+          return;
+        }
         if (error instanceof ForbiddenMessageActionError) {
           sendError(res, 403, 'forbidden', error.message);
           return;
@@ -951,7 +959,19 @@ export const createApp = (): Express => {
           sendError(res, 404, 'not_found', 'message not found or deleted');
           return;
         }
+        // Como en Discord, fijar deja el aviso "X fijó un mensaje" en el canal.
+        let systemMessage: Message | null = null;
         if (created) {
+          try {
+            systemMessage = await createSystemMessage({
+              channelId,
+              authorId: userId,
+              system: { type: 'pin', pinnedMessageId: messageId },
+            });
+          } catch (systemError) {
+            // El fijado ya está guardado: sin aviso, pero no se rompe la respuesta.
+            logger.error({ err: systemError, channelId, messageId }, 'failed to create pin notice');
+          }
           try {
             const payload: MessagePinnedEventPayload = {
               channelId,
@@ -959,6 +979,7 @@ export const createApp = (): Express => {
               userId,
               pinnedAt: pin.pinnedAt,
               message,
+              systemMessage,
               ...serverIdField(membership.serverId),
             };
             await publishEvent('message.pinned', payload);
@@ -966,7 +987,7 @@ export const createApp = (): Express => {
             logger.error({ err: publishError, channelId, messageId }, 'failed to publish message.pinned');
           }
         }
-        res.status(created ? 201 : 200).json({ channelId, ...pin, message });
+        res.status(created ? 201 : 200).json({ channelId, ...pin, message, systemMessage });
       } catch (error) {
         if (error instanceof PinTargetNotFoundError) {
           sendError(res, 404, 'not_found', 'message not found or deleted');
@@ -974,6 +995,10 @@ export const createApp = (): Express => {
         }
         if (error instanceof PinLimitError) {
           sendError(res, 409, 'pin_limit_reached', error.message);
+          return;
+        }
+        if (error instanceof PinSystemMessageError) {
+          sendError(res, 400, 'system_message_not_pinnable', error.message);
           return;
         }
         logger.error({ err: error, channelId, messageId, action }, 'pin action failed');

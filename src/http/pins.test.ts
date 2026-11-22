@@ -1,7 +1,7 @@
 import request from 'supertest';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { PinLimitError, PinTargetNotFoundError } from '../data/pins.js';
+import { PinLimitError, PinSystemMessageError, PinTargetNotFoundError } from '../data/pins.js';
 import type * as ChannelsModule from '../data/channels.js';
 import type * as HistoryModule from '../data/history.js';
 import type * as MembershipModule from '../infra/membership.js';
@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
   unpinMessage: vi.fn(),
   getChannelMessagesByIds: vi.fn(),
   deleteMessage: vi.fn(),
+  createSystemMessage: vi.fn(),
   publishEvent: vi.fn(),
 }));
 
@@ -40,6 +41,7 @@ vi.mock('../data/history.js', async (importOriginal) => ({
 vi.mock('../data/messages.js', async (importOriginal) => ({
   ...(await importOriginal<typeof MessagesModule>()),
   deleteMessage: mocks.deleteMessage,
+  createSystemMessage: mocks.createSystemMessage,
 }));
 vi.mock('../infra/media.js', () => ({ deleteMediaObjects: vi.fn() }));
 vi.mock('../infra/rabbitmq.js', () => ({ publishEvent: mocks.publishEvent }));
@@ -71,6 +73,12 @@ const message = (messageId: string, overrides: Record<string, unknown> = {}) => 
 
 const pin = { messageId: MESSAGE_ID, pinnedBy: USER, pinnedAt: '2026-11-22T10:00:00.000Z' };
 
+const notice = {
+  ...message('2b1c7e40-c6d1-11f0-8de9-0242ac120002', { content: '', pinned: undefined }),
+  authorId: USER,
+  system: { type: 'pin', pinnedMessageId: MESSAGE_ID },
+};
+
 const membership = (permissions: string[], extra: Record<string, unknown> = {}) => ({
   allowed: true,
   permissions,
@@ -88,6 +96,7 @@ beforeEach(() => {
   mocks.pinMessage.mockResolvedValue({ pin, created: true });
   mocks.unpinMessage.mockResolvedValue(true);
   mocks.getChannelMessagesByIds.mockResolvedValue([message(MESSAGE_ID)]);
+  mocks.createSystemMessage.mockResolvedValue(notice);
 });
 
 describe('GET /channels/:channelId/pins', () => {
@@ -131,7 +140,17 @@ describe('PUT /channels/:channelId/pins/:messageId', () => {
     const res = await put(MESSAGE_ID.toUpperCase());
 
     expect(res.status).toBe(201);
-    expect(res.body).toEqual({ channelId: CHANNEL, ...pin, message: message(MESSAGE_ID) });
+    expect(res.body).toEqual({
+      channelId: CHANNEL,
+      ...pin,
+      message: message(MESSAGE_ID),
+      systemMessage: notice,
+    });
+    expect(mocks.createSystemMessage).toHaveBeenCalledWith({
+      channelId: CHANNEL,
+      authorId: USER,
+      system: { type: 'pin', pinnedMessageId: MESSAGE_ID },
+    });
     expect(mocks.pinMessage).toHaveBeenCalledWith({
       channelId: CHANNEL,
       messageId: MESSAGE_ID,
@@ -143,15 +162,35 @@ describe('PUT /channels/:channelId/pins/:messageId', () => {
       userId: USER,
       pinnedAt: pin.pinnedAt,
       message: message(MESSAGE_ID),
+      systemMessage: notice,
       serverId: SERVER_ID,
     });
   });
 
-  it('ya fijado: 200 sin evento nuevo', async () => {
+  it('si el aviso no se pudo crear, el fijado igual se confirma y se publica', async () => {
+    mocks.createSystemMessage.mockRejectedValue(new Error('cassandra caída'));
+    const res = await put();
+    expect(res.status).toBe(201);
+    expect(res.body.systemMessage).toBeNull();
+    expect(mocks.publishEvent).toHaveBeenCalledWith(
+      'message.pinned',
+      expect.objectContaining({ systemMessage: null }),
+    );
+  });
+
+  it('un aviso del sistema no se fija', async () => {
+    mocks.pinMessage.mockRejectedValueOnce(new PinSystemMessageError());
+    const res = await put();
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe('system_message_not_pinnable');
+  });
+
+  it('ya fijado: 200 sin evento ni aviso nuevo', async () => {
     mocks.pinMessage.mockResolvedValue({ pin, created: false });
     const res = await put();
     expect(res.status).toBe(200);
     expect(mocks.publishEvent).not.toHaveBeenCalled();
+    expect(mocks.createSystemMessage).not.toHaveBeenCalled();
   });
 
   it('sin PIN_MESSAGES: 403 missing_permission', async () => {

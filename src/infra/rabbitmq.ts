@@ -219,6 +219,8 @@ export interface MessagePinnedEventPayload {
   userId: string;
   pinnedAt: string;
   message: Message;
+  /** Aviso "X fijó un mensaje" que quedó en el canal (null si no se pudo crear). */
+  systemMessage: Message | null;
   serverId?: string;
 }
 

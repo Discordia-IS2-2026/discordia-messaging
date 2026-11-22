@@ -21,6 +21,8 @@ CREATE TABLE IF NOT EXISTS messages_by_channel (
     mentions_everyone boolean,  -- @everyone validado server-side (CA3)
     reply_to_message_id timeuuid, -- mensaje del mismo canal al que responde (null si no es respuesta)
     has_poll     boolean,      -- el mensaje es una encuesta (ver polls_by_message)
+    system_type  text,         -- aviso del sistema ('pin'); null en los mensajes comunes
+    system_ref   timeuuid,     -- mensaje al que se refiere el aviso (el fijado)
     attachments  text,         -- JSON [{url, name, contentType, sizeBytes}] (null si no tiene)
     edited       boolean,
     deleted      boolean,
@@ -136,6 +138,8 @@ CREATE TABLE IF NOT EXISTS direct_messages (
     author_id uuid,
     content text,
     attachments text, -- JSON [{url, name, contentType, sizeBytes}] (null si no tiene)
+    system_type text, -- aviso del sistema ('pin'); null en los mensajes comunes
+    system_ref timeuuid, -- mensaje al que se refiere el aviso (el fijado)
     edited boolean,
     deleted boolean,
     PRIMARY KEY ((conversation_id, bucket), message_id)
@@ -167,6 +171,15 @@ CREATE TABLE IF NOT EXISTS direct_event_outbox (
     client_msg_id text,
     PRIMARY KEY ((shard), message_id)
 ) WITH CLUSTERING ORDER BY (message_id ASC);
+
+-- Mensajes fijados de un chat privado: igual que pins_by_channel (a lo sumo 50).
+CREATE TABLE IF NOT EXISTS direct_pins_by_conversation (
+    conversation_id uuid,
+    message_id timeuuid,
+    pinned_by uuid,
+    pinned_at timestamp,
+    PRIMARY KEY ((conversation_id), message_id)
+) WITH CLUSTERING ORDER BY (message_id DESC);
 
 CREATE TABLE IF NOT EXISTS direct_reactions (
     message_id timeuuid,

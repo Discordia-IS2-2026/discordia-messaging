@@ -34,6 +34,7 @@
   "poll": { ... },              // solo si el mensaje es una encuesta (ver Encuestas)
   "attachments": [],            // archivos adjuntos (ver Adjuntos)
   "pinned": false,              // fijado en el canal (ver Mensajes fijados); solo en el historial
+  "system": { ... },            // solo en avisos del sistema (ver Mensajes fijados)
   "clientMsgId": "uuid"         // se devuelve para dedupe del reintento
 }
 ```
@@ -152,6 +153,16 @@ Se guardan en `pins_by_channel` (una partición por canal).
 - Borrar un mensaje fijado lo desfija y publica `message.unpinned` (con `userId` =
   quien lo borró). `channel.deleted` borra todos los fijados del canal.
 - El historial marca `pinned: true` en los mensajes fijados (ver Entidad Message).
+- **Aviso del sistema:** fijar (no repetir un fijado) agrega al canal un mensaje
+  `{ content: '', authorId: <quien fijó>, system: { type: 'pin', pinnedMessageId } }`,
+  que los clientes muestran como "X fijó un mensaje en este canal". Va en el historial
+  como cualquier mensaje y en `message.pinned` (`systemMessage`, también en la
+  respuesta del `PUT`; `null` si no se pudo crear), pero no publica `message.created`:
+  no notifica, no cuenta como actividad y no se indexa para la búsqueda. Queda aunque
+  se desfije. Su autor lo puede borrar (`DELETE` del mensaje, como siempre); un aviso
+  borrado conserva `system` para que el cliente lo oculte. No se edita (`400`
+  `system_message_not_editable`) ni se fija (`400` `system_message_not_pinnable`).
+  Columnas `system_type` y `system_ref` (migración 0006).
 
 ## Adjuntos
 
@@ -452,7 +463,7 @@ Exchange `discordia.messaging` (topic), mensajes en JSON con `eventId` para idem
 **`serverId` (opcional) en `message.created`, `message.updated` y `message.deleted`:** servidor dueño del canal. Sale del chequeo de membresía que el handler ya hace contra `discordia-servers` (`check-membership`, ver abajo); no se hace ninguna llamada extra para obtenerlo. El campo **no está presente** (no viene `null`) cuando servers no lo devuelve o no es un UUID válido (un servers sin actualizar), o con `SKIP_MEMBERSHIP_CHECK=true`. Los consumidores tienen que tolerar su ausencia.
 
 - `reaction.added` / `reaction.removed` — `{ eventId, type, channelId, messageId, emoji, userId }`.
-- `message.pinned` — se fijó un mensaje: `{ eventId, type, channelId, messageId, userId, pinnedAt, message, serverId? }` (`userId` es quien lo fijó; `message` es el Message completo).
+- `message.pinned` — se fijó un mensaje: `{ eventId, type, channelId, messageId, userId, pinnedAt, message, systemMessage, serverId? }` (`userId` es quien lo fijó; `message` es el Message completo; `systemMessage` es el aviso que quedó en el canal, o `null`).
 - `message.unpinned` — se desfijó (a mano o porque se borró el mensaje): `{ eventId, type, channelId, messageId, userId, serverId? }`.
 - `poll.updated` — votos o fin de una encuesta: `{ eventId, type, channelId, messageId, userId, poll, serverId? }`, con la encuesta completa ya actualizada (`userId` es quien votó o la terminó). `message.created` de una encuesta lleva `poll`; el resto de los mensajes, `poll: null`.
 

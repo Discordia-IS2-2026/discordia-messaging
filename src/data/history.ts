@@ -8,8 +8,10 @@ import { currentBucket, nextBucket, previousBucket } from './bucket.js';
 import {
   bucketForMessageId,
   createdAtForMessageId,
+  systemFromColumns,
   toUuidStringArray,
   type Message,
+  type SystemMessageInfo,
 } from './messages.js';
 import { getPinnedMessageIds } from './pins.js';
 import { getPolls, type Poll } from './polls.js';
@@ -73,6 +75,7 @@ interface RawMessage {
   mentionsEveryone: boolean;
   replyToMessageId: string | null;
   hasPoll: boolean;
+  system: SystemMessageInfo | undefined;
   attachments: MessageAttachment[];
   edited: boolean;
   deleted: boolean;
@@ -80,7 +83,7 @@ interface RawMessage {
 
 const SELECT_MESSAGES_BASE = `
   SELECT message_id, author_id, content, mentions, mentioned_roles, mentions_everyone,
-    reply_to_message_id, has_poll, attachments, edited, deleted
+    reply_to_message_id, has_poll, system_type, system_ref, attachments, edited, deleted
   FROM ${KEYSPACE}.messages_by_channel
   WHERE channel_id = ? AND bucket = ?
 `;
@@ -116,6 +119,7 @@ const rawFromRow = (row: types.Row): RawMessage => ({
   mentionsEveryone: row.get('mentions_everyone') === true,
   replyToMessageId: replyIdFromRow(row.get('reply_to_message_id')),
   hasPoll: row.get('has_poll') === true,
+  system: systemFromColumns(row.get('system_type'), row.get('system_ref')),
   attachments: attachmentsFromColumn(row.get('attachments')),
   edited: row.get('edited') as boolean,
   deleted: row.get('deleted') as boolean,
@@ -191,6 +195,8 @@ const toWireMessage = (
       replyTo: null,
       poll: null,
       attachments: [],
+      // Un aviso borrado sigue marcado: la UI lo oculta en vez de mostrar "eliminado".
+      ...(raw.system ? { system: raw.system } : {}),
       createdAt,
       reactionsCount: 0,
     };
@@ -209,6 +215,7 @@ const toWireMessage = (
     edited: raw.edited,
     deleted: false,
     pinned: pinned.has(messageId),
+    ...(raw.system ? { system: raw.system } : {}),
     createdAt,
     reactionsCount,
   };

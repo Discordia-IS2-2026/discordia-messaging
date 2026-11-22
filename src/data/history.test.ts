@@ -106,6 +106,26 @@ describe('getMessages', () => {
     state.pinned = [];
   });
 
+  it('entrega los avisos del sistema con su tipo, también borrados', async () => {
+    const aviso = uuidOf(10);
+    const borrado = uuidOf(20);
+    const fijado = uuidOf(5).toString();
+    state.messageRows = [
+      [
+        messageRow({ message_id: borrado, content: '', system_type: 'pin', system_ref: fijado, deleted: true }),
+        messageRow({ message_id: aviso, content: '', system_type: 'pin', system_ref: fijado }),
+      ],
+    ];
+
+    const page = await getMessages({ channelId: CHANNEL });
+
+    expect(page.items.map((m) => [m.deleted, m.system])).toEqual([
+      [false, { type: 'pin', pinnedMessageId: fijado }],
+      [true, { type: 'pin', pinnedMessageId: fijado }],
+    ]);
+    expect(state.executed[0]!.cql).toContain('system_type');
+  });
+
   it('marca pinned en los mensajes fijados del canal', async () => {
     const fijado = uuidOf(10);
     const suelto = uuidOf(20);
