@@ -285,7 +285,7 @@ describe('repository schema files', () => {
     const { schemaCql: schema, migrations } = await loadSchemaFiles();
 
     expect(keyspaceStatement(schema, 'discordia_messaging')).toMatch(/^CREATE KEYSPACE IF NOT EXISTS discordia_messaging/);
-    expect(migrations.map((item) => item.version)).toEqual(['0001', '0002', '0003']);
+    expect(migrations.map((item) => item.version)).toEqual(['0001', '0002', '0003', '0004']);
     expect(splitCqlStatements(migrations[0]!.cql)).toEqual([
       'ALTER TABLE messages_by_channel ADD mentions set<uuid>',
       'ALTER TABLE messages_by_channel ADD mentioned_roles set<uuid>',

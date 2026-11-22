@@ -3,6 +3,7 @@ import { types } from 'cassandra-driver';
 import { config } from '../config/index.js';
 import { getCassandraClient } from '../infra/cassandra.js';
 import { loggerFor } from '../logging/logger.js';
+import { attachmentsColumn, attachmentsFromColumn, type MessageAttachment } from './attachments.js';
 import { bucketFor } from './bucket.js';
 import { getReplyReferences, type ReplyReference } from './replies.js';
 import { indexSearchDocument } from './search-index.js';
@@ -31,6 +32,8 @@ export interface Message {
    * Se resuelve al leer (src/data/replies.ts).
    */
   replyTo?: ReplyReference | null;
+  /** Archivos adjuntos ([] si no tiene; un mensaje borrado no los muestra). */
+  attachments?: MessageAttachment[];
   edited: boolean;
   deleted: boolean;
   createdAt: string;
@@ -78,6 +81,7 @@ const redactIfDeleted = (message: Message): Message =>
         mentionedRoles: [],
         mentionsEveryone: false,
         replyTo: null,
+        attachments: [],
         reactionsCount: 0,
       }
     : message;
@@ -108,8 +112,8 @@ const INSERT_IDEMPOTENCY_CQL = `
 const INSERT_MESSAGE_BY_CHANNEL_CQL = `
   INSERT INTO ${KEYSPACE}.messages_by_channel
     (channel_id, bucket, message_id, author_id, content, mentions, mentioned_roles, mentions_everyone,
-     reply_to_message_id, edited, deleted)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, false, false)
+     reply_to_message_id, attachments, edited, deleted)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, false, false)
 `;
 
 const INSERT_MESSAGE_BY_ID_CQL = `
@@ -119,7 +123,7 @@ const INSERT_MESSAGE_BY_ID_CQL = `
 
 const SELECT_MESSAGE_BY_CHANNEL_CQL = `
   SELECT author_id, content, mentions, mentioned_roles, mentions_everyone, reply_to_message_id,
-    edited, deleted
+    attachments, edited, deleted
   FROM ${KEYSPACE}.messages_by_channel
   WHERE channel_id = ? AND bucket = ? AND message_id = ?
 `;
@@ -159,6 +163,8 @@ export interface SendMessageInput {
   mentionsEveryone?: boolean;
   /** Mensaje citado, ya validado (resolveReplyTarget): mismo canal y no borrado. */
   replyTo?: ReplyReference | null;
+  /** Adjuntos ya validados contra media (src/data/attachments.ts). */
+  attachments?: MessageAttachment[];
 }
 
 /** Cita del reply_to_message_id de una fila, o null si no es una respuesta. */
@@ -183,6 +189,7 @@ export const sendMessage = async ({
   mentionedRoles = [],
   mentionsEveryone = false,
   replyTo = null,
+  attachments = [],
 }: SendMessageInput): Promise<SendMessageResult> => {
   const client = getCassandraClient();
   const now = new Date();
@@ -255,6 +262,7 @@ export const sendMessage = async ({
         mentionedRoles: toUuidStringArray(row.get('mentioned_roles')),
         mentionsEveryone: (row.get('mentions_everyone') as boolean | null) === true,
         replyTo: await replyFromRow(row.get('reply_to_message_id')),
+        attachments: attachmentsFromColumn(row.get('attachments')),
         edited: row.get('edited') as boolean,
         deleted: row.get('deleted') as boolean,
         createdAt: TimeUuid.fromString(existing.messageId).getDate().toISOString(),
@@ -281,6 +289,7 @@ export const sendMessage = async ({
         mentionsEveryone,
         // unset en vez de null: un mensaje que no es respuesta no deja tombstone.
         replyTo ? replyTo.messageId : types.unset,
+        attachmentsColumn(attachments),
       ],
       { prepare: true },
     ),
@@ -303,6 +312,7 @@ export const sendMessage = async ({
       mentionedRoles,
       mentionsEveryone,
       replyTo,
+      attachments,
       edited: false,
       deleted: false,
       createdAt: messageId.getDate().toISOString(),
@@ -358,6 +368,7 @@ export const editMessage = async ({
   const mentionedRoles = currentRow ? toUuidStringArray(currentRow.get('mentioned_roles')) : [];
   const mentionsEveryone = currentRow ? currentRow.get('mentions_everyone') === true : false;
   const replyTo = currentRow ? await replyFromRow(currentRow.get('reply_to_message_id')) : null;
+  const attachments = currentRow ? attachmentsFromColumn(currentRow.get('attachments')) : [];
 
   // Retain old postings for concurrent edits/backfills; searches recheck live content.
   await indexSearchDocument({ channelId, messageId, authorId: realAuthorId,
@@ -388,6 +399,7 @@ export const editMessage = async ({
     mentionedRoles,
     mentionsEveryone,
     replyTo,
+    attachments,
     edited: true,
     deleted,
     createdAt: TimeUuid.fromString(messageId).getDate().toISOString(),
@@ -404,6 +416,8 @@ export interface DeleteMessageResult {
   channelId: string;
   content: string;
   edited: boolean;
+  /** Los adjuntos que tenía: la capa HTTP borra sus archivos en media. */
+  attachments: MessageAttachment[];
 }
 
 export const deleteMessage = async ({
@@ -439,6 +453,7 @@ export const deleteMessage = async ({
   ).first();
   const content = currentRow ? (currentRow.get('content') as string) : '';
   const edited = currentRow ? (currentRow.get('edited') as boolean) : false;
+  const attachments = currentRow ? attachmentsFromColumn(currentRow.get('attachments')) : [];
 
   await client.execute(UPDATE_MESSAGE_DELETED_CQL, [channelId, bucket, messageId], {
     prepare: true,
@@ -446,7 +461,7 @@ export const deleteMessage = async ({
 
   logger.info({ messageId, channelId, authorId }, 'message deleted (soft)');
 
-  return { channelId, content, edited };
+  return { channelId, content, edited, attachments };
 };
 
 /** Lo que discordia-servers guarda de un mensaje reportado (GET /internal/messages/:id). */

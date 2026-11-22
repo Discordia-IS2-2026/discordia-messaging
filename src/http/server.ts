@@ -1,6 +1,14 @@
 import express from 'express';
 import type { Express, NextFunction, Request, Response } from 'express';
 
+import {
+  AttachmentError,
+  isValidMessageContent,
+  objectKeyForAttachment,
+  parseAttachmentRefs,
+  resolveAttachments,
+  type MessageAttachment,
+} from '../data/attachments.js';
 import { isChannelDeleted } from '../data/channels.js';
 import { recordActivityMessage } from '../data/activity.js';
 import { purgeMessage } from '../data/purge.js';
@@ -27,6 +35,7 @@ import {
   requireMembership,
   timedOutUntilBlockingSend,
 } from '../infra/membership.js';
+import { deleteMediaObjects } from '../infra/media.js';
 import { resolveMentions } from '../infra/mentions.js';
 import { publishEvent } from '../infra/rabbitmq.js';
 import type {
@@ -170,18 +179,36 @@ export const createApp = (): Express => {
       return;
     }
 
-    const { clientMsgId, content, replyToMessageId, mentionReplied } = req.body as {
+    const { clientMsgId, content, replyToMessageId, mentionReplied, attachments } = req.body as {
       clientMsgId?: unknown;
       content?: unknown;
       replyToMessageId?: unknown;
       mentionReplied?: unknown;
+      attachments?: unknown;
     };
     if (typeof clientMsgId !== 'string' || clientMsgId.length === 0) {
       sendError(res, 400, 'invalid_client_msg_id', 'clientMsgId is required');
       return;
     }
-    if (!isValidContent(content)) {
-      sendError(res, 400, 'invalid_content', 'content must be between 1 and 2000 characters');
+    // Adjuntos: primero la forma (sin red). El texto puede quedar vacío si hay
+    // al menos uno; el tipo y el tamaño reales se validan después contra media.
+    let attachmentCount: number;
+    try {
+      attachmentCount = parseAttachmentRefs(attachments).length;
+    } catch (attachmentError) {
+      if (attachmentError instanceof AttachmentError) {
+        sendError(res, attachmentError.status, attachmentError.code, attachmentError.message);
+        return;
+      }
+      throw attachmentError;
+    }
+    if (!isValidMessageContent(content, attachmentCount)) {
+      sendError(
+        res,
+        400,
+        'invalid_content',
+        'content must be between 1 and 2000 characters (or empty with attachments)',
+      );
       return;
     }
     // Responder: replyToMessageId opcional (null = no es respuesta). mentionReplied
@@ -248,6 +275,21 @@ export const createApp = (): Express => {
         }
       }
 
+      // Adjuntos contra el storage real, después de la membresía (sin acceso al
+      // canal no se revela nada). CA2/CA3: formato o tamaño inválido → 422.
+      let resolvedAttachments: MessageAttachment[] = [];
+      if (attachmentCount > 0) {
+        try {
+          resolvedAttachments = await resolveAttachments(attachments);
+        } catch (attachmentError) {
+          if (attachmentError instanceof AttachmentError) {
+            sendError(res, attachmentError.status, attachmentError.code, attachmentError.message);
+            return;
+          }
+          throw attachmentError;
+        }
+      }
+
       // Validación server-side de menciones (CA1 usuarios, CA2 roles, CA3
       // @everyone): el cliente no decide a quién menciona. Sin serverId (servers
       // sin actualizar o SKIP_MEMBERSHIP_CHECK) no hay contra qué validar, así
@@ -284,6 +326,7 @@ export const createApp = (): Express => {
         mentionedRoles: resolved.roleIds,
         mentionsEveryone: resolved.everyone,
         replyTo,
+        attachments: resolvedAttachments,
       });
 
       if (await discardIfChannelDeleted(channelId, message.messageId)) {
@@ -307,6 +350,7 @@ export const createApp = (): Express => {
             mentionedRoles: message.mentionedRoles ?? [],
             mentionsEveryone: message.mentionsEveryone ?? false,
             replyTo: message.replyTo ?? null,
+            attachments: message.attachments ?? [],
             edited: message.edited,
             deleted: message.deleted,
             createdAt: message.createdAt,
@@ -481,6 +525,14 @@ export const createApp = (): Express => {
           sendError(res, 404, 'channel_deleted', 'channel has been deleted');
           return;
         }
+
+        // Un mensaje borrado no muestra sus adjuntos: sus archivos tampoco
+        // tienen que quedar accesibles por URL (best effort, nunca falla el 204).
+        await deleteMediaObjects(
+          result.attachments
+            .map(objectKeyForAttachment)
+            .filter((key): key is string => key !== null),
+        );
 
         try {
           const payload: MessageDeletedEventPayload = {

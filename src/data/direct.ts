@@ -3,6 +3,10 @@ import { types } from 'cassandra-driver';
 
 import { config } from '../config/index.js';
 import { getCassandraClient } from '../infra/cassandra.js';
+import { deleteMediaObjects } from '../infra/media.js';
+import {
+  attachmentsColumn, attachmentsFromColumn, objectKeyForAttachment, type MessageAttachment,
+} from './attachments.js';
 import { bucketFor } from './bucket.js';
 import { decodeMessageCursor, InvalidCursorError, type HistoryDirection } from './history.js';
 import type { Message } from './messages.js';
@@ -114,6 +118,7 @@ const toMessage = (row: types.Row, conversationId: string, reactionsCount = 0): 
     conversationId, messageId,
     authorId: (row.get('author_id') as types.Uuid).toString(),
     content: deleted ? '' : row.get('content') as string,
+    attachments: deleted ? [] : attachmentsFromColumn(row.get('attachments')),
     edited: row.get('edited') as boolean, deleted,
     createdAt: types.TimeUuid.fromString(messageId).getDate().toISOString(),
     reactionsCount: deleted ? 0 : reactionsCount,
@@ -155,10 +160,18 @@ export const getDirectMessage = async (conversationId: string, messageId: string
   return toMessage(row, conversationId, reactions.reduce((total, group) => total + group.count, 0));
 };
 
+/** Columna de adjuntos como se guarda, o null: para comparar reintentos. */
+const storedAttachments = (attachments: readonly MessageAttachment[]): string | null => {
+  const column = attachmentsColumn(attachments);
+  return typeof column === 'string' ? column : null;
+};
+
 export const sendDirectMessage = async (input: {
   authorId: string; recipientId: string; content: string; clientMsgId: string;
+  /** Ya validados contra media (src/data/attachments.ts). */
+  attachments?: MessageAttachment[];
 }) => {
-  const { authorId, recipientId, content, clientMsgId } = input;
+  const { authorId, recipientId, content, clientMsgId, attachments = [] } = input;
   // A block in either direction prevents new sends, before any writes.
   // Each participant can remove only the block they own.
   const blocks = await Promise.all([
@@ -173,14 +186,15 @@ export const sendDirectMessage = async (input: {
   const newId = types.TimeUuid.now();
   const claim = await client.execute(
     `INSERT INTO ${keyspace}.direct_send_keys
-      (author_id, conversation_id, client_msg_id, message_id, content, persisted)
-      VALUES (?, ?, ?, ?, ?, false) IF NOT EXISTS`,
-    [authorId, conversationId, clientMsgId, newId, content], serialOptions,
+      (author_id, conversation_id, client_msg_id, message_id, content, attachments, persisted)
+      VALUES (?, ?, ?, ?, ?, ?, false) IF NOT EXISTS`,
+    [authorId, conversationId, clientMsgId, newId, content, attachmentsColumn(attachments)], serialOptions,
   );
   const existing = claim.first();
   const messageId = claim.wasApplied() ? newId.toString()
     : (existing!.get('message_id') as types.TimeUuid).toString();
-  if (!claim.wasApplied() && existing!.get('content') !== content) {
+  if (!claim.wasApplied() && (existing!.get('content') !== content ||
+      (existing!.get('attachments') ?? null) !== storedAttachments(attachments))) {
     throw new DirectError(409, 'idempotency_conflict', 'clientMsgId was already used with different content');
   }
   const wasReplayed = !claim.wasApplied() && existing!.get('persisted') === true;
@@ -189,10 +203,14 @@ export const sendDirectMessage = async (input: {
   if (claim.wasApplied() || existing!.get('event_published') !== true) {
     await enqueueDirectEvent({ conversationId, messageId, authorId, recipientId, clientMsgId });
   }
-  return persistDirectSend({ conversationId, messageId, authorId, recipientId, clientMsgId }, content, wasReplayed);
+  return persistDirectSend(
+    { conversationId, messageId, authorId, recipientId, clientMsgId }, content, attachments, wasReplayed,
+  );
 };
 
-const persistDirectSend = async (intent: PendingDirectEvent, content: string, wasReplayed: boolean) => {
+const persistDirectSend = async (
+  intent: PendingDirectEvent, content: string, attachments: readonly MessageAttachment[], wasReplayed: boolean,
+) => {
   const { conversationId, messageId, authorId, recipientId, clientMsgId } = intent;
   const client = getCassandraClient();
   const createdAt = types.TimeUuid.fromString(messageId).getDate();
@@ -202,9 +220,10 @@ const persistDirectSend = async (intent: PendingDirectEvent, content: string, wa
     // it cannot overwrite a message that was already edited or deleted.
     const inserted = await client.execute(
       `INSERT INTO ${keyspace}.direct_messages
-        (conversation_id, bucket, message_id, author_id, content, edited, deleted)
-        VALUES (?, ?, ?, ?, ?, false, false) IF NOT EXISTS`,
-      [conversationId, bucketFor(createdAt), messageId, authorId, content], serialOptions,
+        (conversation_id, bucket, message_id, author_id, content, attachments, edited, deleted)
+        VALUES (?, ?, ?, ?, ?, ?, false, false) IF NOT EXISTS`,
+      [conversationId, bucketFor(createdAt), messageId, authorId, content, attachmentsColumn(attachments)],
+      serialOptions,
     );
     wasCreated = inserted.wasApplied();
   }
@@ -221,7 +240,7 @@ const persistDirectSend = async (intent: PendingDirectEvent, content: string, wa
 /** Resume an accepted send; subsequent blocks must not erase an earlier MD. */
 export async function recoverDirectSend(intent: PendingDirectEvent): Promise<DirectMessage | null> {
   const row = (await getCassandraClient().execute(
-    `SELECT message_id, content, persisted, event_published FROM ${keyspace}.direct_send_keys
+    `SELECT message_id, content, attachments, persisted, event_published FROM ${keyspace}.direct_send_keys
      WHERE author_id = ? AND conversation_id = ? AND client_msg_id = ?`,
     [intent.authorId, intent.conversationId, intent.clientMsgId], durableOptions,
   )).first();
@@ -233,7 +252,10 @@ export async function recoverDirectSend(intent: PendingDirectEvent): Promise<Dir
     await removeDirectEvent(intent);
     return null;
   }
-  return (await persistDirectSend(intent, row.get('content') as string, row.get('persisted') === true)).message;
+  return (await persistDirectSend(
+    intent, row.get('content') as string, attachmentsFromColumn(row.get('attachments')),
+    row.get('persisted') === true,
+  )).message;
 }
 
 /** Broker confirm first, then durable receipt, then removal. Ambiguity retries the same event ID. */
@@ -273,7 +295,10 @@ export const deleteDirectMessage = async (conversationId: string, messageId: str
       WHERE conversation_id = ? AND bucket = ? AND message_id = ? IF EXISTS`,
     [conversationId, bucketFor(types.TimeUuid.fromString(messageId).getDate()), messageId], serialOptions,
   );
-  return { ...toMessage(row, conversationId), content: '', deleted: true, reactionsCount: 0 };
+  // Borrado = los archivos de sus adjuntos dejan de ser accesibles (best effort).
+  await deleteMediaObjects(attachmentsFromColumn(row.get('attachments'))
+    .map(objectKeyForAttachment).filter((key): key is string => key !== null));
+  return { ...toMessage(row, conversationId), content: '', attachments: [], deleted: true, reactionsCount: 0 };
 };
 
 export const changeDirectReaction = async (

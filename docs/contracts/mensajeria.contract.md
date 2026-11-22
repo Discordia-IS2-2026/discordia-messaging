@@ -31,14 +31,15 @@
   "mentionedRoles": ["uuid"],   // ids de roles mencionados (<@&roleId>), validados server-side
   "mentionsEveryone": false,    // @everyone validado server-side (CA3)
   "replyTo": null,              // cita del mensaje al que responde (ver Responder mensajes)
+  "attachments": [],            // archivos adjuntos (ver Adjuntos)
   "clientMsgId": "uuid"         // se devuelve para dedupe del reintento
 }
 ```
 
 Reglas:
-- Un mensaje con `deleted=true` se entrega delgado: `authorId`, `edited`, `deleted=true`, `content=''`, `mentions=[]`, `mentionedRoles=[]`, `mentionsEveryone=false`, `replyTo=null`, `reactionsCount=0` y su `createdAt`. Es soft delete: preserva orden y paginación.
+- Un mensaje con `deleted=true` se entrega delgado: `authorId`, `edited`, `deleted=true`, `content=''`, `mentions=[]`, `mentionedRoles=[]`, `mentionsEveryone=false`, `replyTo=null`, `attachments=[]`, `reactionsCount=0` y su `createdAt`. Es soft delete: preserva orden y paginación.
 - No se retornan campos internos (nunca `bucket` en la respuesta del body a los clientes, solo dentro del cursor).
-- `content` válido: 1 a 2000 caracteres; vacío solo si el mensaje viene marcado `deleted` (los adjuntos son historia optativa de otro checkpoint).
+- `content` válido: 0 a 2000 caracteres. Vacío solo si el mensaje tiene al menos un adjunto, o si viene marcado `deleted`.
 - `mentions` es la lista de ids de usuarios mencionados **validados contra los miembros reales del servidor** (ver [Menciones](#menciones)). Es `[]` cuando no hay menciones válidas. No incluye al autor por auto-mención.
 - `mentionedRoles` son los ids de roles **aceptados** (`<@&roleId>`): existen en el servidor y el autor podía mencionarlos al enviar. Es `[]` si no hay roles válidos. Es la lista que el cliente usa para renderizar el chip del rol; `mentions` ya incluye a los miembros expandidos de esos roles.
 - `mentionsEveryone` indica que el autor podía mencionar a todo el servidor y usó `@everyone` (CA3). `mentions` ya incluye a todos los miembros expandidos. Es la señal que el cliente usa para renderizar el chip `@everyone`; un intento sin permiso queda como texto y vale `false`.
@@ -82,6 +83,49 @@ Un mensaje de canal puede responder a otro **del mismo canal** (como "Responder"
 - Se guarda solo el id (`messages_by_channel.reply_to_message_id`) y la cita **se resuelve al leer** (historial, `around`, editar, replay idempotente). Así refleja ediciones y borrados del original.
 - En `message.created` viaja la cita resuelta al enviar. Si después el original cambia, el cliente puede preferir su copia local del original si la tiene cargada.
 - **Mención al autor (`mentionReplied`, default `true`):** el autor del original se suma a `mentions` y pasa por la misma validación que una mención escrita ([Menciones](#menciones)): tiene que seguir siendo miembro. Responderse a uno mismo no se auto-menciona. Con `mentionReplied: false` la respuesta no notifica al autor del original.
+
+## Adjuntos
+
+Un mensaje (de canal o directo) puede llevar hasta **10** archivos. El archivo lo guarda `discordia-media`; messaging guarda solo la referencia.
+
+```jsonc
+// Message.attachments: [] si no tiene
+[
+  {
+    "url": "https://<media>/discordia-media/attachment/<uuid>.png", // lectura pública
+    "name": "foto.png",            // nombre original (saneado, 1 a 255 chars)
+    "contentType": "image/png",    // tipo real según el storage
+    "sizeBytes": 2048              // tamaño real según el storage
+  }
+]
+```
+
+Flujo del cliente:
+
+1. `POST /media/presign` con `purpose: "attachment"`, `content_type` y `size_bytes`. Media rechaza con `422` un formato o un tamaño no permitidos. El tamaño queda firmado en la URL: un `PUT` de otro tamaño falla.
+2. `PUT` del archivo a `upload_url`.
+3. Enviar el mensaje con `attachments: [{ "url": <public_url>, "name": <nombre del archivo> }]`.
+
+Reglas (las mismas de media para `attachment`):
+
+- Formatos: JPG, PNG, WebP y PDF (`image/jpeg`, `image/png`, `image/webp`, `application/pdf`). Hasta **10 MB** por archivo.
+- **El cliente no decide el tipo ni el tamaño.** Messaging le pide a media (`GET /media/objects/{key}`) los datos reales del archivo y valida con esos. El envío falla si el archivo no se subió.
+- La `url` tiene que estar bajo `MEDIA_PUBLIC_BASE_URL/attachment/` con una key generada por media. No se aceptan URLs externas ni de otros purposes (avatares, íconos). Tampoco el mismo archivo dos veces.
+- Los adjuntos se validan **después** del permiso del canal (o de la conversación): sin acceso no se revela si un archivo existe.
+- Editar no cambia los adjuntos. El texto editado sigue siendo de 1 a 2000 caracteres.
+- Eliminar el mensaje devuelve `attachments: []` y borra sus archivos en media (best effort). Borrar un canal también borra los archivos de sus mensajes.
+
+Errores al enviar (canal y DM):
+
+| Status | `code` | Cuándo |
+| --- | --- | --- |
+| `400` | `invalid_attachments` | `attachments` no es un array, más de 10, `url` que no es de media, nombre vacío o demasiado largo, archivo repetido |
+| `400` | `attachment_not_found` | el archivo no se subió (o la URL prefirmada venció sin subir) |
+| `422` | `unsupported_attachment_type` | **CA2**: el formato real no está permitido. El mensaje nombra el archivo y los formatos aceptados |
+| `422` | `attachment_too_large` | **CA3**: el archivo real supera los 10 MB. El mensaje nombra el archivo y el máximo |
+| `503` | `media_unavailable` / `attachments_unavailable` | media no responde, o messaging no tiene `MEDIA_PUBLIC_BASE_URL` |
+
+En los `4xx` no se persiste nada ni se publica ningún evento.
 
 ## Endpoints REST
 
@@ -145,12 +189,14 @@ POST /channels/{channelId}/messages
   "clientMsgId": "uuid",
   "content": "texto",
   "replyToMessageId": "timeuuid",  // opcional: responder a ese mensaje (null = mensaje normal)
-  "mentionReplied": true           // opcional, default true (ver Responder mensajes)
+  "mentionReplied": true,          // opcional, default true (ver Responder mensajes)
+  "attachments": [{ "url": "...", "name": "foto.png" }] // opcional (ver Adjuntos)
 }
 ```
 
 - `201` → Message completo. Si el `client_msg_id` ya fue procesado → `200` con el Message original (idempotente, sin duplicar).
-- `400` content inválido (vacío, > 2000 chars). `403` sin permiso de enviar en el canal.
+- `400` content inválido (> 2000 chars, o vacío sin adjuntos). `403` sin permiso de enviar en el canal.
+- Adjuntos inválidos: `400`/`422`/`503` (ver [Adjuntos](#adjuntos)).
 - `403` con `code: "member_timed_out"` si el autor está aislado temporalmente (ver [Aislamiento temporal](#aislamiento-temporal-timeout)).
 - `422` `blocked_words`: el content tiene palabras prohibidas en el servidor (ver [Filtro de palabras prohibidas](#filtro-de-palabras-prohibidas)). No se persiste nada.
 - El cliente **no** manda `mentions`: el server las deriva del `content` y las valida (ver [Menciones](#menciones)).
@@ -323,6 +369,7 @@ Exchange `discordia.messaging` (topic), mensajes en JSON con `eventId` para idem
   "mentionedRoles": ["uuid"],   // ids de roles mencionados (<@&roleId>), validados (CA2)
   "mentionsEveryone": false,    // @everyone validado server-side (CA3)
   "replyTo": null,     // cita del mensaje al que responde, o null (ver Responder mensajes)
+  "attachments": [],   // adjuntos del mensaje (ver Adjuntos)
   "serverId": "uuid"   // opcional: ver abajo
 }
 ```
@@ -331,7 +378,7 @@ Exchange `discordia.messaging` (topic), mensajes en JSON con `eventId` para idem
 - `message.updated` — edit (`content`, `edited=true`). Mismos campos que `message.created`, sin `clientMsgId`.
 - `message.deleted` — soft delete (`deleted=true`). Mismos campos que `message.updated`.
 
-`mentions`, `mentionedRoles`, `mentionsEveryone` y `replyTo` viajan **solo en `message.created`**: editar o eliminar un mensaje no recalcula las menciones ni re-notifica (fuera de alcance, ver ADR-0002). `mentions` incluye a los miembros expandidos de `mentionedRoles` y de `@everyone`.
+`mentions`, `mentionedRoles`, `mentionsEveryone`, `replyTo` y `attachments` viajan **solo en `message.created`**: editar o eliminar un mensaje no recalcula las menciones ni re-notifica (fuera de alcance, ver ADR-0002). `mentions` incluye a los miembros expandidos de `mentionedRoles` y de `@everyone`.
 
 **`serverId` (opcional) en `message.created`, `message.updated` y `message.deleted`:** servidor dueño del canal. Sale del chequeo de membresía que el handler ya hace contra `discordia-servers` (`check-membership`, ver abajo); no se hace ninguna llamada extra para obtenerlo. El campo **no está presente** (no viene `null`) cuando servers no lo devuelve o no es un UUID válido (un servers sin actualizar), o con `SKIP_MEMBERSHIP_CHECK=true`. Los consumidores tienen que tolerar su ausencia.
 
