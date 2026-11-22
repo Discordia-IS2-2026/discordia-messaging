@@ -58,7 +58,7 @@ describe('direct message RabbitMQ events', () => {
     expect((await request(app).post('/direct-messages').set('authorization', token())
       .send({ recipientId: B, content: 'hola', clientMsgId: 'send-1', participantIds: [C] })).status).toBe(201);
     expect(mocks.sendDirectMessage).toHaveBeenCalledWith({
-      authorId: A, recipientId: B, content: 'hola', clientMsgId: 'send-1',
+      authorId: A, recipientId: B, content: 'hola', clientMsgId: 'send-1', attachments: [],
     });
     expect(mocks.publishEvent).not.toHaveBeenCalled();
   });
@@ -78,7 +78,7 @@ describe('direct message RabbitMQ events', () => {
     await request(app).post(`${base}/messages`).set('authorization', token())
       .send({ recipientId: C, senderId: C, content: 'hola', clientMsgId: 'send-1' });
     expect(mocks.sendDirectMessage).toHaveBeenCalledWith({
-      authorId: A, recipientId: B, content: 'hola', clientMsgId: 'send-1',
+      authorId: A, recipientId: B, content: 'hola', clientMsgId: 'send-1', attachments: [],
     });
   });
   it.each(['/direct-messages', `${base}/messages`])('publishes nothing for a blocked send through %s', async (path) => {
@@ -197,7 +197,7 @@ describe('direct REST authentication and privacy', () => {
       .set('x-user-id', C).send({ recipientId: B, authorId: C, content: 'hola', clientMsgId: 'send-1' });
     expect(res.status).toBe(201);
     expect(res.body).toEqual(message);
-    expect(mocks.sendDirectMessage).toHaveBeenCalledWith({ authorId: A, recipientId: B, content: 'hola', clientMsgId: 'send-1' });
+    expect(mocks.sendDirectMessage).toHaveBeenCalledWith({ authorId: A, recipientId: B, content: 'hola', clientMsgId: 'send-1', attachments: [] });
     expect(String(mocks.fetch.mock.calls[0]![0])).toBe(`${config.usersServiceUrl}/users?ids=${B}`);
   });
   it.each([

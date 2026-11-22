@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS messages_by_channel (
     mentions_everyone boolean,  -- @everyone validado server-side (CA3)
     reply_to_message_id timeuuid, -- mensaje del mismo canal al que responde (null si no es respuesta)
     has_poll     boolean,      -- el mensaje es una encuesta (ver polls_by_message)
+    attachments  text,         -- JSON [{url, name, contentType, sizeBytes}] (null si no tiene)
     edited       boolean,
     deleted      boolean,
     PRIMARY KEY ((channel_id, bucket), message_id)
@@ -122,6 +123,7 @@ CREATE TABLE IF NOT EXISTS direct_messages (
     message_id timeuuid,
     author_id uuid,
     content text,
+    attachments text, -- JSON [{url, name, contentType, sizeBytes}] (null si no tiene)
     edited boolean,
     deleted boolean,
     PRIMARY KEY ((conversation_id, bucket), message_id)
@@ -135,6 +137,7 @@ CREATE TABLE IF NOT EXISTS direct_send_keys (
     client_msg_id text,
     message_id timeuuid,
     content text,
+    attachments text, -- los del envío: el reintento tiene que traer los mismos
     persisted boolean,
     event_published boolean,
     PRIMARY KEY ((author_id, conversation_id), client_msg_id)

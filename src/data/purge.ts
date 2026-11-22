@@ -1,6 +1,8 @@
 import { config } from '../config/index.js';
 import { getCassandraClient } from '../infra/cassandra.js';
 import { loggerFor } from '../logging/logger.js';
+import { deleteMediaObjects } from '../infra/media.js';
+import { attachmentsFromColumn, objectKeyForAttachment } from './attachments.js';
 import { bucketFor, currentBucket } from './bucket.js';
 import { purgePoll } from './polls.js';
 
@@ -12,7 +14,7 @@ const PAGE_SIZE = 500;
 const CLOCK_SKEW_MS = 24 * 60 * 60 * 1000;
 
 const SELECT_PARTITION_IDS_CQL = `
-  SELECT message_id FROM ${KEYSPACE}.messages_by_channel WHERE channel_id = ? AND bucket = ?
+  SELECT message_id, attachments FROM ${KEYSPACE}.messages_by_channel WHERE channel_id = ? AND bucket = ?
 `;
 const DELETE_REACTIONS_CQL = `
   DELETE FROM ${KEYSPACE}.reactions_by_message WHERE message_id = ?
@@ -67,7 +69,8 @@ export interface PurgeChannelResult {
  * messages_by_channel está particionada por (channel_id, bucket) y Cassandra no
  * tiene "DELETE ... WHERE channel_id = ?" sin el bucket, así que se recorren los
  * buckets mensuales. Por cada partición: primero las reacciones y el índice de
- * cada mensaje (están en otras tablas, por message_id) y al final la partición
+ * cada mensaje (están en otras tablas, por message_id), los archivos de sus
+ * adjuntos en discordia-media, y al final la partición
  * entera. En ese orden es idempotente y reanudable: si se corta a la mitad, el
  * reintento vuelve a leer la partición, que sigue ahí, y termina el trabajo.
  *
@@ -90,13 +93,20 @@ export const purgeChannel = async (
         fetchSize: PAGE_SIZE,
         pageState,
       });
+      const objectKeys: string[] = [];
       for (const row of page.rows) {
         const messageId = String(row.get('message_id'));
+        for (const attachment of attachmentsFromColumn(row.get('attachments'))) {
+          const key = objectKeyForAttachment(attachment);
+          if (key) objectKeys.push(key);
+        }
         await client.execute(DELETE_REACTIONS_CQL, [messageId], { prepare: true });
         await purgePoll(messageId);
         await client.execute(DELETE_MESSAGE_INDEX_CQL, [messageId], { prepare: true });
         messages++;
       }
+      // Los archivos de los adjuntos, antes de perder la fila (best effort).
+      await deleteMediaObjects(objectKeys);
       pageState = page.pageState ?? undefined;
     } while (pageState);
     await client.execute(DELETE_PARTITION_CQL, [channelId, bucket], { prepare: true });

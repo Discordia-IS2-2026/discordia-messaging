@@ -5,6 +5,7 @@ import { types } from 'cassandra-driver';
 
 import { config } from '../config/index.js';
 import type { Poll } from '../data/polls.js';
+import type { MessageAttachment } from '../data/attachments.js';
 import type { ReplyReference } from '../data/replies.js';
 import { loggerFor } from '../logging/logger.js';
 import { getCassandraClient } from './cassandra.js';
@@ -156,6 +157,8 @@ export interface MessageCreatedEventPayload {
   replyTo: ReplyReference | null;
   /** Encuesta del mensaje, o null (src/data/polls.ts). */
   poll: Poll | null;
+  /** Archivos adjuntos ([] si no tiene), validados contra discordia-media. */
+  attachments: MessageAttachment[];
   edited: boolean;
   deleted: boolean;
   createdAt: string;

@@ -1,5 +1,7 @@
 import { types } from 'cassandra-driver';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+
+import { config } from '../config/index.js';
 
 const state = vi.hoisted(() => ({
   conversations: new Map<string, Record<string, unknown>>(),
@@ -18,6 +20,9 @@ const state = vi.hoisted(() => ({
   executed: [] as string[],
 }));
 
+const media = vi.hoisted(() => ({ deleteMediaObjects: vi.fn() }));
+vi.mock('../infra/media.js', () => ({ deleteMediaObjects: media.deleteMediaObjects }));
+
 vi.mock('../infra/cassandra.js', () => {
   const row = (values: Record<string, unknown>) => ({ get: (column: string) => values[column] });
   const result = (values: Record<string, unknown>[] = [], applied = false) => ({
@@ -26,6 +31,8 @@ vi.mock('../infra/cassandra.js', () => {
   });
   const uuid = (value: unknown) => ({ toString: () => String(value) });
   const timeuuid = (value: unknown) => ({ toString: () => String(value) });
+  // types.unset no se escribe: la columna queda null, como en Cassandra.
+  const column = (value: unknown) => (typeof value === 'string' ? value : null);
   return {
     getCassandraClient: () => ({
       execute: async (rawCql: string, params: unknown[]) => {
@@ -61,7 +68,7 @@ vi.mock('../infra/cassandra.js', () => {
           const existing = state.keys.get(key);
           if (insert) {
             if (existing) return result([existing]);
-            state.keys.set(key, { message_id: timeuuid(params[3]), content: params[4], persisted: false });
+            state.keys.set(key, { message_id: timeuuid(params[3]), content: params[4], attachments: column(params[5]), persisted: false });
             return result([], true);
           }
           if (cql.startsWith('SELECT')) return result(existing ? [existing] : []);
@@ -120,7 +127,7 @@ vi.mock('../infra/cassandra.js', () => {
             if (state.messages.has(key)) return result();
             state.messages.set(key, {
               conversation_id: uuid(params[0]), bucket: params[1], message_id: timeuuid(params[2]),
-              author_id: uuid(params[3]), content: params[4], edited: false, deleted: false,
+              author_id: uuid(params[3]), content: params[4], attachments: column(params[5]), edited: false, deleted: false,
             });
             return result([], true);
           }
@@ -162,6 +169,10 @@ import { DirectEventRelay } from '../jobs/direct-event-relay.js';
 const A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const C = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+const ATTACHMENT = {
+  url: 'http://storage.test/discordia-media/attachment/0f8fad5b-d9cb-469f-a165-70867728950e.png',
+  name: 'foto.png', contentType: 'image/png', sizeBytes: 2048,
+};
 const send = (clientMsgId = '1', content = 'hola', authorId = A, recipientId = B) =>
   sendDirectMessage({ authorId, recipientId, content, clientMsgId });
 beforeEach(() => {
@@ -353,6 +364,36 @@ describe('direct conversation persistence', () => {
   it('same clientMsgId is scoped to the sender and conversation', async () => {
     await send(); await send('1', 'respuesta', B, A); await send('1', 'otra', A, C);
     expect(state.messages.size).toBe(3);
+  });
+  it('persists attachments and returns them in the message', async () => {
+    const sent = await sendDirectMessage({
+      authorId: A, recipientId: B, content: '', clientMsgId: 'att', attachments: [ATTACHMENT],
+    });
+    expect(sent.message.attachments).toEqual([ATTACHMENT]);
+    const replay = await sendDirectMessage({
+      authorId: A, recipientId: B, content: '', clientMsgId: 'att', attachments: [ATTACHMENT],
+    });
+    expect(replay.wasReplayed).toBe(true);
+    expect(replay.message.attachments).toEqual([ATTACHMENT]);
+  });
+  it('rejects a retry with different attachments', async () => {
+    await sendDirectMessage({ authorId: A, recipientId: B, content: '', clientMsgId: 'att', attachments: [ATTACHMENT] });
+    await expect(sendDirectMessage({ authorId: A, recipientId: B, content: '', clientMsgId: 'att' }))
+      .rejects.toMatchObject({ status: 409, code: 'idempotency_conflict' });
+  });
+  it('deleting a message hides its attachments and deletes their files', async () => {
+    const originalBase = config.mediaPublicBaseUrl;
+    config.mediaPublicBaseUrl = 'http://storage.test/discordia-media';
+    onTestFinished(() => { config.mediaPublicBaseUrl = originalBase; });
+    const sent = await sendDirectMessage({
+      authorId: A, recipientId: B, content: '', clientMsgId: 'att', attachments: [ATTACHMENT],
+    });
+    const deleted = await deleteDirectMessage(sent.message.conversationId, sent.message.messageId, A);
+    expect(deleted.attachments).toEqual([]);
+    expect(media.deleteMediaObjects).toHaveBeenCalledWith([
+      'attachment/0f8fad5b-d9cb-469f-a165-70867728950e.png',
+    ]);
+    expect((await getDirectMessage(sent.message.conversationId, sent.message.messageId)).attachments).toEqual([]);
   });
   it('rejects conflicting content on a retry', async () => {
     await send();

@@ -3,6 +3,7 @@ import type { types } from 'cassandra-driver';
 import { config } from '../config/index.js';
 import { getCassandraClient } from '../infra/cassandra.js';
 import { loggerFor } from '../logging/logger.js';
+import { attachmentsFromColumn, type MessageAttachment } from './attachments.js';
 import { currentBucket, nextBucket, previousBucket } from './bucket.js';
 import {
   bucketForMessageId,
@@ -71,13 +72,14 @@ interface RawMessage {
   mentionsEveryone: boolean;
   replyToMessageId: string | null;
   hasPoll: boolean;
+  attachments: MessageAttachment[];
   edited: boolean;
   deleted: boolean;
 }
 
 const SELECT_MESSAGES_BASE = `
   SELECT message_id, author_id, content, mentions, mentioned_roles, mentions_everyone,
-    reply_to_message_id, has_poll, edited, deleted
+    reply_to_message_id, has_poll, attachments, edited, deleted
   FROM ${KEYSPACE}.messages_by_channel
   WHERE channel_id = ? AND bucket = ?
 `;
@@ -132,6 +134,7 @@ const fetchBucketPage = async (
     mentionsEveryone: row.get('mentions_everyone') === true,
     replyToMessageId: replyIdFromRow(row.get('reply_to_message_id')),
     hasPoll: row.get('has_poll') === true,
+    attachments: attachmentsFromColumn(row.get('attachments')),
     edited: row.get('edited') as boolean,
     deleted: row.get('deleted') as boolean,
   }));
@@ -183,6 +186,7 @@ const toWireMessage = (
       mentionsEveryone: false,
       replyTo: null,
       poll: null,
+      attachments: [],
       createdAt,
       reactionsCount: 0,
     };
@@ -197,6 +201,7 @@ const toWireMessage = (
     mentionsEveryone: raw.mentionsEveryone,
     replyTo: raw.replyToMessageId ? (replies.get(raw.replyToMessageId) ?? null) : null,
     ...(raw.hasPoll ? { poll: polls.get(messageId) ?? null } : {}),
+    attachments: raw.attachments,
     edited: raw.edited,
     deleted: false,
     createdAt,
@@ -322,6 +327,7 @@ export const getMessagesAround = async (
     mentionsEveryone: row.get('mentions_everyone') === true,
     replyToMessageId: replyIdFromRow(row.get('reply_to_message_id')),
     hasPoll: row.get('has_poll') === true,
+    attachments: attachmentsFromColumn(row.get('attachments')),
     edited: row.get('edited') as boolean,
     deleted: row.get('deleted') as boolean,
   };
