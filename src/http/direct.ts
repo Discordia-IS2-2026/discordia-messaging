@@ -4,6 +4,9 @@ import jwt from 'jsonwebtoken';
 
 import { config } from '../config/index.js';
 import {
+  AttachmentError, isValidMessageContent, parseAttachmentRefs, resolveAttachments,
+} from '../data/attachments.js';
+import {
   DirectError, changeDirectReaction, deleteDirectMessage, editDirectMessage,
   getDirectConversation, getDirectHistory, getDirectMessage, getDirectReactions,
   listDirectConversations, sendDirectMessage,
@@ -106,19 +109,27 @@ export const createDirectRouter = (): Router => {
 
   const send = async (req: Request, res: Response, conversation?: DirectConversation) => {
     const userId = res.locals.directUserId as string;
-    const body = req.body as { recipientId?: unknown; content?: unknown; clientMsgId?: unknown } | undefined;
+    const body = req.body as {
+      recipientId?: unknown; content?: unknown; clientMsgId?: unknown; attachments?: unknown;
+    } | undefined;
     const recipientId = conversation
       ? conversation.participantIds.find((id) => id !== userId)!
       : typeof body?.recipientId === 'string' ? body.recipientId.toLowerCase() : '';
     if (!UUID_RE.test(recipientId)) throw new DirectError(400, 'invalid_recipient', 'recipientId must be a uuid');
     if (recipientId === userId) throw new DirectError(400, 'invalid_recipient', 'choose another user');
-    if (!validContent(body?.content)) throw new DirectError(400, 'invalid_content', 'content must have 1 to 2000 characters');
+    // Shape first (no network); the text may be empty only with attachments.
+    const attachmentCount = parseAttachmentRefs(body?.attachments).length;
+    if (!isValidMessageContent(body?.content, attachmentCount)) {
+      throw new DirectError(400, 'invalid_content', 'content must have 1 to 2000 characters (or be empty with attachments)');
+    }
     if (typeof body?.clientMsgId !== 'string' || body.clientMsgId.length < 1 || body.clientMsgId.length > 200) {
       throw new DirectError(400, 'invalid_client_msg_id', 'clientMsgId must have 1 to 200 characters');
     }
     await recipientExists(recipientId, req.header('authorization')!);
+    // Real type and size from the storage (CA2/CA3), not what the client declared.
+    const attachments = attachmentCount > 0 ? await resolveAttachments(body.attachments) : [];
     const result = await sendDirectMessage({
-      authorId: userId, recipientId, content: body.content, clientMsgId: body.clientMsgId,
+      authorId: userId, recipientId, content: body.content, clientMsgId: body.clientMsgId, attachments,
     });
     res.status(result.wasReplayed ? 200 : 201).json(result.message);
   };
@@ -209,7 +220,7 @@ export const createDirectRouter = (): Router => {
     });
   }
   router.use((error: unknown, _req: Request, res: Response, next: NextFunction) => {
-    if (error instanceof DirectError) {
+    if (error instanceof DirectError || error instanceof AttachmentError) {
       fail(res, error.status, error.code, error.message);
     } else if (error instanceof InvalidCursorError) {
       fail(res, 400, 'invalid_cursor', error.message);

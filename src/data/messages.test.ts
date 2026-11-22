@@ -103,7 +103,7 @@ describe('sendMessage', () => {
       replyTo: replyRef,
     });
 
-    expect(insertParams().at(-1)).toBe(REPLIED);
+    expect(insertParams().at(-2)).toBe(REPLIED);
     expect(result.message.replyTo).toEqual(replyRef);
   });
 
@@ -116,7 +116,7 @@ describe('sendMessage', () => {
       mentions: [],
     });
 
-    expect(insertParams().at(-1)).toBe(types.unset);
+    expect(insertParams().at(-2)).toBe(types.unset);
     expect(result.message.replyTo).toBeNull();
   });
 
@@ -148,6 +148,75 @@ describe('sendMessage', () => {
 
     expect(result.wasReplayed).toBe(true);
     expect(result.message.replyTo).toEqual({ ...replyRef, messageId: REPLIED });
+  });
+
+  const ATTACHMENT = {
+    url: 'http://storage.test/discordia-media/attachment/0f8fad5b-d9cb-469f-a165-70867728950e.png',
+    name: 'foto.png',
+    contentType: 'image/png',
+    sizeBytes: 2048,
+  };
+
+  it('guarda los adjuntos como JSON y los devuelve', async () => {
+    const result = await sendMessage({
+      channelId: CHANNEL,
+      authorId: AUTHOR,
+      content: '',
+      clientMsgId: 'client-attach',
+      mentions: [],
+      attachments: [ATTACHMENT],
+    });
+
+    expect(state.executed.find((cql) => cql.includes('INSERT INTO') && cql.includes('messages_by_channel')))
+      .toContain('attachments');
+    expect(JSON.parse(insertParams().at(-1) as string)).toEqual([ATTACHMENT]);
+    expect(result.message.attachments).toEqual([ATTACHMENT]);
+  });
+
+  it('sin adjuntos no escribe la columna (unset) y devuelve []', async () => {
+    const result = await sendMessage({
+      channelId: CHANNEL, authorId: AUTHOR, content: 'hola', clientMsgId: 'client-noattach', mentions: [],
+    });
+
+    expect(insertParams().at(-1)).toBe(types.unset);
+    expect(result.message.attachments).toEqual([]);
+  });
+
+  it('el replay devuelve los adjuntos guardados', async () => {
+    state.idempotencyApplied = false;
+    state.storedContextRaw = JSON.stringify({
+      type: 'message.send', channelId: CHANNEL, bucket: 202609,
+      messageId: MESSAGE_ID.toString(), status: 'persisted',
+    });
+    state.byChannelRow = {
+      author_id: uuidRow(AUTHOR), content: '', mentions: null,
+      attachments: JSON.stringify([ATTACHMENT]), edited: false, deleted: false,
+    };
+
+    const result = await sendMessage({
+      channelId: CHANNEL, authorId: AUTHOR, content: '', clientMsgId: 'client-attach', mentions: [],
+    });
+
+    expect(result.wasReplayed).toBe(true);
+    expect(result.message.attachments).toEqual([ATTACHMENT]);
+  });
+
+  it('un mensaje borrado se entrega sin adjuntos', async () => {
+    state.idempotencyApplied = false;
+    state.storedContextRaw = JSON.stringify({
+      type: 'message.send', channelId: CHANNEL, bucket: 202609,
+      messageId: MESSAGE_ID.toString(), status: 'persisted',
+    });
+    state.byChannelRow = {
+      author_id: uuidRow(AUTHOR), content: '', mentions: null,
+      attachments: JSON.stringify([ATTACHMENT]), edited: false, deleted: true,
+    };
+
+    const result = await sendMessage({
+      channelId: CHANNEL, authorId: AUTHOR, content: '', clientMsgId: 'client-attach', mentions: [],
+    });
+
+    expect(result.message.attachments).toEqual([]);
   });
 
   it('persiste con LWT y devuelve el mensaje nuevo (wasReplayed=false)', async () => {
@@ -408,7 +477,7 @@ describe('deleteMessage', () => {
 
     const result = await deleteMessage({ messageId: MESSAGE_ID.toString(), authorId: AUTHOR });
 
-    expect(result).toEqual({ channelId: CHANNEL, content: 'a borrar', edited: false });
+    expect(result).toEqual({ channelId: CHANNEL, content: 'a borrar', edited: false, attachments: [] });
     expect(state.executed.some((cql) => cql.includes('deleted = true'))).toBe(true);
   });
 });

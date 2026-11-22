@@ -415,6 +415,7 @@ describe('POST /channels/:channelId/messages', () => {
       mentionedRoles: [],
       mentionsEveryone: false,
       replyTo: null,
+      attachments: [],
       edited: false,
       deleted: false,
       createdAt: createdMessage.createdAt,
@@ -1096,6 +1097,7 @@ describe('DELETE /channels/:channelId/messages/:messageId', () => {
       channelId: CHANNEL,
       content: 'hola',
       edited: false,
+      attachments: [],
     });
 
     const res = await request(app)
@@ -1124,6 +1126,7 @@ describe('DELETE /channels/:channelId/messages/:messageId', () => {
       channelId: CHANNEL,
       content: 'hola',
       edited: false,
+      attachments: [],
     });
 
     const res = await request(app)
@@ -1142,6 +1145,7 @@ describe('DELETE /channels/:channelId/messages/:messageId', () => {
       channelId: CHANNEL,
       content: 'hola',
       edited: false,
+      attachments: [],
     });
     mocks.publishEvent.mockRejectedValue(new Error('rabbit down'));
 
@@ -1612,7 +1616,7 @@ describe('escrituras que compiten con el borrado del canal', () => {
   });
 
   it('DELETE: el soft delete (también un UPDATE) se purga', async () => {
-    mocks.deleteMessage.mockResolvedValue({ channelId: CHANNEL, content: 'hola', edited: false });
+    mocks.deleteMessage.mockResolvedValue({ channelId: CHANNEL, content: 'hola', edited: false, attachments: [] });
     const res = await request(app)
       .delete(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`)
       .set('x-user-id', AUTHOR);
@@ -1770,7 +1774,7 @@ describe('aislamiento temporal (member timeout) con el adaptador real de Servers
     mocks.isChannelDeleted.mockResolvedValue(false);
     mocks.sendMessage.mockResolvedValue({ message: storedMessage, wasReplayed: false });
     mocks.editMessage.mockResolvedValue({ ...storedMessage, content: 'editado', edited: true });
-    mocks.deleteMessage.mockResolvedValue({ ...storedMessage, content: '', deleted: true });
+    mocks.deleteMessage.mockResolvedValue({ ...storedMessage, content: '', deleted: true, attachments: [] });
     mocks.addReaction.mockResolvedValue({ added: true });
     mocks.removeReaction.mockResolvedValue({ removed: true });
     mocks.publishEvent.mockResolvedValue(undefined);

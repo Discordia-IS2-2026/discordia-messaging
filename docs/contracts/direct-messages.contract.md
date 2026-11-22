@@ -45,6 +45,11 @@ Primer envío:
 ```
 
 En una conversación existente, el cuerpo es `{ "content": "Hola", "clientMsgId": "..." }`.
+
+Adjuntos: los dos envíos aceptan `attachments: [{ "url": "...", "name": "foto.png" }]`
+(hasta 10; JPG, PNG, WebP o PDF de hasta 10 MB), con las mismas reglas y errores que
+los mensajes de canal (ver [Adjuntos](mensajeria.contract.md#adjuntos)). Con al menos
+un adjunto, `content` puede ser `""`. Se validan después de comprobar al destinatario.
 El destinatario se obtiene de sus participantes; ningún campo adicional cambia
 los participantes. No se admite enviarse mensajes a uno mismo. Messaging consulta
 `GET /users?ids=<recipientId>` directamente a Users con el token del solicitante;
@@ -73,18 +78,19 @@ Respuesta de envío (201 nuevo; 200 reintento ya completado):
   "deleted": false,
   "createdAt": "2026-10-08T15:00:00.000Z",
   "reactionsCount": 0,
+  "attachments": [],
   "clientMsgId": "ID_UNICO_GENERADO_POR_EL_CLIENTE"
 }
 ```
 
 `clientMsgId` tiene de 1 a 200 caracteres y se deduplica por autor y conversación.
-Un reintento con contenido distinto devuelve 409 `idempotency_conflict`. La clave
+Un reintento con contenido o adjuntos distintos devuelve 409 `idempotency_conflict`. La clave
 no expira: un reintento tardío tampoco duplica el mensaje. Los reintentos reparan
 escrituras parciales sin sobrescribir mensajes ya editados o borrados.
 
 Edición: `{ "content": "Texto actualizado" }`; respuesta 200 con `edited: true`.
 Contenido de 1 a 2000 caracteres. El borrado responde 204; conserva posición e ID,
-pero toda consulta devuelve `content: ""` y `reactionsCount: 0`. No se puede editar
+pero toda consulta devuelve `content: ""`, `attachments: []` y `reactionsCount: 0`; los archivos de sus adjuntos se borran de media. No se puede editar
 ni agregar reacciones a un mensaje borrado. Las reacciones de un mensaje borrado
 se consultan como lista vacía.
 

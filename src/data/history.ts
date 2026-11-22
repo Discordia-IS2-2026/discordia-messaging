@@ -3,6 +3,7 @@ import type { types } from 'cassandra-driver';
 import { config } from '../config/index.js';
 import { getCassandraClient } from '../infra/cassandra.js';
 import { loggerFor } from '../logging/logger.js';
+import { attachmentsFromColumn, type MessageAttachment } from './attachments.js';
 import { currentBucket, nextBucket, previousBucket } from './bucket.js';
 import {
   bucketForMessageId,
@@ -69,13 +70,14 @@ interface RawMessage {
   mentionedRoles: string[];
   mentionsEveryone: boolean;
   replyToMessageId: string | null;
+  attachments: MessageAttachment[];
   edited: boolean;
   deleted: boolean;
 }
 
 const SELECT_MESSAGES_BASE = `
   SELECT message_id, author_id, content, mentions, mentioned_roles, mentions_everyone,
-    reply_to_message_id, edited, deleted
+    reply_to_message_id, attachments, edited, deleted
   FROM ${KEYSPACE}.messages_by_channel
   WHERE channel_id = ? AND bucket = ?
 `;
@@ -125,6 +127,7 @@ const fetchBucketPage = async (
     mentionedRoles: toUuidStringArray(row.get('mentioned_roles')),
     mentionsEveryone: row.get('mentions_everyone') === true,
     replyToMessageId: replyIdFromRow(row.get('reply_to_message_id')),
+    attachments: attachmentsFromColumn(row.get('attachments')),
     edited: row.get('edited') as boolean,
     deleted: row.get('deleted') as boolean,
   }));
@@ -174,6 +177,7 @@ const toWireMessage = (
       mentionedRoles: [],
       mentionsEveryone: false,
       replyTo: null,
+      attachments: [],
       createdAt,
       reactionsCount: 0,
     };
@@ -187,6 +191,7 @@ const toWireMessage = (
     mentionedRoles: raw.mentionedRoles,
     mentionsEveryone: raw.mentionsEveryone,
     replyTo: raw.replyToMessageId ? (replies.get(raw.replyToMessageId) ?? null) : null,
+    attachments: raw.attachments,
     edited: raw.edited,
     deleted: false,
     createdAt,
@@ -310,6 +315,7 @@ export const getMessagesAround = async (
     mentionedRoles: toUuidStringArray(row.get('mentioned_roles')),
     mentionsEveryone: row.get('mentions_everyone') === true,
     replyToMessageId: replyIdFromRow(row.get('reply_to_message_id')),
+    attachments: attachmentsFromColumn(row.get('attachments')),
     edited: row.get('edited') as boolean,
     deleted: row.get('deleted') as boolean,
   };

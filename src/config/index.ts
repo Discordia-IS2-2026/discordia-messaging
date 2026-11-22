@@ -25,6 +25,13 @@ export interface AppConfig {
   /** URL base de discordia-servers para check-membership. undefined si no está seteada. */
   serversServiceUrl: string | undefined;
   usersServiceUrl: string;
+  /** discordia-media: metadatos reales de los adjuntos y borrado de archivos. */
+  mediaServiceUrl: string;
+  /**
+   * Base pública de las URLs de media (STORAGE_PUBLIC_BASE_URL de media). Un
+   * adjunto tiene que estar bajo `<base>/attachment/`; sin base no se aceptan.
+   */
+  mediaPublicBaseUrl: string | undefined;
   skipMembershipCheck: boolean;
   /** Primer bucket (año*100+mes) que se purga al borrar un canal cuando el evento
    * channel.deleted no trae channelCreatedAt (eventos viejos). */
@@ -79,6 +86,8 @@ export const config: AppConfig = {
   },
   serversServiceUrl: process.env.SERVERS_SERVICE_URL,
   usersServiceUrl: process.env.USERS_SERVICE_URL ?? 'http://localhost:8000',
+  mediaServiceUrl: process.env.MEDIA_SERVICE_URL ?? 'http://localhost:8001',
+  mediaPublicBaseUrl: process.env.MEDIA_PUBLIC_BASE_URL?.replace(/\/+$/, '') || undefined,
   skipMembershipCheck: boolFromEnv('SKIP_MEMBERSHIP_CHECK', false),
   // 202601: antes de que existiera el servicio, así que ningún mensaje queda afuera.
   purgeFloorBucket: intFromEnv('MESSAGING_PURGE_FLOOR_BUCKET', 202601),
