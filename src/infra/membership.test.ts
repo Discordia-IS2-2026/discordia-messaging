@@ -185,7 +185,7 @@ describe('checkChannelMembership', () => {
   it('con SKIP_MEMBERSHIP_CHECK=true deja pasar sin serverId y sin llamar a la red', async () => {
     config.skipMembershipCheck = true;
     await expect(checkChannelMembership('user-a', 'ch-1')).resolves.toStrictEqual({
-      allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'], blockedWords: [],
+      allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES', 'PIN_MESSAGES'], blockedWords: [],
     });
     expect(fetchMock).not.toHaveBeenCalled();
     config.skipMembershipCheck = false;

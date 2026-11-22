@@ -78,6 +78,18 @@ CREATE TABLE IF NOT EXISTS poll_votes_by_message (
     PRIMARY KEY ((message_id), user_id, answer_id)
 );
 
+-- Mensajes fijados de un canal (como en Discord). Una partición por canal, con
+-- a lo sumo 50 filas (MAX_PINS_PER_CHANNEL en src/data/pins.ts): el historial la
+-- lee entera para marcar `pinned` y la lista se ordena por pinned_at en memoria.
+-- Desfijar o borrar el mensaje borra la fila; channel.deleted borra la partición.
+CREATE TABLE IF NOT EXISTS pins_by_channel (
+    channel_id   uuid,
+    message_id   timeuuid,
+    pinned_by    uuid,
+    pinned_at    timestamp,
+    PRIMARY KEY ((channel_id), message_id)
+) WITH CLUSTERING ORDER BY (message_id DESC);
+
 -- Idempotencia explícita para envíos (client_msg_id) y para eventos de RabbitMQ.
 -- Un solo store con TTL evita acumular filas de reintentos ya resueltos.
 CREATE TABLE IF NOT EXISTS idempotency_store (

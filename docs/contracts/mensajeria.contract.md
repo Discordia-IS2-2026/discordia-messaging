@@ -33,6 +33,7 @@
   "replyTo": null,              // cita del mensaje al que responde (ver Responder mensajes)
   "poll": { ... },              // solo si el mensaje es una encuesta (ver Encuestas)
   "attachments": [],            // archivos adjuntos (ver Adjuntos)
+  "pinned": false,              // fijado en el canal (ver Mensajes fijados); solo en el historial
   "clientMsgId": "uuid"         // se devuelve para dedupe del reintento
 }
 ```
@@ -118,6 +119,40 @@ Un mensaje de canal puede ser una encuesta (como en Discord). Solo canales: los 
 - Votar, quitar el voto y terminar responden `200` `{ channelId, messageId, poll }` y publican `poll.updated`. Requieren ser miembro del canal; votar y terminar no se permiten aislado (`403` `member_timed_out`), quitar el voto sí.
 - `409` `poll_ended` si la encuesta ya terminó; `400` `invalid_answers` si `answerIds` no son respuestas de la encuesta; `404` si el mensaje no es una encuesta, está borrado o es de otro canal.
 - Se guarda en `polls_by_message` y `poll_votes_by_message`; `messages_by_channel.has_poll` marca los mensajes que la tienen (migración 0005).
+## Mensajes fijados
+
+Como en Discord, un canal (o hilo) puede tener hasta **50** mensajes fijados.
+Se guardan en `pins_by_channel` (una partición por canal).
+
+```jsonc
+// PinnedMessage
+{
+  "messageId": "uuid-v1",
+  "pinnedBy": "uuid",            // quién lo fijó
+  "pinnedAt": "ISO-8601",
+  "message": { ... }             // Message completo (nunca borrado)
+}
+```
+
+- **Listar:** `GET /channels/{channelId}/pins` → `200 { channelId, items: PinnedMessage[] }`,
+  del fijado más reciente al más viejo. Basta con ser miembro del canal. Los fijados
+  cuyo mensaje ya no existe o está borrado no se devuelven.
+- **Fijar:** `PUT /channels/{channelId}/pins/{messageId}` → `201 { channelId, messageId, pinnedBy, pinnedAt, message }`
+  y publica `message.pinned`. Si ya estaba fijado responde `200` con el fijado original
+  (quién y cuándo) y no publica nada. Se puede fijar el mensaje de cualquier autor.
+- **Desfijar:** `DELETE /channels/{channelId}/pins/{messageId}` → `204` (también si no
+  estaba fijado); si estaba, publica `message.unpinned`.
+- Fijar y desfijar exigen `PIN_MESSAGES` en los permisos efectivos que devuelve
+  `check-membership` (owner/`ADMINISTRATOR` siempre; el resto por default, rol u
+  override del canal): sin él `403` `missing_permission`; aislado, `403`
+  `member_timed_out` con `until`.
+- `404` `not_found` si el mensaje no es de ese canal o está borrado; `409`
+  `pin_limit_reached` si el canal ya tiene 50; `400` `invalid_message_id` si el id no
+  es un timeuuid.
+- Borrar un mensaje fijado lo desfija y publica `message.unpinned` (con `userId` =
+  quien lo borró). `channel.deleted` borra todos los fijados del canal.
+- El historial marca `pinned: true` en los mensajes fijados (ver Entidad Message).
+
 ## Adjuntos
 
 Un mensaje (de canal o directo) puede llevar hasta **10** archivos. El archivo lo guarda `discordia-media`; messaging guarda solo la referencia.
@@ -417,6 +452,8 @@ Exchange `discordia.messaging` (topic), mensajes en JSON con `eventId` para idem
 **`serverId` (opcional) en `message.created`, `message.updated` y `message.deleted`:** servidor dueño del canal. Sale del chequeo de membresía que el handler ya hace contra `discordia-servers` (`check-membership`, ver abajo); no se hace ninguna llamada extra para obtenerlo. El campo **no está presente** (no viene `null`) cuando servers no lo devuelve o no es un UUID válido (un servers sin actualizar), o con `SKIP_MEMBERSHIP_CHECK=true`. Los consumidores tienen que tolerar su ausencia.
 
 - `reaction.added` / `reaction.removed` — `{ eventId, type, channelId, messageId, emoji, userId }`.
+- `message.pinned` — se fijó un mensaje: `{ eventId, type, channelId, messageId, userId, pinnedAt, message, serverId? }` (`userId` es quien lo fijó; `message` es el Message completo).
+- `message.unpinned` — se desfijó (a mano o porque se borró el mensaje): `{ eventId, type, channelId, messageId, userId, serverId? }`.
 - `poll.updated` — votos o fin de una encuesta: `{ eventId, type, channelId, messageId, userId, poll, serverId? }`, con la encuesta completa ya actualizada (`userId` es quien votó o la terminó). `message.created` de una encuesta lleva `poll`; el resto de los mensajes, `poll: null`.
 
 ### Consumidos (entrada)

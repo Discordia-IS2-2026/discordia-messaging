@@ -39,6 +39,11 @@ export interface Message {
   attachments?: MessageAttachment[];
   edited: boolean;
   deleted: boolean;
+  /**
+   * Fijado en el canal (src/data/pins.ts). Lo completa el historial; ausente
+   * equivale a `false` (mensajes recién enviados, borrados y DMs).
+   */
+  pinned?: boolean;
   createdAt: string;
   reactionsCount: number;
   /**

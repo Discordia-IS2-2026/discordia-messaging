@@ -31,6 +31,8 @@ const ROUTING_KEYS = [
   'reaction.added',
   'reaction.removed',
   'poll.updated',
+  'message.pinned',
+  'message.unpinned',
   'dm.created',
   'dm.updated',
   'dm.deleted',

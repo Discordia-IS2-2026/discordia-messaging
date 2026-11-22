@@ -106,7 +106,11 @@ export const checkChannelMembership = async (
   channelId: string,
 ): Promise<MembershipCheckResult> => {
   if (config.skipMembershipCheck) {
-    return { allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'], blockedWords: [] };
+    return {
+      allowed: true,
+      permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES', 'PIN_MESSAGES'],
+      blockedWords: [],
+    };
   }
   if (!config.serversServiceUrl) {
     logger.error(

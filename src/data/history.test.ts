@@ -8,6 +8,7 @@ const state = vi.hoisted(() => ({
   replies: new Map<string, unknown>(),
   replyLookups: [] as string[][],
   pollLookups: [] as string[][],
+  pinned: [] as string[],
 }));
 
 vi.mock('./polls.js', () => ({
@@ -15,6 +16,10 @@ vi.mock('./polls.js', () => ({
     state.pollLookups.push([...ids]);
     return new Map(ids.map((id) => [id, { question: `encuesta ${id}` }]));
   }),
+}));
+
+vi.mock('./pins.js', () => ({
+  getPinnedMessageIds: vi.fn(async () => new Set(state.pinned)),
 }));
 
 vi.mock('./replies.js', () => ({
@@ -40,7 +45,13 @@ vi.mock('../infra/cassandra.js', () => ({
 }));
 
 import { currentBucket } from './bucket.js';
-import { InvalidCursorError, decodeMessageCursor, getMessages, getMessagesAround } from './history.js';
+import {
+  InvalidCursorError,
+  decodeMessageCursor,
+  getChannelMessagesByIds,
+  getMessages,
+  getMessagesAround,
+} from './history.js';
 
 const CHANNEL = '11111111-2222-3333-4444-555555555555';
 const AUTHOR = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
@@ -92,6 +103,23 @@ describe('getMessages', () => {
     state.messageRows = [];
     state.countRows = [];
     state.executed = [];
+    state.pinned = [];
+  });
+
+  it('marca pinned en los mensajes fijados del canal', async () => {
+    const fijado = uuidOf(10);
+    const suelto = uuidOf(20);
+    state.messageRows = [
+      [messageRow({ message_id: suelto }), messageRow({ message_id: fijado })],
+    ];
+    state.pinned = [fijado.toString()];
+
+    const page = await getMessages({ channelId: CHANNEL });
+
+    expect(page.items.map((m) => [m.messageId, m.pinned])).toEqual([
+      [fijado.toString(), true],
+      [suelto.toString(), false],
+    ]);
   });
 
   const firstQuery = () => state.executed[0];
@@ -379,5 +407,47 @@ describe('getMessages con encuestas', () => {
       null,
       { question: `encuesta ${withPoll.toString()}` },
     ]);
+  });
+});
+
+describe('getChannelMessagesByIds', () => {
+  beforeEach(() => {
+    state.messageRows = [];
+    state.countRows = [];
+    state.executed = [];
+  });
+
+  it('lee cada mensaje por su partición, en el orden pedido, y omite los que no existen', async () => {
+    const a = uuidOf(10);
+    const b = uuidOf(20);
+    const missing = uuidOf(30);
+    state.messageRows = [
+      [messageRow({ message_id: b, content: 'b' })],
+      [],
+      [messageRow({ message_id: a, content: 'a', deleted: true })],
+    ];
+
+    const items = await getChannelMessagesByIds(CHANNEL, [
+      b.toString(),
+      missing.toString(),
+      a.toString(),
+    ]);
+
+    expect(items.map((m) => [m.messageId, m.content, m.deleted])).toEqual([
+      [b.toString(), 'b', false],
+      [a.toString(), '', true],
+    ]);
+    expect(items[0]!.pinned).toBe(true);
+    const reads = state.executed.filter(({ cql }) => cql.includes('messages_by_channel'));
+    expect(reads.map(({ params }) => params)).toEqual([
+      [CHANNEL, 202609, b.toString()],
+      [CHANNEL, 202609, missing.toString()],
+      [CHANNEL, 202609, a.toString()],
+    ]);
+  });
+
+  it('sin ids no consulta nada', async () => {
+    expect(await getChannelMessagesByIds(CHANNEL, [])).toEqual([]);
+    expect(state.executed).toEqual([]);
   });
 });

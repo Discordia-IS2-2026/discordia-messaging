@@ -13,7 +13,13 @@ import { isChannelDeleted } from '../data/channels.js';
 import { recordActivityMessage } from '../data/activity.js';
 import { purgeMessage } from '../data/purge.js';
 import { addReaction, getReactions, removeReaction } from '../data/reactions.js';
-import { InvalidCursorError, getMessages, getMessagesAround, type HistoryDirection } from '../data/history.js';
+import {
+  InvalidCursorError,
+  getChannelMessagesByIds,
+  getMessages,
+  getMessagesAround,
+  type HistoryDirection,
+} from '../data/history.js';
 import {
   extractMentionedRoleIds,
   extractMentionedUserIds,
@@ -42,6 +48,13 @@ import {
   type Poll,
   type PollInput,
 } from '../data/polls.js';
+import {
+  listPins,
+  PinLimitError,
+  pinMessage,
+  PinTargetNotFoundError,
+  unpinMessage,
+} from '../data/pins.js';
 import { findBlockedWords } from '../data/word-filter.js';
 import { InvalidReplyTargetError, resolveReplyTarget, type ReplyReference } from '../data/replies.js';
 import {
@@ -55,6 +68,8 @@ import { publishEvent } from '../infra/rabbitmq.js';
 import type {
   MessageCreatedEventPayload,
   MessageDeletedEventPayload,
+  MessagePinnedEventPayload,
+  MessageUnpinnedEventPayload,
   MessageUpdatedEventPayload,
   PollUpdatedEventPayload,
   ReactionEventPayload,
@@ -600,6 +615,21 @@ export const createApp = (): Express => {
           );
         }
 
+        // Un mensaje borrado deja de estar fijado (best effort, nunca falla el 204).
+        try {
+          if (await unpinMessage(channelId, messageId.toLowerCase())) {
+            const payload: MessageUnpinnedEventPayload = {
+              channelId,
+              messageId: messageId.toLowerCase(),
+              userId: authorId,
+              ...serverIdField(membership.serverId),
+            };
+            await publishEvent('message.unpinned', payload);
+          }
+        } catch (unpinError) {
+          logger.error({ err: unpinError, channelId, messageId }, 'failed to unpin deleted message');
+        }
+
         res.status(204).send();
       } catch (error) {
         if (error instanceof ForbiddenMessageActionError) {
@@ -802,6 +832,157 @@ export const createApp = (): Express => {
     '/channels/:channelId/messages/:messageId/poll/end',
     pollAction('end', (target) => endPoll(target)),
   );
+
+  /**
+   * Mensajes fijados del canal (como en Discord), del fijado más reciente al más
+   * viejo. Basta con ser miembro: cualquiera que lee el canal ve sus fijados.
+   */
+  app.get('/channels/:channelId/pins', async (req: Request<ChannelParams>, res: Response) => {
+    const { channelId } = req.params;
+    const userId = extractAuthorId(req);
+    if (!userId) {
+      sendError(res, 400, 'missing_author', `missing ${AUTHOR_ID_HEADER} header`);
+      return;
+    }
+    if (!UUID_RE.test(channelId)) {
+      sendError(res, 400, 'invalid_channel_id', 'channelId must be a uuid');
+      return;
+    }
+
+    try {
+      if (await isChannelDeleted(channelId)) {
+        sendError(res, 404, 'channel_deleted', 'channel has been deleted');
+        return;
+      }
+      if (!(await checkChannelMembership(userId, channelId)).allowed) {
+        sendError(res, 403, 'forbidden', `user ${userId} is not a member of channel ${channelId}`);
+        return;
+      }
+
+      const pins = await listPins(channelId);
+      const messages = new Map(
+        (await getChannelMessagesByIds(channelId, pins.map((pin) => pin.messageId))).map(
+          (message) => [message.messageId.toLowerCase(), message],
+        ),
+      );
+      // Un fijado cuyo mensaje ya no está (o se borró) no se muestra.
+      const items = pins.flatMap((pin) => {
+        const message = messages.get(pin.messageId.toLowerCase());
+        return message && !message.deleted ? [{ ...pin, message }] : [];
+      });
+      res.status(200).json({ channelId, items });
+    } catch (error) {
+      logger.error({ err: error, channelId }, 'listPins failed');
+      sendError(res, 500, 'internal_error', 'unexpected error fetching pinned messages');
+    }
+  });
+
+  /**
+   * Fijar (PUT) o desfijar (DELETE) un mensaje del canal. Requiere PIN_MESSAGES
+   * (lo calcula servers: owner/ADMINISTRATOR siempre, el resto por default, rol u
+   * override del canal). Un miembro aislado no lo tiene: 403 member_timed_out.
+   */
+  const pinAction =
+    (action: 'pin' | 'unpin') =>
+    async (req: Request<MessageParams>, res: Response): Promise<void> => {
+      const { channelId } = req.params;
+      const userId = extractAuthorId(req);
+      if (!userId) {
+        sendError(res, 400, 'missing_author', `missing ${AUTHOR_ID_HEADER} header`);
+        return;
+      }
+      if (!UUID_RE.test(channelId)) {
+        sendError(res, 400, 'invalid_channel_id', 'channelId must be a uuid');
+        return;
+      }
+      if (!TIMEUUID_RE.test(req.params.messageId)) {
+        sendError(res, 400, 'invalid_message_id', 'messageId must be a message id');
+        return;
+      }
+      const messageId = req.params.messageId.toLowerCase();
+
+      try {
+        if (await isChannelDeleted(channelId)) {
+          sendError(res, 404, 'channel_deleted', 'channel has been deleted');
+          return;
+        }
+        const membership = await checkChannelMembership(userId, channelId);
+        if (!membership.allowed) {
+          sendError(res, 403, 'forbidden', `user ${userId} is not a member of channel ${channelId}`);
+          return;
+        }
+        if (!membership.permissions.includes('PIN_MESSAGES')) {
+          if (membership.timedOutUntil) {
+            sendMemberTimedOut(res, membership.timedOutUntil);
+            return;
+          }
+          sendError(res, 403, 'missing_permission', 'PIN_MESSAGES is required to pin messages');
+          return;
+        }
+
+        if (action === 'unpin') {
+          const removed = await unpinMessage(channelId, messageId);
+          if (removed) {
+            try {
+              const payload: MessageUnpinnedEventPayload = {
+                channelId,
+                messageId,
+                userId,
+                ...serverIdField(membership.serverId),
+              };
+              await publishEvent('message.unpinned', payload);
+            } catch (publishError) {
+              logger.error({ err: publishError, channelId, messageId }, 'failed to publish message.unpinned');
+            }
+          }
+          res.status(204).send();
+          return;
+        }
+
+        const { pin, created } = await pinMessage({ channelId, messageId, userId });
+        if (await isChannelDeleted(channelId)) {
+          // El canal se borró mientras tanto: la purga ya pasó o va a borrar la partición.
+          await unpinMessage(channelId, messageId);
+          sendError(res, 404, 'channel_deleted', 'channel has been deleted');
+          return;
+        }
+        const [message] = await getChannelMessagesByIds(channelId, [messageId]);
+        if (!message) {
+          sendError(res, 404, 'not_found', 'message not found or deleted');
+          return;
+        }
+        if (created) {
+          try {
+            const payload: MessagePinnedEventPayload = {
+              channelId,
+              messageId,
+              userId,
+              pinnedAt: pin.pinnedAt,
+              message,
+              ...serverIdField(membership.serverId),
+            };
+            await publishEvent('message.pinned', payload);
+          } catch (publishError) {
+            logger.error({ err: publishError, channelId, messageId }, 'failed to publish message.pinned');
+          }
+        }
+        res.status(created ? 201 : 200).json({ channelId, ...pin, message });
+      } catch (error) {
+        if (error instanceof PinTargetNotFoundError) {
+          sendError(res, 404, 'not_found', 'message not found or deleted');
+          return;
+        }
+        if (error instanceof PinLimitError) {
+          sendError(res, 409, 'pin_limit_reached', error.message);
+          return;
+        }
+        logger.error({ err: error, channelId, messageId, action }, 'pin action failed');
+        sendError(res, 500, 'internal_error', 'unexpected error updating pinned messages');
+      }
+    };
+
+  app.put('/channels/:channelId/pins/:messageId', pinAction('pin'));
+  app.delete('/channels/:channelId/pins/:messageId', pinAction('unpin'));
 
   app.put(
     '/channels/:channelId/messages/:messageId/reactions/:emoji',
