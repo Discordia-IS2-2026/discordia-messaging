@@ -7,6 +7,14 @@ const state = vi.hoisted(() => ({
   executed: [] as Array<{ cql: string; params: unknown[] }>,
   replies: new Map<string, unknown>(),
   replyLookups: [] as string[][],
+  pollLookups: [] as string[][],
+}));
+
+vi.mock('./polls.js', () => ({
+  getPolls: vi.fn(async (ids: string[]) => {
+    state.pollLookups.push([...ids]);
+    return new Map(ids.map((id) => [id, { question: `encuesta ${id}` }]));
+  }),
 }));
 
 vi.mock('./replies.js', () => ({
@@ -342,5 +350,34 @@ describe('getMessages con respuestas', () => {
     const page = await getMessagesAround(CHANNEL, target.toString());
 
     expect(page?.items.find((item) => item.messageId === target.toString())?.replyTo).toEqual(reply);
+  });
+});
+
+describe('getMessages con encuestas', () => {
+  beforeEach(() => {
+    state.messageRows = [];
+    state.countRows = [];
+    state.executed = [];
+    state.replies = new Map();
+    state.pollLookups = [];
+  });
+
+  it('adjunta la encuesta solo a los mensajes con has_poll que no están borrados', async () => {
+    const withPoll = uuidOf(4);
+    state.messageRows.push([
+      messageRow({ message_id: withPoll, has_poll: true }),
+      messageRow({ message_id: uuidOf(3), has_poll: true, deleted: true }),
+      messageRow({ message_id: uuidOf(2) }),
+    ]);
+
+    const page = await getMessages({ channelId: CHANNEL, cursor: uuidOf(9).toString() });
+
+    expect(state.executed[0]!.cql).toContain('has_poll');
+    expect(state.pollLookups).toEqual([[withPoll.toString()]]);
+    expect(page.items.map((item) => item.poll)).toEqual([
+      undefined,
+      null,
+      { question: `encuesta ${withPoll.toString()}` },
+    ]);
   });
 });

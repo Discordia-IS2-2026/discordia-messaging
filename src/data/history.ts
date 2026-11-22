@@ -11,6 +11,7 @@ import {
   toUuidStringArray,
   type Message,
 } from './messages.js';
+import { getPolls, type Poll } from './polls.js';
 import { getReplyReferences, type ReplyReference } from './replies.js';
 
 const logger = loggerFor('history');
@@ -70,6 +71,7 @@ interface RawMessage {
   mentionedRoles: string[];
   mentionsEveryone: boolean;
   replyToMessageId: string | null;
+  hasPoll: boolean;
   attachments: MessageAttachment[];
   edited: boolean;
   deleted: boolean;
@@ -77,7 +79,7 @@ interface RawMessage {
 
 const SELECT_MESSAGES_BASE = `
   SELECT message_id, author_id, content, mentions, mentioned_roles, mentions_everyone,
-    reply_to_message_id, attachments, edited, deleted
+    reply_to_message_id, has_poll, attachments, edited, deleted
   FROM ${KEYSPACE}.messages_by_channel
   WHERE channel_id = ? AND bucket = ?
 `;
@@ -99,6 +101,10 @@ const replyReferencesFor = (rows: RawMessage[]): Promise<Map<string, ReplyRefere
       .filter((row) => !row.deleted && row.replyToMessageId !== null)
       .map((row) => row.replyToMessageId!),
   );
+
+/** Encuestas de los mensajes de la página que las tienen (las borradas no se muestran). */
+const pollsFor = (rows: RawMessage[]): Promise<Map<string, Poll>> =>
+  getPolls(rows.filter((row) => !row.deleted && row.hasPoll).map((row) => row.messageId.toString()));
 
 const fetchBucketPage = async (
   channelId: string,
@@ -127,6 +133,7 @@ const fetchBucketPage = async (
     mentionedRoles: toUuidStringArray(row.get('mentioned_roles')),
     mentionsEveryone: row.get('mentions_everyone') === true,
     replyToMessageId: replyIdFromRow(row.get('reply_to_message_id')),
+    hasPoll: row.get('has_poll') === true,
     attachments: attachmentsFromColumn(row.get('attachments')),
     edited: row.get('edited') as boolean,
     deleted: row.get('deleted') as boolean,
@@ -162,6 +169,7 @@ const toWireMessage = (
   channelId: string,
   reactionsCount: number,
   replies: ReadonlyMap<string, ReplyReference>,
+  polls: ReadonlyMap<string, Poll> = new Map(),
 ): Message => {
   const messageId = raw.messageId.toString();
   const createdAt = createdAtForMessageId(messageId);
@@ -177,6 +185,7 @@ const toWireMessage = (
       mentionedRoles: [],
       mentionsEveryone: false,
       replyTo: null,
+      poll: null,
       attachments: [],
       createdAt,
       reactionsCount: 0,
@@ -191,6 +200,7 @@ const toWireMessage = (
     mentionedRoles: raw.mentionedRoles,
     mentionsEveryone: raw.mentionsEveryone,
     replyTo: raw.replyToMessageId ? (replies.get(raw.replyToMessageId) ?? null) : null,
+    ...(raw.hasPoll ? { poll: polls.get(messageId) ?? null } : {}),
     attachments: raw.attachments,
     edited: raw.edited,
     deleted: false,
@@ -262,15 +272,16 @@ export const getMessages = async ({
     return { items: [], nextCursor: null, prevCursor: null };
   }
 
-  const [counts, replies] = await Promise.all([
+  const [counts, replies, polls] = await Promise.all([
     reactionCountsByIds(raw.map((r) => r.messageId.toString())),
     replyReferencesFor(raw),
+    pollsFor(raw),
   ]);
 
   // El clustering es DESC; se revierte para entregar la página cronológica ascendente (CA3).
   raw.reverse();
   const items = raw.map((r) =>
-    toWireMessage(r, channelId, counts.get(r.messageId.toString()) ?? 0, replies),
+    toWireMessage(r, channelId, counts.get(r.messageId.toString()) ?? 0, replies, polls),
   );
 
   if (direction === 'after') {
@@ -315,16 +326,18 @@ export const getMessagesAround = async (
     mentionedRoles: toUuidStringArray(row.get('mentioned_roles')),
     mentionsEveryone: row.get('mentions_everyone') === true,
     replyToMessageId: replyIdFromRow(row.get('reply_to_message_id')),
+    hasPoll: row.get('has_poll') === true,
     attachments: attachmentsFromColumn(row.get('attachments')),
     edited: row.get('edited') as boolean,
     deleted: row.get('deleted') as boolean,
   };
-  const [counts, replies] = await Promise.all([
+  const [counts, replies, polls] = await Promise.all([
     reactionCountsByIds([messageId]),
     replyReferencesFor([raw]),
+    pollsFor([raw]),
   ]);
   return {
-    items: [...before.items, toWireMessage(raw, channelId, counts.get(messageId) ?? 0, replies), ...after.items],
+    items: [...before.items, toWireMessage(raw, channelId, counts.get(messageId) ?? 0, replies, polls), ...after.items],
     nextCursor: before.nextCursor,
     prevCursor: null,
   };

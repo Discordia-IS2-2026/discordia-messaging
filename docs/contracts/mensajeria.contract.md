@@ -31,12 +31,14 @@
   "mentionedRoles": ["uuid"],   // ids de roles mencionados (<@&roleId>), validados server-side
   "mentionsEveryone": false,    // @everyone validado server-side (CA3)
   "replyTo": null,              // cita del mensaje al que responde (ver Responder mensajes)
+  "poll": { ... },              // solo si el mensaje es una encuesta (ver Encuestas)
   "attachments": [],            // archivos adjuntos (ver Adjuntos)
   "clientMsgId": "uuid"         // se devuelve para dedupe del reintento
 }
 ```
 
 Reglas:
+- Un mensaje con `deleted=true` se entrega delgado: `authorId`, `edited`, `deleted=true`, `content=''`, `mentions=[]`, `mentionedRoles=[]`, `mentionsEveryone=false`, `replyTo=null`, `poll=null`, `reactionsCount=0` y su `createdAt`. Es soft delete: preserva orden y paginación.
 - Un mensaje con `deleted=true` se entrega delgado: `authorId`, `edited`, `deleted=true`, `content=''`, `mentions=[]`, `mentionedRoles=[]`, `mentionsEveryone=false`, `replyTo=null`, `attachments=[]`, `reactionsCount=0` y su `createdAt`. Es soft delete: preserva orden y paginación.
 - No se retornan campos internos (nunca `bucket` en la respuesta del body a los clientes, solo dentro del cursor).
 - `content` válido: 0 a 2000 caracteres. Vacío solo si el mensaje tiene al menos un adjunto, o si viene marcado `deleted`.
@@ -84,6 +86,38 @@ Un mensaje de canal puede responder a otro **del mismo canal** (como "Responder"
 - En `message.created` viaja la cita resuelta al enviar. Si después el original cambia, el cliente puede preferir su copia local del original si la tiene cargada.
 - **Mención al autor (`mentionReplied`, default `true`):** el autor del original se suma a `mentions` y pasa por la misma validación que una mención escrita ([Menciones](#menciones)): tiene que seguir siendo miembro. Responderse a uno mismo no se auto-menciona. Con `mentionReplied: false` la respuesta no notifica al autor del original.
 
+## Encuestas
+
+Un mensaje de canal puede ser una encuesta (como en Discord). Solo canales: los mensajes directos no tienen encuestas.
+
+```jsonc
+// Message.poll: ausente si el mensaje no es una encuesta; null si se borró
+{
+  "question": "¿Qué comemos?",
+  "answers": [
+    { "answerId": 1, "text": "Pizza", "emoji": "🍕", "voterIds": ["uuid"] },
+    { "answerId": 2, "text": "Empanadas", "emoji": null, "voterIds": [] }
+  ],
+  "allowMultiselect": false,
+  "expiresAt": "2026-11-23T12:00:00.000Z",
+  "endedAt": null   // cuándo terminó: la terminó el autor, o venció (= expiresAt); null si sigue abierta
+}
+```
+
+- **Crear:** `POST /channels/{channelId}/messages` con `poll` en vez de `content`:
+  `{ "clientMsgId", "poll": { "question", "answers": [{ "text", "emoji"? }], "allowMultiselect"?, "durationHours"? } }`.
+  - `question` 1 a 300 caracteres; de 2 a 10 `answers` de 1 a 55 caracteres, con `emoji` opcional.
+  - `allowMultiselect` default `false`. `durationHours` es 1, 4, 8, 24 (default), 72, 168 o 336.
+  - Mismos permisos que un mensaje (`SEND_MESSAGES`, aislamiento) y filtro de palabras sobre la pregunta y las respuestas.
+  - `content` del mensaje es la pregunta: así la ven la búsqueda, las notificaciones y los clientes viejos. Una encuesta no menciona a nadie y no puede ser una respuesta.
+  - `400` `invalid_poll` si no cumple lo anterior.
+- **No se edita:** `PATCH` de una encuesta responde `400` `poll_not_editable`. Se puede borrar como cualquier mensaje.
+- **Votar:** `PUT /channels/{channelId}/messages/{messageId}/poll/votes` con `{ "answerIds": [1] }` reemplaza el voto del usuario (repetir el mismo voto no cambia nada). Con `allowMultiselect: false` va una sola respuesta.
+- **Quitar el voto:** `DELETE /channels/{channelId}/messages/{messageId}/poll/votes`.
+- **Terminar:** `POST /channels/{channelId}/messages/{messageId}/poll/end`, solo el autor (`403` si no). Desde ahí `endedAt` es ese momento.
+- Votar, quitar el voto y terminar responden `200` `{ channelId, messageId, poll }` y publican `poll.updated`. Requieren ser miembro del canal; votar y terminar no se permiten aislado (`403` `member_timed_out`), quitar el voto sí.
+- `409` `poll_ended` si la encuesta ya terminó; `400` `invalid_answers` si `answerIds` no son respuestas de la encuesta; `404` si el mensaje no es una encuesta, está borrado o es de otro canal.
+- Se guarda en `polls_by_message` y `poll_votes_by_message`; `messages_by_channel.has_poll` marca los mensajes que la tienen (migración 0005).
 ## Adjuntos
 
 Un mensaje (de canal o directo) puede llevar hasta **10** archivos. El archivo lo guarda `discordia-media`; messaging guarda solo la referencia.
@@ -383,6 +417,7 @@ Exchange `discordia.messaging` (topic), mensajes en JSON con `eventId` para idem
 **`serverId` (opcional) en `message.created`, `message.updated` y `message.deleted`:** servidor dueño del canal. Sale del chequeo de membresía que el handler ya hace contra `discordia-servers` (`check-membership`, ver abajo); no se hace ninguna llamada extra para obtenerlo. El campo **no está presente** (no viene `null`) cuando servers no lo devuelve o no es un UUID válido (un servers sin actualizar), o con `SKIP_MEMBERSHIP_CHECK=true`. Los consumidores tienen que tolerar su ausencia.
 
 - `reaction.added` / `reaction.removed` — `{ eventId, type, channelId, messageId, emoji, userId }`.
+- `poll.updated` — votos o fin de una encuesta: `{ eventId, type, channelId, messageId, userId, poll, serverId? }`, con la encuesta completa ya actualizada (`userId` es quien votó o la terminó). `message.created` de una encuesta lleva `poll`; el resto de los mensajes, `poll: null`.
 
 ### Consumidos (entrada)
 
