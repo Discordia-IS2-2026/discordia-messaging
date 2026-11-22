@@ -103,6 +103,23 @@ describe('attachments', () => {
       expect(mocks.getMediaObject).toHaveBeenCalledWith(KEY);
     });
 
+    it.each(['video/mp4', 'video/webm', 'video/quicktime'])('acepta videos %s de hasta 10 MB', async (contentType) => {
+      mocks.getMediaObject.mockResolvedValue({ objectKey: KEY, sizeBytes: ATTACHMENT_MAX_BYTES, contentType });
+
+      await expect(resolveAttachments([{ url: URL_OK, name: 'clip' }])).resolves.toEqual([
+        { url: URL_OK, name: 'clip', contentType, sizeBytes: ATTACHMENT_MAX_BYTES },
+      ]);
+    });
+
+    it('un video de más de 10 MB también es CA3', async () => {
+      mocks.getMediaObject.mockResolvedValue({
+        objectKey: KEY, sizeBytes: ATTACHMENT_MAX_BYTES + 1, contentType: 'video/mp4',
+      });
+
+      const error = await rejection(resolveAttachments([{ url: URL_OK, name: 'largo.mp4' }]));
+      expect(error.code).toBe('attachment_too_large');
+    });
+
     it('CA2: un formato no permitido se rechaza con 422 y un mensaje descriptivo', async () => {
       mocks.getMediaObject.mockResolvedValue({ objectKey: KEY, sizeBytes: 10, contentType: 'application/zip' });
 
@@ -110,7 +127,7 @@ describe('attachments', () => {
       expect(error.status).toBe(422);
       expect(error.code).toBe('unsupported_attachment_type');
       expect(error.message).toContain('"datos.zip"');
-      expect(error.message).toContain('JPG, PNG, WebP and PDF');
+      expect(error.message).toContain('JPG, PNG, WebP, PDF, MP4, WebM and MOV');
     });
 
     it('CA3: un archivo de más de 10 MB se rechaza con 422 y un mensaje descriptivo', async () => {

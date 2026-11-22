@@ -142,7 +142,7 @@ Flujo del cliente:
 
 Reglas (las mismas de media para `attachment`):
 
-- Formatos: JPG, PNG, WebP y PDF (`image/jpeg`, `image/png`, `image/webp`, `application/pdf`). Hasta **10 MB** por archivo.
+- Formatos: imágenes JPG, PNG y WebP, PDF y videos MP4, WebM y MOV (`image/jpeg`, `image/png`, `image/webp`, `application/pdf`, `video/mp4`, `video/webm`, `video/quicktime`). Hasta **10 MB** por archivo, videos incluidos.
 - **El cliente no decide el tipo ni el tamaño.** Messaging le pide a media (`GET /media/objects/{key}`) los datos reales del archivo y valida con esos. El envío falla si el archivo no se subió.
 - La `url` tiene que estar bajo `MEDIA_PUBLIC_BASE_URL/attachment/` con una key generada por media. No se aceptan URLs externas ni de otros purposes (avatares, íconos). Tampoco el mismo archivo dos veces.
 - Los adjuntos se validan **después** del permiso del canal (o de la conversación): sin acceso no se revela si un archivo existe.

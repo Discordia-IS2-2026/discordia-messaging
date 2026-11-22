@@ -24,6 +24,9 @@ export const ATTACHMENT_TYPES: readonly string[] = [
   'image/png',
   'image/webp',
   'application/pdf',
+  'video/mp4',
+  'video/webm',
+  'video/quicktime',
 ];
 export const ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024;
 export const ATTACHMENT_MAX_COUNT = 10;
@@ -118,7 +121,7 @@ export const resolveAttachments = async (raw: unknown): Promise<MessageAttachmen
         throw new AttachmentError(
           422,
           'unsupported_attachment_type',
-          `"${ref.name}" has an unsupported format. Allowed: JPG, PNG, WebP and PDF`,
+          `"${ref.name}" has an unsupported format. Allowed: JPG, PNG, WebP, PDF, MP4, WebM and MOV`,
         );
       }
       if (found.sizeBytes > ATTACHMENT_MAX_BYTES) {
