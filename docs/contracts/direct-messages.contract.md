@@ -47,7 +47,7 @@ Primer envío:
 En una conversación existente, el cuerpo es `{ "content": "Hola", "clientMsgId": "..." }`.
 
 Adjuntos: los dos envíos aceptan `attachments: [{ "url": "...", "name": "foto.png" }]`
-(hasta 10; JPG, PNG, WebP o PDF de hasta 10 MB), con las mismas reglas y errores que
+(hasta 10; JPG, PNG, WebP, PDF, MP4, WebM o MOV de hasta 10 MB), con las mismas reglas y errores que
 los mensajes de canal (ver [Adjuntos](mensajeria.contract.md#adjuntos)). Con al menos
 un adjunto, `content` puede ser `""`. Se validan después de comprobar al destinatario.
 El destinatario se obtiene de sus participantes; ningún campo adicional cambia
