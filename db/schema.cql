@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS messages_by_channel (
     mentioned_roles set<uuid>, -- ids de roles mencionados (CA2), validados server-side
     mentions_everyone boolean,  -- @everyone validado server-side (CA3)
     reply_to_message_id timeuuid, -- mensaje del mismo canal al que responde (null si no es respuesta)
+    has_poll     boolean,      -- el mensaje es una encuesta (ver polls_by_message)
     attachments  text,         -- JSON [{url, name, contentType, sizeBytes}] (null si no tiene)
     edited       boolean,
     deleted      boolean,
@@ -53,6 +54,28 @@ CREATE TABLE IF NOT EXISTS reactions_by_message (
     user_id      uuid,
     added_at     timeuuid,
     PRIMARY KEY (message_id, emoji, user_id)
+);
+
+-- Encuesta de un mensaje (1:1 con messages_by_channel.has_poll = true).
+-- answers es JSON [{answerId, text, emoji}]: se escribe una vez y no se edita.
+-- ended_at solo se completa si el autor la termina antes de expires_at.
+CREATE TABLE IF NOT EXISTS polls_by_message (
+    message_id        timeuuid,
+    question          text,
+    answers           text,
+    allow_multiselect boolean,
+    expires_at        timestamp,
+    ended_at          timestamp,
+    PRIMARY KEY (message_id)
+);
+
+-- Votos de una encuesta. Partición por message_id: una lectura trae todos los
+-- votos; clustering (user_id, answer_id) permite cambiar el voto de un usuario.
+CREATE TABLE IF NOT EXISTS poll_votes_by_message (
+    message_id   timeuuid,
+    user_id      uuid,
+    answer_id    int,
+    PRIMARY KEY ((message_id), user_id, answer_id)
 );
 
 -- Idempotencia explícita para envíos (client_msg_id) y para eventos de RabbitMQ.

@@ -5,6 +5,7 @@ import { getCassandraClient } from '../infra/cassandra.js';
 import { loggerFor } from '../logging/logger.js';
 import { attachmentsColumn, attachmentsFromColumn, type MessageAttachment } from './attachments.js';
 import { bucketFor } from './bucket.js';
+import { createPoll, getPolls, type Poll, type PollInput } from './polls.js';
 import { getReplyReferences, type ReplyReference } from './replies.js';
 import { indexSearchDocument } from './search-index.js';
 
@@ -32,6 +33,8 @@ export interface Message {
    * Se resuelve al leer (src/data/replies.ts).
    */
   replyTo?: ReplyReference | null;
+  /** Encuesta del mensaje (src/data/polls.ts); null/ausente si no es una encuesta. */
+  poll?: Poll | null;
   /** Archivos adjuntos ([] si no tiene; un mensaje borrado no los muestra). */
   attachments?: MessageAttachment[];
   edited: boolean;
@@ -51,6 +54,14 @@ export class ForbiddenMessageActionError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'ForbiddenMessageActionError';
+  }
+}
+
+/** Las encuestas no se editan (como en Discord); la capa HTTP lo mapea a 400. */
+export class PollNotEditableError extends Error {
+  constructor(message = 'polls cannot be edited') {
+    super(message);
+    this.name = 'PollNotEditableError';
   }
 }
 
@@ -81,6 +92,7 @@ const redactIfDeleted = (message: Message): Message =>
         mentionedRoles: [],
         mentionsEveryone: false,
         replyTo: null,
+        poll: null,
         attachments: [],
         reactionsCount: 0,
       }
@@ -112,8 +124,8 @@ const INSERT_IDEMPOTENCY_CQL = `
 const INSERT_MESSAGE_BY_CHANNEL_CQL = `
   INSERT INTO ${KEYSPACE}.messages_by_channel
     (channel_id, bucket, message_id, author_id, content, mentions, mentioned_roles, mentions_everyone,
-     reply_to_message_id, attachments, edited, deleted)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, false, false)
+     has_poll, reply_to_message_id, attachments, edited, deleted)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, false, false)
 `;
 
 const INSERT_MESSAGE_BY_ID_CQL = `
@@ -123,7 +135,7 @@ const INSERT_MESSAGE_BY_ID_CQL = `
 
 const SELECT_MESSAGE_BY_CHANNEL_CQL = `
   SELECT author_id, content, mentions, mentioned_roles, mentions_everyone, reply_to_message_id,
-    attachments, edited, deleted
+    has_poll, attachments, edited, deleted
   FROM ${KEYSPACE}.messages_by_channel
   WHERE channel_id = ? AND bucket = ? AND message_id = ?
 `;
@@ -163,9 +175,15 @@ export interface SendMessageInput {
   mentionsEveryone?: boolean;
   /** Mensaje citado, ya validado (resolveReplyTarget): mismo canal y no borrado. */
   replyTo?: ReplyReference | null;
+  /** Encuesta ya validada (parsePollInput). content lleva la pregunta. */
+  poll?: PollInput | null;
   /** Adjuntos ya validados contra media (src/data/attachments.ts). */
   attachments?: MessageAttachment[];
 }
+
+/** Encuesta de una fila con has_poll, o null. */
+const pollFromRow = async (messageId: string, hasPoll: unknown): Promise<Poll | null> =>
+  hasPoll === true ? ((await getPolls([messageId])).get(messageId) ?? null) : null;
 
 /** Cita del reply_to_message_id de una fila, o null si no es una respuesta. */
 const replyFromRow = async (value: unknown): Promise<ReplyReference | null> => {
@@ -189,6 +207,7 @@ export const sendMessage = async ({
   mentionedRoles = [],
   mentionsEveryone = false,
   replyTo = null,
+  poll = null,
   attachments = [],
 }: SendMessageInput): Promise<SendMessageResult> => {
   const client = getCassandraClient();
@@ -262,6 +281,7 @@ export const sendMessage = async ({
         mentionedRoles: toUuidStringArray(row.get('mentioned_roles')),
         mentionsEveryone: (row.get('mentions_everyone') as boolean | null) === true,
         replyTo: await replyFromRow(row.get('reply_to_message_id')),
+        poll: await pollFromRow(existing.messageId, row.get('has_poll')),
         attachments: attachmentsFromColumn(row.get('attachments')),
         edited: row.get('edited') as boolean,
         deleted: row.get('deleted') as boolean,
@@ -272,6 +292,9 @@ export const sendMessage = async ({
       wasReplayed: true,
     };
   }
+
+  // La encuesta va antes que el mensaje: una fila con has_poll siempre la tiene.
+  const createdPoll = poll ? await createPoll(messageId.toString(), poll, now) : null;
 
   // Escrituras en paralelo: ambas se completan antes del ack, sin batch
   // atómico entre particiones (ADR-0002: tablas no transaccionales entre sí).
@@ -287,6 +310,7 @@ export const sendMessage = async ({
         mentions,
         mentionedRoles,
         mentionsEveryone,
+        createdPoll ? true : types.unset,
         // unset en vez de null: un mensaje que no es respuesta no deja tombstone.
         replyTo ? replyTo.messageId : types.unset,
         attachmentsColumn(attachments),
@@ -312,6 +336,7 @@ export const sendMessage = async ({
       mentionedRoles,
       mentionsEveryone,
       replyTo,
+      ...(createdPoll ? { poll: createdPoll } : {}),
       attachments,
       edited: false,
       deleted: false,
@@ -361,6 +386,9 @@ export const editMessage = async ({
       prepare: true,
     })
   ).first();
+  if (currentRow?.get('has_poll') === true) {
+    throw new PollNotEditableError();
+  }
   const deleted = currentRow ? (currentRow.get('deleted') as boolean) : false;
   // Editar no recalcula menciones (fuera de alcance re-notificar por edición):
   // se devuelven las persistidas tal cual.
