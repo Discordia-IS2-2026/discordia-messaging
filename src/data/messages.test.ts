@@ -64,6 +64,7 @@ vi.mock('../infra/cassandra.js', () => {
 import {
   createSystemMessage,
   ForbiddenMessageActionError,
+  ForwardedNotEditableError,
   PollNotEditableError,
   SystemMessageNotEditableError,
   deleteMessage,
@@ -106,7 +107,7 @@ describe('sendMessage', () => {
       replyTo: replyRef,
     });
 
-    expect(insertParams().at(-2)).toBe(REPLIED);
+    expect(insertParams().at(-3)).toBe(REPLIED);
     expect(result.message.replyTo).toEqual(replyRef);
   });
 
@@ -129,7 +130,7 @@ describe('sendMessage', () => {
     const messageAt = state.executed.findIndex((cql) => cql.includes('INSERT INTO') && cql.includes('messages_by_channel'));
     expect(pollAt).toBeGreaterThan(-1);
     expect(pollAt).toBeLessThan(messageAt);
-    expect(insertParams().at(-3)).toBe(true);
+    expect(insertParams().at(-4)).toBe(true);
     expect(result.message.poll).toMatchObject({
       question: '¿Qué comemos?',
       answers: [{ answerId: 1, text: 'Pizza' }, { answerId: 2, text: 'Empanadas' }],
@@ -146,7 +147,7 @@ describe('sendMessage', () => {
       mentions: [],
     });
 
-    expect(insertParams().at(-3)).toBe(types.unset);
+    expect(insertParams().at(-4)).toBe(types.unset);
     expect(result.message).not.toHaveProperty('poll');
   });
 
@@ -159,7 +160,7 @@ describe('sendMessage', () => {
       mentions: [],
     });
 
-    expect(insertParams().at(-2)).toBe(types.unset);
+    expect(insertParams().at(-3)).toBe(types.unset);
     expect(result.message.replyTo).toBeNull();
   });
 
@@ -212,7 +213,7 @@ describe('sendMessage', () => {
 
     expect(state.executed.find((cql) => cql.includes('INSERT INTO') && cql.includes('messages_by_channel')))
       .toContain('attachments');
-    expect(JSON.parse(insertParams().at(-1) as string)).toEqual([ATTACHMENT]);
+    expect(JSON.parse(insertParams().at(-2) as string)).toEqual([ATTACHMENT]);
     expect(result.message.attachments).toEqual([ATTACHMENT]);
   });
 
@@ -221,8 +222,47 @@ describe('sendMessage', () => {
       channelId: CHANNEL, authorId: AUTHOR, content: 'hola', clientMsgId: 'client-noattach', mentions: [],
     });
 
-    expect(insertParams().at(-1)).toBe(types.unset);
+    expect(insertParams().at(-2)).toBe(types.unset);
     expect(result.message.attachments).toEqual([]);
+  });
+
+  it('un reenvío guarda la marca como JSON y la devuelve', async () => {
+    const forwarded = { source: { channelId: CHANNEL, messageId: REPLIED, serverName: 'Discordia' } };
+    const result = await sendMessage({
+      channelId: CHANNEL, authorId: AUTHOR, content: 'hola', clientMsgId: 'client-fwd', mentions: [], forwarded,
+    });
+
+    expect(state.executed.find((cql) => cql.includes('INSERT INTO') && cql.includes('messages_by_channel')))
+      .toContain('forwarded');
+    expect(JSON.parse(insertParams().at(-1) as string)).toEqual(forwarded);
+    expect(result.message.forwarded).toEqual(forwarded);
+  });
+
+  it('un mensaje común no escribe la columna forwarded ni la devuelve', async () => {
+    const result = await sendMessage({
+      channelId: CHANNEL, authorId: AUTHOR, content: 'hola', clientMsgId: 'client-plain', mentions: [],
+    });
+
+    expect(insertParams().at(-1)).toBe(types.unset);
+    expect(result.message).not.toHaveProperty('forwarded');
+  });
+
+  it('el replay de un reenvío devuelve la marca guardada', async () => {
+    state.idempotencyApplied = false;
+    state.storedContextRaw = JSON.stringify({
+      type: 'message.send', channelId: CHANNEL, bucket: 202609,
+      messageId: MESSAGE_ID.toString(), status: 'persisted',
+    });
+    state.byChannelRow = {
+      author_id: uuidRow(AUTHOR), content: 'hola', mentions: null,
+      forwarded: JSON.stringify({ source: null }), edited: false, deleted: false,
+    };
+
+    const result = await sendMessage({
+      channelId: CHANNEL, authorId: AUTHOR, content: 'hola', clientMsgId: 'client-fwd', mentions: [],
+    });
+
+    expect(result.message.forwarded).toEqual({ source: null });
   });
 
   it('el replay devuelve los adjuntos guardados', async () => {
@@ -433,6 +473,16 @@ describe('editMessage', () => {
     await expect(
       editMessage({ messageId: MESSAGE_ID.toString(), authorId: AUTHOR, newContent: 'x' }),
     ).rejects.toBeInstanceOf(SystemMessageNotEditableError);
+    expect(state.executed.some((cql) => cql.includes('UPDATE'))).toBe(false);
+  });
+
+  it('no edita un mensaje reenviado', async () => {
+    state.indexRow = { channel_id: uuidRow(CHANNEL), bucket: 202609, author_id: uuidRow(AUTHOR) };
+    state.currentRow = { forwarded: JSON.stringify({ source: null }), deleted: false };
+
+    await expect(
+      editMessage({ messageId: MESSAGE_ID.toString(), authorId: AUTHOR, newContent: 'x' }),
+    ).rejects.toBeInstanceOf(ForwardedNotEditableError);
     expect(state.executed.some((cql) => cql.includes('UPDATE'))).toBe(false);
   });
 

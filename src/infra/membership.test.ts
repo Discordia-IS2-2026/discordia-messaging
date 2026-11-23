@@ -229,6 +229,32 @@ describe('checkChannelMembership', () => {
     },
   );
 
+  it('devuelve los nombres del servidor y del canal (para reenviar mostrando el origen)', async () => {
+    fetchMock.mockResolvedValueOnce(ok({
+      allowed: true, permissions: ['VIEW_CHANNEL'], serverId: SERVER_ID,
+      serverName: ' Discordia ', channelName: 'general',
+    }));
+    await expect(checkChannelMembership('user-a', 'ch-1')).resolves.toStrictEqual({
+      allowed: true, permissions: ['VIEW_CHANNEL'], serverId: SERVER_ID, blockedWords: [],
+      serverName: 'Discordia', channelName: 'general',
+    });
+  });
+
+  it('ignora nombres vacíos o que no son strings, y los de un canal no permitido', async () => {
+    fetchMock.mockResolvedValueOnce(ok({
+      allowed: true, permissions: [], serverId: SERVER_ID, serverName: '  ', channelName: 3,
+    }));
+    await expect(checkChannelMembership('user-a', 'ch-1')).resolves.toStrictEqual({
+      allowed: true, permissions: [], serverId: SERVER_ID, blockedWords: [],
+    });
+    fetchMock.mockResolvedValueOnce(ok({
+      allowed: false, permissions: [], serverId: SERVER_ID, serverName: 'Discordia', channelName: 'general',
+    }));
+    await expect(checkChannelMembership('user-a', 'ch-1')).resolves.toStrictEqual({
+      allowed: false, permissions: [], serverId: SERVER_ID, blockedWords: [],
+    });
+  });
+
   it('descarta entradas que no son strings o están vacías', async () => {
     fetchMock.mockResolvedValueOnce(ok({ allowed: true, permissions: [], blockedWords: ['troll', '', 3, null] }));
     await expect(checkChannelMembership('user-a', 'ch-1')).resolves.toStrictEqual({

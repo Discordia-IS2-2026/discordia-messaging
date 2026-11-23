@@ -69,7 +69,10 @@ vi.mock('../infra/cassandra.js', () => {
           const existing = state.keys.get(key);
           if (insert) {
             if (existing) return result([existing]);
-            state.keys.set(key, { message_id: timeuuid(params[3]), content: params[4], attachments: column(params[5]), persisted: false });
+            state.keys.set(key, {
+              message_id: timeuuid(params[3]), content: params[4], attachments: column(params[5]),
+              forwarded: column(params[6]), persisted: false,
+            });
             return result([], true);
           }
           if (cql.startsWith('SELECT')) return result(existing ? [existing] : []);
@@ -136,7 +139,8 @@ vi.mock('../infra/cassandra.js', () => {
             }
             state.messages.set(key, {
               conversation_id: uuid(params[0]), bucket: params[1], message_id: timeuuid(params[2]),
-              author_id: uuid(params[3]), content: params[4], attachments: column(params[5]), edited: false, deleted: false,
+              author_id: uuid(params[3]), content: params[4], attachments: column(params[5]),
+              forwarded: column(params[6]), edited: false, deleted: false,
             });
             return result([], true);
           }
@@ -417,6 +421,37 @@ describe('direct conversation persistence', () => {
       'attachment/0f8fad5b-d9cb-469f-a165-70867728950e.png',
     ]);
     expect((await getDirectMessage(sent.message.conversationId, sent.message.messageId)).attachments).toEqual([]);
+  });
+  it('a forward persists its mark and a retry keeps the stored copies', async () => {
+    const forwarded = { source: { channelId: C, messageId: '581d3c50-bccb-11f1-8de9-0242ac120002' } };
+    const sent = await sendDirectMessage({
+      authorId: A, recipientId: B, content: 'hola', clientMsgId: 'fwd', attachments: [ATTACHMENT], forwarded,
+    });
+    expect(sent.message.forwarded).toEqual(forwarded);
+    expect((await getDirectMessage(sent.message.conversationId, sent.message.messageId)).forwarded).toEqual(forwarded);
+    // El reintento trae otra copia del archivo (otra URL): no es un conflicto.
+    const retryCopy = { ...ATTACHMENT, url: ATTACHMENT.url.replace('0f8fad5b', '1f8fad5b') };
+    const replay = await sendDirectMessage({
+      authorId: A, recipientId: B, content: 'hola', clientMsgId: 'fwd', attachments: [retryCopy], forwarded,
+    });
+    expect(replay.wasReplayed).toBe(true);
+    expect(replay.message.attachments).toEqual([ATTACHMENT]);
+    expect(state.messages.size).toBe(1);
+  });
+  it('a plain send and a forward cannot share a clientMsgId', async () => {
+    await send('mix');
+    await expect(sendDirectMessage({
+      authorId: A, recipientId: B, content: 'hola', clientMsgId: 'mix', forwarded: { source: null },
+    })).rejects.toMatchObject({ status: 409, code: 'idempotency_conflict' });
+  });
+  it('a forwarded message cannot be edited and a deleted one drops the mark', async () => {
+    const { message } = await sendDirectMessage({
+      authorId: A, recipientId: B, content: 'hola', clientMsgId: 'fwd', forwarded: { source: null },
+    });
+    await expect(editDirectMessage(message.conversationId, message.messageId, A, 'otro'))
+      .rejects.toMatchObject({ status: 400, code: 'forwarded_message_not_editable' });
+    await deleteDirectMessage(message.conversationId, message.messageId, A);
+    expect(await getDirectMessage(message.conversationId, message.messageId)).not.toHaveProperty('forwarded');
   });
   it('rejects conflicting content on a retry', async () => {
     await send();

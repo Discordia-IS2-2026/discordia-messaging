@@ -9,7 +9,8 @@ import {
 } from './attachments.js';
 import { bucketFor } from './bucket.js';
 import { decodeMessageCursor, InvalidCursorError, type HistoryDirection } from './history.js';
-import { systemFromColumns, type Message, type SystemMessageInfo } from './messages.js';
+import { forwardedField, systemFromColumns, type Message, type SystemMessageInfo } from './messages.js';
+import { forwardedColumn, forwardedFromColumn, type ForwardedInfo } from './forward.js';
 import type { ReactionGroup } from './reactions.js';
 import { isDirectBlocked } from './direct-blocks.js';
 import {
@@ -126,6 +127,7 @@ const toMessage = (
     authorId: (row.get('author_id') as types.Uuid).toString(),
     content: deleted ? '' : row.get('content') as string,
     attachments: deleted ? [] : attachmentsFromColumn(row.get('attachments')),
+    ...(deleted ? {} : forwardedField(row.get('forwarded'))),
     edited: row.get('edited') as boolean, deleted,
     // Solo el historial y los fijados lo saben: el resto de las lecturas no lo trae.
     ...(pinned && !deleted ? { pinned: pinned.has(messageId) } : {}),
@@ -206,8 +208,10 @@ export const sendDirectMessage = async (input: {
   authorId: string; recipientId: string; content: string; clientMsgId: string;
   /** Ya validados contra media (src/data/attachments.ts). */
   attachments?: MessageAttachment[];
+  /** Marca del reenvío (src/data/forward.ts): content y attachments son la copia. */
+  forwarded?: ForwardedInfo | null;
 }) => {
-  const { authorId, recipientId, content, clientMsgId, attachments = [] } = input;
+  const { authorId, recipientId, content, clientMsgId, attachments = [], forwarded = null } = input;
   // A block in either direction prevents new sends, before any writes.
   // Each participant can remove only the block they own.
   const blocks = await Promise.all([
@@ -222,17 +226,27 @@ export const sendDirectMessage = async (input: {
   const newId = types.TimeUuid.now();
   const claim = await client.execute(
     `INSERT INTO ${keyspace}.direct_send_keys
-      (author_id, conversation_id, client_msg_id, message_id, content, attachments, persisted)
-      VALUES (?, ?, ?, ?, ?, ?, false) IF NOT EXISTS`,
-    [authorId, conversationId, clientMsgId, newId, content, attachmentsColumn(attachments)], serialOptions,
+      (author_id, conversation_id, client_msg_id, message_id, content, attachments, forwarded, persisted)
+      VALUES (?, ?, ?, ?, ?, ?, ?, false) IF NOT EXISTS`,
+    [
+      authorId, conversationId, clientMsgId, newId, content, attachmentsColumn(attachments),
+      forwardedColumn(forwarded),
+    ],
+    serialOptions,
   );
   const existing = claim.first();
   const messageId = claim.wasApplied() ? newId.toString()
     : (existing!.get('message_id') as types.TimeUuid).toString();
+  // Un reintento de un reenvío trae copias nuevas de los adjuntos (otras URLs):
+  // ahí alcanza con que coincidan el texto y que sea un reenvío, y valen los guardados.
+  const storedForward = claim.wasApplied() ? null : forwardedFromColumn(existing!.get('forwarded')) ?? null;
   if (!claim.wasApplied() && (existing!.get('content') !== content ||
-      (existing!.get('attachments') ?? null) !== storedAttachments(attachments))) {
+      (storedForward !== null) !== (forwarded !== null) ||
+      (!forwarded && (existing!.get('attachments') ?? null) !== storedAttachments(attachments)))) {
     throw new DirectError(409, 'idempotency_conflict', 'clientMsgId was already used with different content');
   }
+  const sendAttachments = storedForward ? attachmentsFromColumn(existing!.get('attachments')) : attachments;
+  const sendForwarded = storedForward ?? forwarded;
   const wasReplayed = !claim.wasApplied() && existing!.get('persisted') === true;
   // Once an intent exists, the relay can finish this accepted send even if the
   // process dies during a message/inbox write. Never acknowledge an unqueued MD.
@@ -240,12 +254,14 @@ export const sendDirectMessage = async (input: {
     await enqueueDirectEvent({ conversationId, messageId, authorId, recipientId, clientMsgId });
   }
   return persistDirectSend(
-    { conversationId, messageId, authorId, recipientId, clientMsgId }, content, attachments, wasReplayed,
+    { conversationId, messageId, authorId, recipientId, clientMsgId },
+    content, sendAttachments, sendForwarded, wasReplayed,
   );
 };
 
 const persistDirectSend = async (
-  intent: PendingDirectEvent, content: string, attachments: readonly MessageAttachment[], wasReplayed: boolean,
+  intent: PendingDirectEvent, content: string, attachments: readonly MessageAttachment[],
+  forwarded: ForwardedInfo | null, wasReplayed: boolean,
 ) => {
   const { conversationId, messageId, authorId, recipientId, clientMsgId } = intent;
   const client = getCassandraClient();
@@ -256,9 +272,12 @@ const persistDirectSend = async (
     // it cannot overwrite a message that was already edited or deleted.
     const inserted = await client.execute(
       `INSERT INTO ${keyspace}.direct_messages
-        (conversation_id, bucket, message_id, author_id, content, attachments, edited, deleted)
-        VALUES (?, ?, ?, ?, ?, ?, false, false) IF NOT EXISTS`,
-      [conversationId, bucketFor(createdAt), messageId, authorId, content, attachmentsColumn(attachments)],
+        (conversation_id, bucket, message_id, author_id, content, attachments, forwarded, edited, deleted)
+        VALUES (?, ?, ?, ?, ?, ?, ?, false, false) IF NOT EXISTS`,
+      [
+        conversationId, bucketFor(createdAt), messageId, authorId, content, attachmentsColumn(attachments),
+        forwardedColumn(forwarded),
+      ],
       serialOptions,
     );
     wasCreated = inserted.wasApplied();
@@ -276,7 +295,7 @@ const persistDirectSend = async (
 /** Resume an accepted send; subsequent blocks must not erase an earlier MD. */
 export async function recoverDirectSend(intent: PendingDirectEvent): Promise<DirectMessage | null> {
   const row = (await getCassandraClient().execute(
-    `SELECT message_id, content, attachments, persisted, event_published FROM ${keyspace}.direct_send_keys
+    `SELECT message_id, content, attachments, forwarded, persisted, event_published FROM ${keyspace}.direct_send_keys
      WHERE author_id = ? AND conversation_id = ? AND client_msg_id = ?`,
     [intent.authorId, intent.conversationId, intent.clientMsgId], durableOptions,
   )).first();
@@ -290,7 +309,7 @@ export async function recoverDirectSend(intent: PendingDirectEvent): Promise<Dir
   }
   return (await persistDirectSend(
     intent, row.get('content') as string, attachmentsFromColumn(row.get('attachments')),
-    row.get('persisted') === true,
+    forwardedFromColumn(row.get('forwarded')) ?? null, row.get('persisted') === true,
   )).message;
 }
 
@@ -314,6 +333,9 @@ export const editDirectMessage = async (
   if (row.get('deleted')) throw new DirectError(404, 'not_found', 'message was deleted');
   if (row.get('system_type')) {
     throw new DirectError(400, 'system_message_not_editable', 'system messages cannot be edited');
+  }
+  if (forwardedFromColumn(row.get('forwarded'))) {
+    throw new DirectError(400, 'forwarded_message_not_editable', 'forwarded messages cannot be edited');
   }
   const result = await getCassandraClient().execute(
     `UPDATE ${keyspace}.direct_messages SET content = ?, edited = true

@@ -32,6 +32,12 @@ export interface MembershipCheckResult {
    * servers en cada consulta (sin caché).
    */
   timedOutUntil?: string;
+  /**
+   * Nombres del servidor y del canal (solo si allowed). Se guardan al reenviar un
+   * mensaje mostrando su origen; un servers sin actualizar no los manda.
+   */
+  serverName?: string;
+  channelName?: string;
 }
 
 const parseTimedOutUntil = (body: object): { timedOutUntil?: string } =>
@@ -40,6 +46,22 @@ const parseTimedOutUntil = (body: object): { timedOutUntil?: string } =>
   !Number.isNaN(Date.parse(body.timedOutUntil))
     ? { timedOutUntil: body.timedOutUntil }
     : {};
+
+const NAME_MAX_LENGTH = 100;
+
+/** serverName / channelName: solo strings no vacíos, recortados. */
+const nameField = (body: object, key: 'serverName' | 'channelName'): string | undefined => {
+  const value = (body as Record<string, unknown>)[key];
+  return typeof value === 'string' && value.trim().length > 0
+    ? value.trim().slice(0, NAME_MAX_LENGTH)
+    : undefined;
+};
+
+const parseNames = (body: object): { serverName?: string; channelName?: string } => {
+  const serverName = nameField(body, 'serverName');
+  const channelName = nameField(body, 'channelName');
+  return { ...(serverName ? { serverName } : {}), ...(channelName ? { channelName } : {}) };
+};
 
 /**
  * GET /internal/channels/{channelId}/membership?userId={userId} en
@@ -88,7 +110,10 @@ const checkMembership = async (userId: string, channelId: string): Promise<Membe
         typeof word === 'string' && word.length > 0)
       : [];
   return 'serverId' in body && typeof body.serverId === 'string' && UUID_RE.test(body.serverId)
-    ? { allowed, permissions, blockedWords, serverId: body.serverId, ...parseTimedOutUntil(body) }
+    ? {
+      allowed, permissions, blockedWords, serverId: body.serverId,
+      ...parseTimedOutUntil(body), ...(allowed ? parseNames(body) : {}),
+    }
     : { allowed, permissions, blockedWords, ...parseTimedOutUntil(body) };
 };
 
