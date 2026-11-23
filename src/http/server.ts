@@ -73,6 +73,12 @@ import {
   unpinMessage,
 } from '../data/pins.js';
 import { findBlockedWords } from '../data/word-filter.js';
+import { MAX_REACTION_EMOJI_LENGTH } from '../data/custom-emojis.js';
+import {
+  applyCustomEmojis,
+  CustomEmojiLookupError,
+  isReactionEmojiUsable,
+} from '../infra/custom-emojis.js';
 import { InvalidReplyTargetError, resolveReplyTarget, type ReplyReference } from '../data/replies.js';
 import {
   checkChannelMembership,
@@ -182,8 +188,12 @@ const discardIfChannelDeleted = async (channelId: string, messageId: string): Pr
 const isValidContent = (content: unknown): content is string =>
   typeof content === 'string' && content.length >= 1 && content.length <= 2000;
 
+// Hasta 80: entra un emoji personalizado `<a:nombre:id>` (73 como máximo).
 const isValidEmoji = (emoji: unknown): emoji is string =>
-  typeof emoji === 'string' && emoji.length >= 1 && emoji.length <= 64;
+  typeof emoji === 'string' && emoji.length >= 1 && emoji.length <= MAX_REACTION_EMOJI_LENGTH;
+
+const sendEmojiLookupUnavailable = (res: Response): void =>
+  sendError(res, 503, 'emoji_lookup_unavailable', 'custom emojis cannot be validated right now');
 
 const requestLogger = (req: Request, res: Response, next: NextFunction): void => {
   const start = process.hrtime.bigint();
@@ -377,6 +387,12 @@ export const createApp = (): Express => {
       // El filtro del servidor destino aplica también al texto reenviado.
       if (rejectBlockedWords(res, poll ? pollText(poll) : content, membership.blockedWords)) return;
 
+      // CA3: un emoji personalizado eliminado (o de un servidor ajeno) no entra
+      // en mensajes nuevos: queda como texto `:nombre:`. Una encuesta no lleva y un
+      // reenvío es una copia del contenido histórico: se guarda tal cual.
+      const finalContent =
+        poll || forward ? content : await applyCustomEmojis(content as string, authorId);
+
       // Los archivos se copian recién ahora, con todo lo demás validado.
       if (forward) {
         try {
@@ -457,7 +473,7 @@ export const createApp = (): Express => {
         sent = await sendMessage({
           channelId,
           authorId,
-          content,
+          content: finalContent,
           clientMsgId,
           mentions: resolved.userIds,
           mentionedRoles: resolved.roleIds,
@@ -518,6 +534,10 @@ export const createApp = (): Express => {
 
       res.status(wasReplayed ? 200 : 201).json(message);
     } catch (error) {
+      if (error instanceof CustomEmojiLookupError) {
+        sendEmojiLookupUnavailable(res);
+        return;
+      }
       logger.error({ err: error, channelId, authorId }, 'sendMessage failed');
       sendError(res, 500, 'internal_error', 'unexpected error sending message');
     }
@@ -578,7 +598,7 @@ export const createApp = (): Express => {
         const updated = await editMessage({
           messageId,
           authorId,
-          newContent: content,
+          newContent: await applyCustomEmojis(content, authorId),
         });
         if (!updated || updated.channelId !== channelId) {
           sendError(res, 404, 'not_found', 'message not found');
@@ -612,6 +632,10 @@ export const createApp = (): Express => {
 
         res.status(200).json(updated);
       } catch (error) {
+        if (error instanceof CustomEmojiLookupError) {
+          sendEmojiLookupUnavailable(res);
+          return;
+        }
         if (error instanceof PollNotEditableError) {
           sendError(res, 400, 'poll_not_editable', error.message);
           return;
@@ -1141,6 +1165,13 @@ export const createApp = (): Express => {
           return;
         }
 
+        // CA3: un emoji personalizado eliminado ya no sirve para reacciones nuevas.
+        // Quitar una reacción vieja (DELETE) sigue andando.
+        if (!(await isReactionEmojiUsable(emoji, userId))) {
+          sendError(res, 422, 'unknown_emoji', 'this custom emoji is not available');
+          return;
+        }
+
         const result = await addReaction({
           channelId,
           messageId,
@@ -1175,6 +1206,10 @@ export const createApp = (): Express => {
 
         res.status(result.added ? 201 : 200).send();
       } catch (error) {
+        if (error instanceof CustomEmojiLookupError) {
+          sendEmojiLookupUnavailable(res);
+          return;
+        }
         logger.error({ err: error, channelId, messageId }, 'addReaction failed');
         sendError(res, 500, 'internal_error', 'unexpected error adding reaction');
       }
