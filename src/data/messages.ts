@@ -5,6 +5,7 @@ import { getCassandraClient } from '../infra/cassandra.js';
 import { loggerFor } from '../logging/logger.js';
 import { attachmentsColumn, attachmentsFromColumn, type MessageAttachment } from './attachments.js';
 import { bucketFor } from './bucket.js';
+import { forwardedColumn, forwardedFromColumn, type ForwardedInfo } from './forward.js';
 import { createPoll, getPolls, type Poll, type PollInput } from './polls.js';
 import { getReplyReferences, type ReplyReference } from './replies.js';
 import { indexSearchDocument } from './search-index.js';
@@ -62,6 +63,11 @@ export interface Message {
   pinned?: boolean;
   /** Solo en los avisos del sistema (ver SystemMessageInfo). */
   system?: SystemMessageInfo;
+  /**
+   * Solo en los mensajes reenviados (src/data/forward.ts): texto y adjuntos son
+   * una copia del original; `source` dice de dónde viene, o null si no se muestra.
+   */
+  forwarded?: ForwardedInfo;
   createdAt: string;
   reactionsCount: number;
   /**
@@ -85,6 +91,14 @@ export class SystemMessageNotEditableError extends Error {
   constructor(message = 'system messages cannot be edited') {
     super(message);
     this.name = 'SystemMessageNotEditableError';
+  }
+}
+
+/** Los reenviados no se editan (como en Discord); la capa HTTP lo mapea a 400. */
+export class ForwardedNotEditableError extends Error {
+  constructor(message = 'forwarded messages cannot be edited') {
+    super(message);
+    this.name = 'ForwardedNotEditableError';
   }
 }
 
@@ -125,6 +139,7 @@ const redactIfDeleted = (message: Message): Message =>
         replyTo: null,
         poll: null,
         attachments: [],
+        forwarded: undefined,
         reactionsCount: 0,
       }
     : message;
@@ -155,8 +170,8 @@ const INSERT_IDEMPOTENCY_CQL = `
 const INSERT_MESSAGE_BY_CHANNEL_CQL = `
   INSERT INTO ${KEYSPACE}.messages_by_channel
     (channel_id, bucket, message_id, author_id, content, mentions, mentioned_roles, mentions_everyone,
-     has_poll, reply_to_message_id, attachments, edited, deleted)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, false, false)
+     has_poll, reply_to_message_id, attachments, forwarded, edited, deleted)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, false, false)
 `;
 
 const INSERT_MESSAGE_BY_ID_CQL = `
@@ -166,7 +181,7 @@ const INSERT_MESSAGE_BY_ID_CQL = `
 
 const SELECT_MESSAGE_BY_CHANNEL_CQL = `
   SELECT author_id, content, mentions, mentioned_roles, mentions_everyone, reply_to_message_id,
-    has_poll, system_type, attachments, edited, deleted
+    has_poll, system_type, attachments, forwarded, edited, deleted
   FROM ${KEYSPACE}.messages_by_channel
   WHERE channel_id = ? AND bucket = ? AND message_id = ?
 `;
@@ -210,11 +225,19 @@ export interface SendMessageInput {
   poll?: PollInput | null;
   /** Adjuntos ya validados contra media (src/data/attachments.ts). */
   attachments?: MessageAttachment[];
+  /** Marca del reenvío (src/data/forward.ts): content y attachments son la copia. */
+  forwarded?: ForwardedInfo | null;
 }
 
 /** Encuesta de una fila con has_poll, o null. */
 const pollFromRow = async (messageId: string, hasPoll: unknown): Promise<Poll | null> =>
   hasPoll === true ? ((await getPolls([messageId])).get(messageId) ?? null) : null;
+
+/** `{ forwarded }` si la columna marca un reenvío; si no, nada (el campo no va). */
+export const forwardedField = (value: unknown): { forwarded?: ForwardedInfo } => {
+  const forwarded = forwardedFromColumn(value);
+  return forwarded ? { forwarded } : {};
+};
 
 /** Cita del reply_to_message_id de una fila, o null si no es una respuesta. */
 const replyFromRow = async (value: unknown): Promise<ReplyReference | null> => {
@@ -240,6 +263,7 @@ export const sendMessage = async ({
   replyTo = null,
   poll = null,
   attachments = [],
+  forwarded = null,
 }: SendMessageInput): Promise<SendMessageResult> => {
   const client = getCassandraClient();
   const now = new Date();
@@ -314,6 +338,7 @@ export const sendMessage = async ({
         replyTo: await replyFromRow(row.get('reply_to_message_id')),
         poll: await pollFromRow(existing.messageId, row.get('has_poll')),
         attachments: attachmentsFromColumn(row.get('attachments')),
+        ...forwardedField(row.get('forwarded')),
         edited: row.get('edited') as boolean,
         deleted: row.get('deleted') as boolean,
         createdAt: TimeUuid.fromString(existing.messageId).getDate().toISOString(),
@@ -345,6 +370,7 @@ export const sendMessage = async ({
         // unset en vez de null: un mensaje que no es respuesta no deja tombstone.
         replyTo ? replyTo.messageId : types.unset,
         attachmentsColumn(attachments),
+        forwardedColumn(forwarded),
       ],
       { prepare: true },
     ),
@@ -369,6 +395,7 @@ export const sendMessage = async ({
       replyTo,
       ...(createdPoll ? { poll: createdPoll } : {}),
       attachments,
+      ...(forwarded ? { forwarded } : {}),
       edited: false,
       deleted: false,
       createdAt: messageId.getDate().toISOString(),
@@ -422,6 +449,9 @@ export const editMessage = async ({
   }
   if (currentRow?.get('system_type')) {
     throw new SystemMessageNotEditableError();
+  }
+  if (forwardedFromColumn(currentRow?.get('forwarded'))) {
+    throw new ForwardedNotEditableError();
   }
   const deleted = currentRow ? (currentRow.get('deleted') as boolean) : false;
   // Editar no recalcula menciones (fuera de alcance re-notificar por edición):

@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS messages_by_channel (
     system_type  text,         -- aviso del sistema ('pin'); null en los mensajes comunes
     system_ref   timeuuid,     -- mensaje al que se refiere el aviso (el fijado)
     attachments  text,         -- JSON [{url, name, contentType, sizeBytes}] (null si no tiene)
+    forwarded    text,         -- JSON {"source": {...} | null} si es un reenvío (null si no)
     edited       boolean,
     deleted      boolean,
     PRIMARY KEY ((channel_id, bucket), message_id)
@@ -140,6 +141,7 @@ CREATE TABLE IF NOT EXISTS direct_messages (
     attachments text, -- JSON [{url, name, contentType, sizeBytes}] (null si no tiene)
     system_type text, -- aviso del sistema ('pin'); null en los mensajes comunes
     system_ref timeuuid, -- mensaje al que se refiere el aviso (el fijado)
+    forwarded text, -- JSON {"source": {...} | null} si es un reenvío (null si no)
     edited boolean,
     deleted boolean,
     PRIMARY KEY ((conversation_id, bucket), message_id)
@@ -154,6 +156,7 @@ CREATE TABLE IF NOT EXISTS direct_send_keys (
     message_id timeuuid,
     content text,
     attachments text, -- los del envío: el reintento tiene que traer los mismos
+    forwarded text, -- marca del reenvío (null si no es uno)
     persisted boolean,
     event_published boolean,
     PRIMARY KEY ((author_id, conversation_id), client_msg_id)

@@ -35,6 +35,7 @@
   "attachments": [],            // archivos adjuntos (ver Adjuntos)
   "pinned": false,              // fijado en el canal (ver Mensajes fijados); solo en el historial
   "system": { ... },            // solo en avisos del sistema (ver Mensajes fijados)
+  "forwarded": { "source": ... }, // solo en mensajes reenviados (ver Reenviar)
   "clientMsgId": "uuid"         // se devuelve para dedupe del reintento
 }
 ```
@@ -287,6 +288,74 @@ Eliminar el mensaje devuelve `attachments: []` y no llama a media: el archivo es
 | `400` | `invalid_poll` | `gif` junto con `poll` |
 | `400` | `gif_not_found` | GIPHY no tiene ese id, o supera el rating |
 | `503` | `gifs_unavailable` / `giphy_unavailable` | igual que en la búsqueda |
+
+## Reenviar
+
+Como en Discord: se elige un mensaje y se manda a otro canal o chat privado. El
+mensaje nuevo es una **copia** (texto y adjuntos) con la marca `forwarded`. El
+original sigue igual; editar o borrar uno no cambia al otro.
+
+### Enviar
+
+Canal (`POST /channels/{channelId}/messages`) y DM (`POST /direct-messages`,
+`POST /direct-conversations/{id}/messages`) aceptan `forward` en lugar de
+`content`/`attachments`:
+
+```jsonc
+{
+  "clientMsgId": "uuid",
+  "forward": {
+    "messageId": "timeuuid",   // el mensaje a reenviar
+    "channelId": "uuid",       // dónde está: un canal...
+    // "conversationId": "uuid" // ...o un chat privado (exactamente uno de los dos)
+    "showSource": true         // mostrar de qué servidor y canal viene (default false)
+  }
+}
+```
+
+- Quien reenvía tiene que poder **ver el original** (VIEW_CHANNEL en su canal, o ser
+  participante del chat) y **escribir en el destino** (mismas reglas que un envío
+  común: SEND_MESSAGES, aislamiento, bloqueos de DM). Sin acceso al original se
+  responde lo mismo que si no existiera.
+- El original se lee **después** de validar el destino; los archivos se copian al final,
+  con todo validado (`POST /media/copy` en discordia-media): el reenviado tiene sus
+  propios archivos. Los GIF de GIPHY se reusan. Un archivo que ya no está se omite.
+- No lleva `content`, `attachments`, `gif`, `poll` ni `replyToMessageId` propios.
+- No menciona a nadie: `mentions`, `mentionedRoles` y `mentionsEveryone` quedan vacíos
+  aunque el texto copiado tenga `<@id>` (no se vuelve a notificar).
+- El filtro de palabras del servidor destino aplica al texto copiado (`422 blocked_words`).
+- No se reenvían avisos del sistema, encuestas ni mensajes borrados.
+- El reenviado **no se edita** (`400 forwarded_message_not_editable`); se puede borrar,
+  fijar, responder y reaccionar como cualquiera.
+- Reintento con el mismo `clientMsgId`: devuelve el ya creado (las copias nuevas se borran).
+
+### `forwarded`
+
+```jsonc
+// Message.forwarded
+{
+  "source": {                    // null si no se muestra el origen
+    "serverId": "uuid",
+    "serverName": "Discordia",    // se guardan al reenviar: quien lo recibe puede
+    "channelId": "uuid",          // no estar en ese servidor. Pueden faltar si
+    "channelName": "general",     // servers no los mandó.
+    "messageId": "timeuuid"       // el original
+  }
+}
+```
+
+- `source` es `null` si quien reenvió eligió no mostrarlo (`showSource: false`) **o si
+  el original es de un chat privado**: el origen de un DM nunca se muestra, aunque se
+  pida `showSource: true`.
+- Viaja en el historial, en el envío, en `message.created` (WS y RabbitMQ), en los
+  fijados y en los DMs. Un mensaje borrado no la trae.
+
+| Status | `code` | Cuándo |
+| --- | --- | --- |
+| `400` | `invalid_forward` | `forward` mal formado, sin o con los dos orígenes, o junto con contenido propio |
+| `400` | `message_not_forwardable` | aviso del sistema, encuesta, o sin nada que reenviar |
+| `404` | `forward_source_not_found` | no existe, está borrado o quien reenvía no lo puede ver |
+| `503` | `media_unavailable` | media no pudo copiar los archivos |
 
 ## Endpoints REST
 
@@ -573,6 +642,7 @@ Al conectar el WebSocket, el server primero valida contra el endpoint de `discor
 - Un array `permissions` ausente o malformado se trata como vacío para escritura: nunca se infiere `SEND_MESSAGES` de `allowed`. La lectura conserva la semántica de `allowed`.
 - Servers no disponible, timeout de 5 segundos, respuesta HTTP inesperada o cuerpo inválido: falla cerrado, conservando la respuesta HTTP 500 existente. Una denegación de permisos devuelve 403. No hay persistencia ni publicación en estos casos.
 - `serverId`: si viene y es un UUID, los handlers de mensajes (enviar, editar, eliminar) lo agregan a sus eventos. El adaptador tolera su ausencia en versiones anteriores.
+- `serverName` / `channelName` (opcionales, solo con `allowed: true`): se guardan al reenviar un mensaje mostrando su origen (ver [Reenviar](#reenviar)).
 - `timedOutUntil` (opcional, ISO 8601): solo viene mientras el usuario está aislado. Se usa para responder `403 member_timed_out` al crear, editar y reaccionar (ver [Aislamiento temporal](#aislamiento-temporal-timeout)). Un valor inválido se ignora.
 - Socket.IO solo entrega mensajes; no hay un evento de cliente para crearlos. DM mantiene su autorización separada. No se implementa invalidación nueva de sockets abiertos.
 - `SKIP_MEMBERSHIP_CHECK=true` conserva el bypass explícito de desarrollo (lectura y envío, sin consultar Servers); debe estar desactivado para aplicar permisos reales.

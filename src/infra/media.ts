@@ -61,3 +61,29 @@ export const deleteMediaObjects = async (objectKeys: readonly string[]): Promise
     }),
   );
 };
+
+/**
+ * Copia un adjunto en el storage (POST /media/copy) y devuelve la key nueva, o
+ * null si el original ya no existe. Lo usa el reenvío de mensajes: el reenviado
+ * tiene su propia copia, así borrar uno no le saca el archivo al otro.
+ */
+export const copyMediaObject = async (objectKey: string): Promise<string | null> => {
+  let response: Response;
+  try {
+    response = await fetch(new URL('/media/copy', config.mediaServiceUrl), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ object_key: objectKey }),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+  } catch (error) {
+    throw new MediaUnavailableError(`media copy failed: ${(error as Error).message}`);
+  }
+  if (response.status === 404) return null;
+  if (!response.ok) throw new MediaUnavailableError(`media returned ${response.status}`);
+  const body = (await response.json()) as Record<string, unknown>;
+  if (typeof body.object_key !== 'string' || !body.object_key.startsWith('attachment/')) {
+    throw new MediaUnavailableError('invalid media copy response');
+  }
+  return body.object_key;
+};
