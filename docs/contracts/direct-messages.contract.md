@@ -50,6 +50,9 @@ Adjuntos: los dos envíos aceptan `attachments: [{ "url": "...", "name": "foto.p
 (hasta 10; JPG, PNG, WebP, PDF, MP4, WebM o MOV de hasta 10 MB), con las mismas reglas y errores que
 los mensajes de canal (ver [Adjuntos](mensajeria.contract.md#adjuntos)). Con al menos
 un adjunto, `content` puede ser `""`. Se validan después de comprobar al destinatario.
+GIFs: en lugar de `attachments`, `gif: { "id": "<id de GIPHY>" }` (ver
+[GIFs](mensajeria.contract.md#gifs)). Se guarda como adjunto con `kind: "gif"` y
+`content` también puede ser `""`.
 El destinatario se obtiene de sus participantes; ningún campo adicional cambia
 los participantes. No se admite enviarse mensajes a uno mismo. Messaging consulta
 `GET /users?ids=<recipientId>` directamente a Users con el token del solicitante;

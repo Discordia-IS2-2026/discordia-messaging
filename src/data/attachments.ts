@@ -1,6 +1,7 @@
 import { types } from 'cassandra-driver';
 
 import { config } from '../config/index.js';
+import { getGif, GiphyUnavailableError } from '../infra/giphy.js';
 import { getMediaObject, MediaUnavailableError } from '../infra/media.js';
 
 /**
@@ -16,7 +17,29 @@ export interface MessageAttachment {
   contentType: string;
   /** Tamaño real según el storage. */
   sizeBytes: number;
+  /**
+   * GIF de GIPHY (ver "GIFs" en el contrato): no vive en media, `url` es el MP4
+   * de GIPHY. Ausente en un archivo subido. Los clientes viejos lo ven como video.
+   */
+  kind?: 'gif';
+  provider?: 'giphy';
+  /** id de GIPHY. */
+  providerId?: string;
+  /** Cuadro fijo, para poster o reduced motion. */
+  stillUrl?: string;
+  /** GIF animado de 200 px de alto (mobile: el Image de RN no reproduce MP4). */
+  gifUrl?: string;
+  width?: number;
+  height?: number;
 }
+
+/** Lo que manda el cliente para un GIF: el id que le devolvió /gifs/*. */
+export interface GifRef {
+  id: string;
+}
+
+// Los ids de GIPHY son alfanuméricos (ej. "3o7TKSjRrfIPjeiVyM").
+const GIPHY_ID_RE = /^[A-Za-z0-9]{1,64}$/;
 
 /** Mismas reglas que discordia-media para el purpose "attachment" (config.py). */
 export const ATTACHMENT_TYPES: readonly string[] = [
@@ -134,6 +157,53 @@ export const resolveAttachments = async (raw: unknown): Promise<MessageAttachmen
       return { url: ref.url, name: ref.name, contentType: found.contentType, sizeBytes: found.sizeBytes };
     }),
   );
+};
+
+/**
+ * Valida la forma de `gif` (sin red). Ausente o null = sin GIF. Un GIF va solo:
+ * no se combina con archivos (el llamador valida que no haya encuesta).
+ */
+export const parseGifRef = (raw: unknown, attachmentCount: number): GifRef | null => {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new AttachmentError(400, 'invalid_gif', 'gif must be an object');
+  const { id } = raw as { id?: unknown };
+  if (typeof id !== 'string' || !GIPHY_ID_RE.test(id)) {
+    throw new AttachmentError(400, 'invalid_gif', 'gif id must be a GIPHY id');
+  }
+  if (attachmentCount > 0) {
+    throw new AttachmentError(400, 'invalid_gif', 'a gif cannot be sent with attachments');
+  }
+  return { id };
+};
+
+/**
+ * Resuelve el GIF contra GIPHY: las URLs y medidas salen de GIPHY, no del
+ * cliente (así nadie manda una URL cualquiera como si fuera un GIF).
+ */
+export const resolveGif = async (ref: GifRef): Promise<MessageAttachment> => {
+  let gif;
+  try {
+    gif = await getGif(ref.id);
+  } catch (error) {
+    if (error instanceof GiphyUnavailableError) {
+      throw new AttachmentError(503, error.code, 'cannot validate the gif right now');
+    }
+    throw error;
+  }
+  if (!gif) throw new AttachmentError(400, 'gif_not_found', 'the gif does not exist or is not allowed');
+  return {
+    kind: 'gif',
+    provider: 'giphy',
+    providerId: gif.id,
+    url: gif.url,
+    name: gif.title,
+    contentType: 'video/mp4',
+    sizeBytes: gif.sizeBytes,
+    stillUrl: gif.stillUrl,
+    gifUrl: gif.gifUrl,
+    width: gif.width,
+    height: gif.height,
+  };
 };
 
 /**
