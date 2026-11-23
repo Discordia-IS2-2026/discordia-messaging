@@ -288,6 +288,44 @@ Eliminar el mensaje devuelve `attachments: []` y no llama a media: el archivo es
 | `400` | `gif_not_found` | GIPHY no tiene ese id, o supera el rating |
 | `503` | `gifs_unavailable` / `giphy_unavailable` | igual que en la búsqueda |
 
+## Emojis personalizados
+
+Los emojis de un servidor los guarda `discordia-servers` (`ServerEmoji`; ver
+`servers-api.md`, "Emojis personalizados de un servidor"). En el texto de un
+mensaje y como `{emoji}` de una reacción viajan con el formato de Discord:
+
+- `<:nombre:id>` estático, `<a:nombre:id>` animado (GIF).
+- `nombre`: 2 a 32 letras sin tildes, números o `_`; `id`: UUID.
+- El token más largo mide 73 caracteres: el límite de `{emoji}` en las
+  reacciones pasó de 64 a **80**.
+
+Al **enviar** o **editar** un mensaje (canal o directo), si el texto trae algún
+token, messaging llama a `GET /internal/emojis?ids={csv}&userId={autor}` en
+servers, que devuelve solo los que el autor puede usar ahora (activos, de un
+servidor no suspendido del que es miembro). Después:
+
+- Los utilizables se reescriben con su nombre y marca de animado reales.
+- Los demás (eliminados, de servidores ajenos, inexistentes) quedan como texto
+  `:nombre:`. El mensaje **se envía igual**: CA3 de la US pide que no estén
+  disponibles para mensajes nuevos, no que se rechace el mensaje.
+- Los mensajes ya guardados no se tocan: el contenido histórico conserva el
+  token y los clientes lo dibujan con `GET /servers/emojis?ids=` (incluye los
+  eliminados).
+
+Al **reaccionar** (`PUT .../reactions/{emoji}`, canal o directo) con un token,
+messaging hace la misma consulta. Si el emoji no está disponible para el
+usuario, o el token no coincide exactamente (otro nombre, otra marca de
+animado), responde **`422 unknown_emoji`** y no guarda nada. Quitar una
+reacción (`DELETE`) no consulta: se puede quitar una reacción con un emoji ya
+eliminado. Un emoji Unicode nunca llama a servers.
+
+Si servers no responde: **`503 emoji_lookup_unavailable`** (falla cerrado, no
+se guarda nada). Con `SKIP_MEMBERSHIP_CHECK=true` (dev sin servers) todos los
+tokens quedan como texto.
+
+Fuera de alcance: las reglas de Premium (animados y emojis de otros servidores
+sin Premium) son solo UX en el cliente; messaging no consulta billing.
+
 ## Endpoints REST
 
 Base: `/` dentro de `discordia-messaging` (enrutado por el gateway).
@@ -437,6 +475,7 @@ DELETE /channels/{channelId}/messages/{messageId}/reactions/{emoji}
   `GET /messages/{messageId}/reactions`.
 - `403` sin permiso de reaccionar en el canal; `404` si el mensaje o canal no existen.
 - `PUT` responde `403` `member_timed_out` si el usuario está aislado temporalmente; `DELETE` (quitar su reacción) sigue permitido.
+- `{emoji}` es un emoji Unicode o un emoji personalizado `<:nombre:id>` / `<a:nombre:id>`, de 1 a 80 caracteres. Uno personalizado que el usuario no puede usar → `422 unknown_emoji` (ver "Emojis personalizados").
 
 ### Aislamiento temporal (timeout)
 

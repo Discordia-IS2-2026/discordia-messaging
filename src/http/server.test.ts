@@ -1318,7 +1318,7 @@ describe('PUT /channels/:channelId/messages/:messageId/reactions/:emoji', () => 
 
   it.each([
     ['sin header de autor', 'missing_author', '', EMOJI],
-    ['emoji inválido', 'invalid_emoji', AUTHOR, 'x'.repeat(65)],
+    ['emoji inválido', 'invalid_emoji', AUTHOR, 'x'.repeat(81)],
   ])('rechaza con 400: %s', async (_name, code, userId, emoji) => {
     const res = await request(app)
       .put(`/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(emoji)}`)

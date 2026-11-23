@@ -1,4 +1,6 @@
 import { Router } from 'express';
+import { MAX_REACTION_EMOJI_LENGTH } from '../data/custom-emojis.js';
+import { applyCustomEmojis, CustomEmojiLookupError, isReactionEmojiUsable } from '../infra/custom-emojis.js';
 import type { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 
@@ -134,8 +136,10 @@ export const createDirectRouter = (): Router => {
     const attachments = gifRef
       ? [await resolveGif(gifRef)]
       : attachmentCount > 0 ? await resolveAttachments(body.attachments) : [];
+    // Emojis personalizados: solo los de servidores del autor y no eliminados (CA3).
+    const content = await applyCustomEmojis(body.content as string, userId);
     const result = await sendDirectMessage({
-      authorId: userId, recipientId, content: body.content, clientMsgId: body.clientMsgId, attachments,
+      authorId: userId, recipientId, content, clientMsgId: body.clientMsgId, attachments,
     });
     res.status(result.wasReplayed ? 200 : 201).json(result.message);
   };
@@ -190,7 +194,9 @@ export const createDirectRouter = (): Router => {
     const content: unknown = req.body?.content;
     if (!validContent(content)) throw new DirectError(400, 'invalid_content', 'content must have 1 to 2000 characters');
     const { conversationId, messageId, userId } = ids(req, res);
-    const message = await editDirectMessage(conversationId, messageId, userId, content);
+    const message = await editDirectMessage(
+      conversationId, messageId, userId, await applyCustomEmojis(content, userId),
+    );
     await publishDirectEvent('dm.updated', () => ({
       conversation: res.locals.directConversation as DirectConversation, message,
     }));
@@ -273,10 +279,14 @@ export const createDirectRouter = (): Router => {
   for (const method of ['put', 'delete'] as const) {
     router[method](`${messagePath}/reactions/:emoji`, async (req, res) => {
       const emoji = req.params.emoji;
-      if (typeof emoji !== 'string' || emoji.length < 1 || emoji.length > 64) {
-        throw new DirectError(400, 'invalid_emoji', 'emoji must have 1 to 64 characters');
+      if (typeof emoji !== 'string' || emoji.length < 1 || emoji.length > MAX_REACTION_EMOJI_LENGTH) {
+        throw new DirectError(400, 'invalid_emoji', `emoji must have 1 to ${MAX_REACTION_EMOJI_LENGTH} characters`);
       }
       const { conversationId, messageId, userId } = ids(req, res);
+      // Quitar una reacción vieja siempre se puede; agregar, solo con un emoji disponible.
+      if (method === 'put' && !(await isReactionEmojiUsable(emoji, userId))) {
+        throw new DirectError(422, 'unknown_emoji', 'this custom emoji is not available');
+      }
       const changed = await changeDirectReaction(conversationId, messageId, userId, emoji, method === 'put');
       if (changed) {
         await publishDirectEvent(method === 'put' ? 'dm.reaction.added' : 'dm.reaction.removed', async () => ({
@@ -290,6 +300,8 @@ export const createDirectRouter = (): Router => {
   router.use((error: unknown, _req: Request, res: Response, next: NextFunction) => {
     if (error instanceof DirectError || error instanceof AttachmentError) {
       fail(res, error.status, error.code, error.message);
+    } else if (error instanceof CustomEmojiLookupError) {
+      fail(res, 503, 'emoji_lookup_unavailable', 'custom emojis cannot be validated right now');
     } else if (error instanceof InvalidCursorError) {
       fail(res, 400, 'invalid_cursor', error.message);
     } else next(error);
