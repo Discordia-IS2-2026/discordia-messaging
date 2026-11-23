@@ -13,6 +13,15 @@ import {
   type MessageAttachment,
 } from '../data/attachments.js';
 import { isChannelDeleted } from '../data/channels.js';
+import {
+  copyForwardAttachments,
+  discardForwardCopies,
+  ForwardError,
+  loadForwardSource,
+  parseForwardRef,
+  type ForwardRef,
+  type ForwardSnapshot,
+} from '../data/forward.js';
 import { recordActivityMessage } from '../data/activity.js';
 import { purgeMessage } from '../data/purge.js';
 import { addReaction, getReactions, removeReaction } from '../data/reactions.js';
@@ -34,6 +43,7 @@ import {
   deleteMessage,
   editMessage,
   ForbiddenMessageActionError,
+  ForwardedNotEditableError,
   getMessageForReport,
   PollNotEditableError,
   createSystemMessage,
@@ -218,7 +228,15 @@ export const createApp = (): Express => {
       return;
     }
 
-    const { clientMsgId, replyToMessageId, mentionReplied, attachments, gif: rawGif, poll: rawPoll } = req.body as {
+    const {
+      clientMsgId,
+      replyToMessageId,
+      mentionReplied,
+      attachments,
+      gif: rawGif,
+      poll: rawPoll,
+      forward: rawForward,
+    } = req.body as {
       clientMsgId?: unknown;
       content?: unknown;
       replyToMessageId?: unknown;
@@ -226,9 +244,28 @@ export const createApp = (): Express => {
       attachments?: unknown;
       gif?: unknown;
       poll?: unknown;
+      forward?: unknown;
     };
     if (typeof clientMsgId !== 'string' || clientMsgId.length === 0) {
       sendError(res, 400, 'invalid_client_msg_id', 'clientMsgId is required');
+      return;
+    }
+    // Reenviar: el texto y los adjuntos salen del original (después de la
+    // membresía); el pedido no trae contenido propio.
+    let forwardRef: ForwardRef | null;
+    try {
+      const ownContent = (req.body as { content?: unknown }).content;
+      forwardRef = parseForwardRef(
+        rawForward,
+        (ownContent !== undefined && ownContent !== null && ownContent !== '') ||
+          (Array.isArray(attachments) && attachments.length > 0) ||
+          (rawGif !== undefined && rawGif !== null) ||
+          (rawPoll !== undefined && rawPoll !== null) ||
+          (replyToMessageId !== undefined && replyToMessageId !== null),
+      );
+    } catch (forwardError) {
+      if (!(forwardError instanceof ForwardError)) throw forwardError;
+      sendError(res, forwardError.status, forwardError.code, forwardError.message);
       return;
     }
     // Encuesta: el mensaje no lleva texto propio; content es la pregunta (así la
@@ -256,7 +293,7 @@ export const createApp = (): Express => {
         return;
       }
     }
-    const content = poll ? poll.question : (req.body as { content?: unknown }).content;
+    const rawContent = poll ? poll.question : forwardRef ? '' : (req.body as { content?: unknown }).content;
     // Adjuntos: primero la forma (sin red). El texto puede quedar vacío si hay
     // al menos uno; el tipo y el tamaño reales se validan después contra media.
     // Un GIF cuenta como adjunto (el texto puede quedar vacío) y va sin archivos.
@@ -272,7 +309,7 @@ export const createApp = (): Express => {
       }
       throw attachmentError;
     }
-    if (!isValidMessageContent(content, attachmentCount + (gifRef ? 1 : 0))) {
+    if (!isValidMessageContent(rawContent, attachmentCount + (gifRef ? 1 : 0) + (forwardRef ? 1 : 0))) {
       sendError(
         res,
         400,
@@ -323,7 +360,33 @@ export const createApp = (): Express => {
         return;
       }
 
+      // El original se lee después de la membresía del destino: sin acceso al
+      // canal destino no se revela nada del original.
+      let forward: ForwardSnapshot | null = null;
+      if (forwardRef) {
+        try {
+          forward = await loadForwardSource(forwardRef, authorId);
+        } catch (forwardError) {
+          if (!(forwardError instanceof ForwardError)) throw forwardError;
+          sendError(res, forwardError.status, forwardError.code, forwardError.message);
+          return;
+        }
+      }
+      const content = forward ? forward.content : rawContent;
+
+      // El filtro del servidor destino aplica también al texto reenviado.
       if (rejectBlockedWords(res, poll ? pollText(poll) : content, membership.blockedWords)) return;
+
+      // Los archivos se copian recién ahora, con todo lo demás validado.
+      if (forward) {
+        try {
+          forward = await copyForwardAttachments(forward);
+        } catch (forwardError) {
+          if (!(forwardError instanceof ForwardError)) throw forwardError;
+          sendError(res, forwardError.status, forwardError.code, forwardError.message);
+          return;
+        }
+      }
 
       // El mensaje citado se valida después de la membresía: sin acceso al canal
       // no se revela si un id existe. Tiene que ser del mismo canal y no borrado.
@@ -365,7 +428,8 @@ export const createApp = (): Express => {
       // sin actualizar o SKIP_MEMBERSHIP_CHECK) no hay contra qué validar, así
       // que quedan vacías. resolveMentions es fail-soft: nunca lanza.
       // Una encuesta no menciona a nadie (como en Discord).
-      const userCandidates = poll ? [] : extractMentionedUserIds(content, authorId);
+      // Un reenvío tampoco: es una copia, no vuelve a avisar a los mencionados.
+      const userCandidates = poll || forward ? [] : extractMentionedUserIds(content, authorId);
       // Responder con mención (default): el autor del original pasa por la misma
       // validación que una mención escrita (tiene que seguir siendo miembro).
       if (
@@ -376,8 +440,8 @@ export const createApp = (): Express => {
       ) {
         userCandidates.push(replyTo.authorId);
       }
-      const roleCandidates = poll ? [] : extractMentionedRoleIds(content);
-      const everyoneCandidate = poll ? false : extractMentionsEveryone(content);
+      const roleCandidates = poll || forward ? [] : extractMentionedRoleIds(content);
+      const everyoneCandidate = poll || forward ? false : extractMentionsEveryone(content);
       const resolved =
         (userCandidates.length > 0 || roleCandidates.length > 0 || everyoneCandidate) &&
         membership.serverId
@@ -388,18 +452,28 @@ export const createApp = (): Express => {
             })
           : { userIds: [], roleIds: [], everyone: false };
 
-      const { message, wasReplayed } = await sendMessage({
-        channelId,
-        authorId,
-        content,
-        clientMsgId,
-        mentions: resolved.userIds,
-        mentionedRoles: resolved.roleIds,
-        mentionsEveryone: resolved.everyone,
-        replyTo,
-        poll,
-        attachments: resolvedAttachments,
-      });
+      let sent: Awaited<ReturnType<typeof sendMessage>>;
+      try {
+        sent = await sendMessage({
+          channelId,
+          authorId,
+          content,
+          clientMsgId,
+          mentions: resolved.userIds,
+          mentionedRoles: resolved.roleIds,
+          mentionsEveryone: resolved.everyone,
+          replyTo,
+          poll,
+          attachments: forward ? forward.attachments : resolvedAttachments,
+          forwarded: forward?.forwarded ?? null,
+        });
+      } catch (failure) {
+        if (forward) await discardForwardCopies(forward.attachments);
+        throw failure;
+      }
+      const { message, wasReplayed } = sent;
+      // Reintento de un reenvío ya procesado: las copias nuevas no se usaron.
+      if (forward && wasReplayed) await discardForwardCopies(forward.attachments);
 
       if (await discardIfChannelDeleted(channelId, message.messageId)) {
         sendError(res, 404, 'channel_deleted', 'channel has been deleted');
@@ -424,6 +498,7 @@ export const createApp = (): Express => {
             replyTo: message.replyTo ?? null,
             poll: message.poll ?? null,
             attachments: message.attachments ?? [],
+            ...(message.forwarded ? { forwarded: message.forwarded } : {}),
             edited: message.edited,
             deleted: message.deleted,
             createdAt: message.createdAt,
@@ -543,6 +618,10 @@ export const createApp = (): Express => {
         }
         if (error instanceof SystemMessageNotEditableError) {
           sendError(res, 400, 'system_message_not_editable', error.message);
+          return;
+        }
+        if (error instanceof ForwardedNotEditableError) {
+          sendError(res, 400, 'forwarded_message_not_editable', error.message);
           return;
         }
         if (error instanceof ForbiddenMessageActionError) {

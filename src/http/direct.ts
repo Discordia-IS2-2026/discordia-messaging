@@ -12,6 +12,9 @@ import {
   listDirectConversations, pinDirectMessage, sendDirectMessage, createDirectSystemMessage,
 } from '../data/direct.js';
 import { deleteDirectPin, listDirectPins } from '../data/direct-pins.js';
+import {
+  copyForwardAttachments, discardForwardCopies, ForwardError, loadForwardSource, parseForwardRef,
+} from '../data/forward.js';
 import type { DirectConversation, DirectMessage } from '../data/direct.js';
 import { InvalidCursorError } from '../data/history.js';
 import { isTokenRevoked } from '../infra/revocation.js';
@@ -112,6 +115,7 @@ export const createDirectRouter = (): Router => {
     const userId = res.locals.directUserId as string;
     const body = req.body as {
       recipientId?: unknown; content?: unknown; clientMsgId?: unknown; attachments?: unknown; gif?: unknown;
+      forward?: unknown;
     } | undefined;
     const recipientId = conversation
       ? conversation.participantIds.find((id) => id !== userId)!
@@ -119,9 +123,17 @@ export const createDirectRouter = (): Router => {
     if (!UUID_RE.test(recipientId)) throw new DirectError(400, 'invalid_recipient', 'recipientId must be a uuid');
     if (recipientId === userId) throw new DirectError(400, 'invalid_recipient', 'choose another user');
     // Shape first (no network); the text may be empty only with attachments or a gif.
+    // Reenviar: el texto y los adjuntos salen del original, el pedido no trae propios.
+    const forwardRef = parseForwardRef(
+      body?.forward,
+      (body?.content !== undefined && body?.content !== null && body?.content !== '') ||
+        (Array.isArray(body?.attachments) && body.attachments.length > 0) ||
+        (body?.gif !== undefined && body?.gif !== null),
+    );
     const attachmentCount = parseAttachmentRefs(body?.attachments).length;
     const gifRef = parseGifRef(body?.gif, attachmentCount);
-    if (!isValidMessageContent(body?.content, attachmentCount + (gifRef ? 1 : 0))) {
+    const ownContent = forwardRef ? '' : body?.content;
+    if (!isValidMessageContent(ownContent, attachmentCount + (gifRef ? 1 : 0) + (forwardRef ? 1 : 0))) {
       throw new DirectError(
         400, 'invalid_content', 'content must have 1 to 2000 characters (or be empty with attachments or a gif)',
       );
@@ -130,13 +142,30 @@ export const createDirectRouter = (): Router => {
       throw new DirectError(400, 'invalid_client_msg_id', 'clientMsgId must have 1 to 200 characters');
     }
     await recipientExists(recipientId, req.header('authorization')!);
+    // El original, con los archivos copiados (el reenviado tiene los suyos).
+    const forward = forwardRef
+      ? await copyForwardAttachments(await loadForwardSource(forwardRef, userId))
+      : null;
     // Real type and size from the storage (CA2/CA3), not what the client declared.
-    const attachments = gifRef
-      ? [await resolveGif(gifRef)]
-      : attachmentCount > 0 ? await resolveAttachments(body.attachments) : [];
-    const result = await sendDirectMessage({
-      authorId: userId, recipientId, content: body.content, clientMsgId: body.clientMsgId, attachments,
-    });
+    const attachments = forward
+      ? forward.attachments
+      : gifRef ? [await resolveGif(gifRef)]
+        : attachmentCount > 0 ? await resolveAttachments(body!.attachments) : [];
+    let result: Awaited<ReturnType<typeof sendDirectMessage>>;
+    try {
+      result = await sendDirectMessage({
+        authorId: userId, recipientId, content: forward ? forward.content : ownContent,
+        clientMsgId: body.clientMsgId, attachments, forwarded: forward?.forwarded ?? null,
+      });
+    } catch (error) {
+      if (forward) await discardForwardCopies(forward.attachments);
+      throw error;
+    }
+    // Reintento de un reenvío: valen los adjuntos guardados, las copias nuevas sobran.
+    if (forward) {
+      const kept = new Set((result.message.attachments ?? []).map((attachment) => attachment.url));
+      await discardForwardCopies(forward.attachments.filter((attachment) => !kept.has(attachment.url)));
+    }
     res.status(result.wasReplayed ? 200 : 201).json(result.message);
   };
 
@@ -288,7 +317,7 @@ export const createDirectRouter = (): Router => {
     });
   }
   router.use((error: unknown, _req: Request, res: Response, next: NextFunction) => {
-    if (error instanceof DirectError || error instanceof AttachmentError) {
+    if (error instanceof DirectError || error instanceof AttachmentError || error instanceof ForwardError) {
       fail(res, error.status, error.code, error.message);
     } else if (error instanceof InvalidCursorError) {
       fail(res, 400, 'invalid_cursor', error.message);

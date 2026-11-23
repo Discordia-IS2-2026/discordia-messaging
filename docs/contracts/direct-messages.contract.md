@@ -53,6 +53,10 @@ un adjunto, `content` puede ser `""`. Se validan después de comprobar al destin
 GIFs: en lugar de `attachments`, `gif: { "id": "<id de GIPHY>" }` (ver
 [GIFs](mensajeria.contract.md#gifs)). Se guarda como adjunto con `kind: "gif"` y
 `content` también puede ser `""`.
+Reenviar: en lugar de `content`, `forward: { messageId, channelId | conversationId, showSource }`
+(ver [Reenviar](mensajeria.contract.md#reenviar)). El mensaje trae `forwarded`; si el
+original es de un chat privado, `forwarded.source` es siempre `null`. Un reenviado no
+se edita (`400 forwarded_message_not_editable`).
 El destinatario se obtiene de sus participantes; ningún campo adicional cambia
 los participantes. No se admite enviarse mensajes a uno mismo. Messaging consulta
 `GET /users?ids=<recipientId>` directamente a Users con el token del solicitante;

@@ -5,6 +5,7 @@ import { types } from 'cassandra-driver';
 
 import { config } from '../config/index.js';
 import type { Poll } from '../data/polls.js';
+import type { ForwardedInfo } from '../data/forward.js';
 import type { MessageAttachment } from '../data/attachments.js';
 import type { Message } from '../data/messages.js';
 import type { ReplyReference } from '../data/replies.js';
@@ -160,6 +161,8 @@ export interface MessageCreatedEventPayload {
   poll: Poll | null;
   /** Archivos adjuntos ([] si no tiene), validados contra discordia-media. */
   attachments: MessageAttachment[];
+  /** Solo si es un reenvío (src/data/forward.ts). */
+  forwarded?: ForwardedInfo;
   edited: boolean;
   deleted: boolean;
   createdAt: string;
