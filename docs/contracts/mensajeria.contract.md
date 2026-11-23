@@ -207,6 +207,87 @@ Errores al enviar (canal y DM):
 
 En los `4xx` no se persiste nada ni se publica ningún evento.
 
+## GIFs
+
+Los GIFs salen de **GIPHY**. El archivo no se copia a media: se sirve desde la CDN de GIPHY, como piden sus términos. La API key la tiene solo messaging (`GIPHY_API_KEY`), nunca el cliente.
+
+### Buscar (picker)
+
+```
+GET /gifs/trending?limit=24&offset=0
+GET /gifs/search?q=gato&limit=24&offset=0
+```
+
+Requieren `Authorization: Bearer <access token>`. `q` tiene de 1 a 50 caracteres, `limit` va de 1 a 50 (default 24) y `offset` de 0 a 4999 (default 0). El rating máximo (`GIPHY_RATING`, default `pg-13`) y el idioma (`GIPHY_LANG`, default `es`) los fija el servidor.
+
+```jsonc
+{
+  "results": [
+    {
+      "id": "3o7TKSjRrfIPjeiVyM",   // lo que se manda al enviar
+      "title": "Dancing Cat GIF",
+      "url": "https://media2.giphy.com/.../giphy.mp4",       // MP4 original (en el mensaje)
+      "previewUrl": "https://media2.giphy.com/.../200.mp4",  // MP4 de 200 px de alto (grilla)
+      "stillUrl": "https://media2.giphy.com/.../giphy_s.gif", // cuadro fijo
+      "gifUrl": "https://media2.giphy.com/.../200.gif",       // GIF animado de 200 px (mobile)
+      "previewGifUrl": "https://media2.giphy.com/.../100.gif", // GIF de 100 px (grilla de mobile)
+      "width": 480,
+      "height": 270,
+      "sizeBytes": 123456
+    }
+  ],
+  "next": 24   // offset de la página siguiente, o null
+}
+```
+
+En la web los GIFs se muestran como `<video autoplay loop muted playsinline>` con el MP4. Mobile usa `gifUrl` / `previewGifUrl` con `Image`. El picker tiene que mostrar el atributo "Powered by GIPHY".
+
+| Status | `code` | Cuándo |
+| --- | --- | --- |
+| `400` | `invalid_query` | `q`, `limit` u `offset` fuera de rango, o repetidos |
+| `401` | `unauthorized` | sin token o token revocado |
+| `503` | `gifs_unavailable` | messaging no tiene `GIPHY_API_KEY` |
+| `503` | `giphy_unavailable` | GIPHY no responde, rechaza la key o se agotó la cuota |
+
+### Enviar
+
+Canal y DM aceptan `"gif": { "id": "<id de GIPHY>" }` en lugar de `attachments`. El `content` es opcional (puede ser `""`).
+
+- **El cliente solo manda el id.** Messaging pide el GIF a GIPHY (`GET /v1/gifs/{id}`) y toma de ahí las URLs y las medidas. No se aceptan URLs del cliente.
+- Un GIF por mensaje. No se puede combinar con `attachments` ni con `poll`.
+- Se valida **después** del permiso del canal (o del destinatario), como los adjuntos.
+- Un GIF cuyo rating supere `GIPHY_RATING` se rechaza aunque el id exista (la búsqueda filtra por rating, el GET por id no).
+
+El GIF se guarda y se entrega como un **adjunto más** en `attachments`, con `kind: "gif"`. No hay columnas ni eventos nuevos: viaja en el historial, en `message.created` (WS y RabbitMQ) y en los DMs igual que cualquier adjunto. Un cliente que no conoce `kind` lo muestra como un video MP4.
+
+```jsonc
+// Message.attachments de un mensaje con GIF
+[
+  {
+    "kind": "gif",
+    "provider": "giphy",
+    "providerId": "3o7TKSjRrfIPjeiVyM",
+    "url": "https://media2.giphy.com/.../giphy.mp4",
+    "name": "Dancing Cat GIF",         // título de GIPHY ("GIF" si no tiene)
+    "contentType": "video/mp4",
+    "sizeBytes": 123456,
+    "stillUrl": "https://media2.giphy.com/.../giphy_s.gif",
+    "gifUrl": "https://media2.giphy.com/.../200.gif", // mobile: el Image de React Native anima GIFs, no MP4
+    "width": 480,
+    "height": 270
+  }
+]
+```
+
+Eliminar el mensaje devuelve `attachments: []` y no llama a media: el archivo es de GIPHY.
+
+| Status | `code` | Cuándo |
+| --- | --- | --- |
+| `400` | `invalid_gif` | `gif` no es un objeto, el `id` no tiene forma de id de GIPHY, o viene junto con `attachments` |
+| `400` | `invalid_poll` | `gif` junto con `poll` |
+| `400` | `gif_not_found` | GIPHY no tiene ese id, o supera el rating |
+| `503` | `gifs_unavailable` / `giphy_unavailable` | igual que en la búsqueda |
+
 ## Endpoints REST
 
 Base: `/` dentro de `discordia-messaging` (enrutado por el gateway).
@@ -270,13 +351,14 @@ POST /channels/{channelId}/messages
   "content": "texto",
   "replyToMessageId": "timeuuid",  // opcional: responder a ese mensaje (null = mensaje normal)
   "mentionReplied": true,          // opcional, default true (ver Responder mensajes)
-  "attachments": [{ "url": "...", "name": "foto.png" }] // opcional (ver Adjuntos)
+  "attachments": [{ "url": "...", "name": "foto.png" }], // opcional (ver Adjuntos)
+  "gif": { "id": "3o7TKSjRrfIPjeiVyM" } // opcional, en lugar de attachments (ver GIFs)
 }
 ```
 
 - `201` → Message completo. Si el `client_msg_id` ya fue procesado → `200` con el Message original (idempotente, sin duplicar).
-- `400` content inválido (> 2000 chars, o vacío sin adjuntos). `403` sin permiso de enviar en el canal.
-- Adjuntos inválidos: `400`/`422`/`503` (ver [Adjuntos](#adjuntos)).
+- `400` content inválido (> 2000 chars, o vacío sin adjuntos ni GIF). `403` sin permiso de enviar en el canal.
+- Adjuntos inválidos: `400`/`422`/`503` (ver [Adjuntos](#adjuntos)). GIF inválido: `400`/`503` (ver [GIFs](#gifs)).
 - `403` con `code: "member_timed_out"` si el autor está aislado temporalmente (ver [Aislamiento temporal](#aislamiento-temporal-timeout)).
 - `422` `blocked_words`: el content tiene palabras prohibidas en el servidor (ver [Filtro de palabras prohibidas](#filtro-de-palabras-prohibidas)). No se persiste nada.
 - El cliente **no** manda `mentions`: el server las deriva del `content` y las valida (ver [Menciones](#menciones)).

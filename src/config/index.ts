@@ -33,6 +33,18 @@ export interface AppConfig {
    */
   mediaPublicBaseUrl: string | undefined;
   skipMembershipCheck: boolean;
+  /**
+   * GIPHY: búsqueda de GIFs y validación del GIF de un mensaje. Sin apiKey,
+   * /gifs/* responde 503 y los mensajes no aceptan `gif`.
+   */
+  giphy: {
+    apiKey: string | undefined;
+    baseUrl: string;
+    /** Rating máximo (g, pg, pg-13, r). */
+    rating: string;
+    /** Idioma de la búsqueda (código de 2 letras). */
+    lang: string;
+  };
   /** Primer bucket (año*100+mes) que se purga al borrar un canal cuando el evento
    * channel.deleted no trae channelCreatedAt (eventos viejos). */
   purgeFloorBucket: number;
@@ -89,6 +101,12 @@ export const config: AppConfig = {
   mediaServiceUrl: process.env.MEDIA_SERVICE_URL ?? 'http://localhost:8001',
   mediaPublicBaseUrl: process.env.MEDIA_PUBLIC_BASE_URL?.replace(/\/+$/, '') || undefined,
   skipMembershipCheck: boolFromEnv('SKIP_MEMBERSHIP_CHECK', false),
+  giphy: {
+    apiKey: process.env.GIPHY_API_KEY || undefined,
+    baseUrl: (process.env.GIPHY_BASE_URL || 'https://api.giphy.com').replace(/\/+$/, ''),
+    rating: process.env.GIPHY_RATING || 'pg-13',
+    lang: process.env.GIPHY_LANG || 'es',
+  },
   // 202601: antes de que existiera el servicio, así que ningún mensaje queda afuera.
   purgeFloorBucket: intFromEnv('MESSAGING_PURGE_FLOOR_BUCKET', 202601),
   jwtSecret:

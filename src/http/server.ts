@@ -6,7 +6,10 @@ import {
   isValidMessageContent,
   objectKeyForAttachment,
   parseAttachmentRefs,
+  parseGifRef,
   resolveAttachments,
+  resolveGif,
+  type GifRef,
   type MessageAttachment,
 } from '../data/attachments.js';
 import { isChannelDeleted } from '../data/channels.js';
@@ -82,6 +85,7 @@ import { loggerFor } from '../logging/logger.js';
 import { TIMEUUID_RE, UUID_RE } from '../validation.js';
 import { createDirectRouter } from './direct.js';
 import { createActivityRouter } from './activity.js';
+import { createGifsRouter } from './gifs.js';
 import { createSearchRouter } from './search.js';
 
 const logger = loggerFor('http');
@@ -200,6 +204,7 @@ export const createApp = (): Express => {
   app.use(createActivityRouter());
   app.use(createDirectRouter());
   app.use(createSearchRouter());
+  app.use(createGifsRouter());
 
   app.post('/channels/:channelId/messages', async (req: Request<ChannelParams>, res: Response) => {
     const { channelId } = req.params;
@@ -213,12 +218,13 @@ export const createApp = (): Express => {
       return;
     }
 
-    const { clientMsgId, replyToMessageId, mentionReplied, attachments, poll: rawPoll } = req.body as {
+    const { clientMsgId, replyToMessageId, mentionReplied, attachments, gif: rawGif, poll: rawPoll } = req.body as {
       clientMsgId?: unknown;
       content?: unknown;
       replyToMessageId?: unknown;
       mentionReplied?: unknown;
       attachments?: unknown;
+      gif?: unknown;
       poll?: unknown;
     };
     if (typeof clientMsgId !== 'string' || clientMsgId.length === 0) {
@@ -245,13 +251,20 @@ export const createApp = (): Express => {
         sendError(res, 400, 'invalid_poll', 'a poll cannot have attachments');
         return;
       }
+      if (rawGif !== undefined && rawGif !== null) {
+        sendError(res, 400, 'invalid_poll', 'a poll cannot have a gif');
+        return;
+      }
     }
     const content = poll ? poll.question : (req.body as { content?: unknown }).content;
     // Adjuntos: primero la forma (sin red). El texto puede quedar vacío si hay
     // al menos uno; el tipo y el tamaño reales se validan después contra media.
+    // Un GIF cuenta como adjunto (el texto puede quedar vacío) y va sin archivos.
     let attachmentCount: number;
+    let gifRef: GifRef | null;
     try {
       attachmentCount = parseAttachmentRefs(attachments).length;
+      gifRef = parseGifRef(rawGif, attachmentCount);
     } catch (attachmentError) {
       if (attachmentError instanceof AttachmentError) {
         sendError(res, attachmentError.status, attachmentError.code, attachmentError.message);
@@ -259,12 +272,12 @@ export const createApp = (): Express => {
       }
       throw attachmentError;
     }
-    if (!isValidMessageContent(content, attachmentCount)) {
+    if (!isValidMessageContent(content, attachmentCount + (gifRef ? 1 : 0))) {
       sendError(
         res,
         400,
         'invalid_content',
-        'content must be between 1 and 2000 characters (or empty with attachments)',
+        'content must be between 1 and 2000 characters (or empty with attachments or a gif)',
       );
       return;
     }
@@ -335,9 +348,9 @@ export const createApp = (): Express => {
       // Adjuntos contra el storage real, después de la membresía (sin acceso al
       // canal no se revela nada). CA2/CA3: formato o tamaño inválido → 422.
       let resolvedAttachments: MessageAttachment[] = [];
-      if (attachmentCount > 0) {
+      if (attachmentCount > 0 || gifRef) {
         try {
-          resolvedAttachments = await resolveAttachments(attachments);
+          resolvedAttachments = gifRef ? [await resolveGif(gifRef)] : await resolveAttachments(attachments);
         } catch (attachmentError) {
           if (attachmentError instanceof AttachmentError) {
             sendError(res, attachmentError.status, attachmentError.code, attachmentError.message);
