@@ -189,7 +189,8 @@ export interface MessageDeletedEventPayload {
   bucket: number;
   messageId: string;
   authorId: string;
-  content: string;
+  /** Siempre vacío: el texto de un mensaje borrado no se publica. */
+  content: '';
   edited: boolean;
   deleted: boolean;
   createdAt: string;

@@ -407,12 +407,19 @@ export const sendMessage = async ({
 };
 
 export interface EditMessageInput {
+  /** El canal sobre el que se autorizó: el mensaje tiene que ser de ahí. */
+  channelId: string;
   messageId: string;
   authorId: string;
   newContent: string;
 }
 
+/**
+ * null si el mensaje no existe o es de otro canal. Los permisos se evaluaron sobre
+ * `channelId`, así que se compara antes de cualquier escritura.
+ */
 export const editMessage = async ({
+  channelId,
   messageId,
   authorId,
   newContent,
@@ -425,11 +432,10 @@ export const editMessage = async ({
     })
   ).first();
 
-  if (!indexRow) {
+  if (!indexRow || (indexRow.get('channel_id') as types.Uuid).toString() !== channelId) {
     return null;
   }
 
-  const channelId = (indexRow.get('channel_id') as types.Uuid).toString();
   const bucket = indexRow.get('bucket') as number;
   const realAuthorId = (indexRow.get('author_id') as types.Uuid).toString();
 
@@ -500,19 +506,22 @@ export const editMessage = async ({
 };
 
 export interface DeleteMessageInput {
+  /** El canal sobre el que se autorizó: el mensaje tiene que ser de ahí. */
+  channelId: string;
   messageId: string;
   authorId: string;
 }
 
 export interface DeleteMessageResult {
   channelId: string;
-  content: string;
   edited: boolean;
   /** Los adjuntos que tenía: la capa HTTP borra sus archivos en media. */
   attachments: MessageAttachment[];
 }
 
+/** null si el mensaje no existe o es de otro canal (ver editMessage): no escribe nada. */
 export const deleteMessage = async ({
+  channelId,
   messageId,
   authorId,
 }: DeleteMessageInput): Promise<DeleteMessageResult | null> => {
@@ -524,11 +533,10 @@ export const deleteMessage = async ({
     })
   ).first();
 
-  if (!indexRow) {
+  if (!indexRow || (indexRow.get('channel_id') as types.Uuid).toString() !== channelId) {
     return null;
   }
 
-  const channelId = (indexRow.get('channel_id') as types.Uuid).toString();
   const bucket = indexRow.get('bucket') as number;
   const realAuthorId = (indexRow.get('author_id') as types.Uuid).toString();
 
@@ -543,7 +551,6 @@ export const deleteMessage = async ({
       prepare: true,
     })
   ).first();
-  const content = currentRow ? (currentRow.get('content') as string) : '';
   const edited = currentRow ? (currentRow.get('edited') as boolean) : false;
   const attachments = currentRow ? attachmentsFromColumn(currentRow.get('attachments')) : [];
 
@@ -553,7 +560,7 @@ export const deleteMessage = async ({
 
   logger.info({ messageId, channelId, authorId }, 'message deleted (soft)');
 
-  return { channelId, content, edited, attachments };
+  return { channelId, edited, attachments };
 };
 
 /** Lo que discordia-servers guarda de un mensaje reportado (GET /internal/messages/:id). */
