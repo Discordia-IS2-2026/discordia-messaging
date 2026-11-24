@@ -8,6 +8,7 @@ import {
   attachmentsColumn, attachmentsFromColumn, objectKeyForAttachment, type MessageAttachment,
 } from './attachments.js';
 import { bucketFor } from './bucket.js';
+import { embedsColumn, embedsField, type MessageEmbed } from './embeds.js';
 import { decodeMessageCursor, InvalidCursorError, type HistoryDirection } from './history.js';
 import { forwardedField, systemFromColumns, type Message, type SystemMessageInfo } from './messages.js';
 import { forwardedColumn, forwardedFromColumn, type ForwardedInfo } from './forward.js';
@@ -128,6 +129,7 @@ const toMessage = (
     content: deleted ? '' : row.get('content') as string,
     attachments: deleted ? [] : attachmentsFromColumn(row.get('attachments')),
     ...(deleted ? {} : forwardedField(row.get('forwarded'))),
+    ...(deleted ? {} : embedsField(row.get('embeds'))),
     edited: row.get('edited') as boolean, deleted,
     // Solo el historial y los fijados lo saben: el resto de las lecturas no lo trae.
     ...(pinned && !deleted ? { pinned: pinned.has(messageId) } : {}),
@@ -344,6 +346,25 @@ export const editDirectMessage = async (
   );
   if (!result.wasApplied()) throw new DirectError(404, 'not_found', 'message was deleted');
   return getDirectMessage(conversationId, messageId);
+};
+
+/**
+ * Guarda las vistas previas del DM si su texto sigue siendo `content` (ver
+ * setMessageEmbeds). Devuelve false si se editó o borró mientras tanto.
+ */
+export const setDirectMessageEmbeds = async (input: {
+  conversationId: string; messageId: string; content: string; embeds: readonly MessageEmbed[];
+}): Promise<boolean> => {
+  const result = await getCassandraClient().execute(
+    `UPDATE ${keyspace}.direct_messages SET embeds = ?
+      WHERE conversation_id = ? AND bucket = ? AND message_id = ? IF content = ? AND deleted = false`,
+    [
+      embedsColumn(input.embeds), input.conversationId,
+      bucketFor(types.TimeUuid.fromString(input.messageId).getDate()), input.messageId, input.content,
+    ],
+    serialOptions,
+  );
+  return result.wasApplied();
 };
 
 export const deleteDirectMessage = async (conversationId: string, messageId: string, authorId: string) => {

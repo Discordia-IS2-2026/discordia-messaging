@@ -91,6 +91,8 @@ vi.mock('../data/replies.js', async (importOriginal) => ({
   resolveReplyTarget: mocks.resolveReplyTarget,
 }));
 
+const jobs = vi.hoisted(() => ({ scheduleChannelEmbeds: vi.fn() }));
+vi.mock('../jobs/link-embeds.js', () => jobs);
 vi.mock('../infra/rabbitmq.js', () => ({
   publishEvent: mocks.publishEvent,
 }));
@@ -2022,5 +2024,50 @@ describe('POST /channels/:channelId/messages respondiendo un mensaje', () => {
     expect(res.status).toBe(201);
     expect(mocks.resolveReplyTarget).not.toHaveBeenCalled();
     expect(mocks.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ replyTo: null }));
+  });
+});
+
+describe('vista previa de links', () => {
+  beforeEach(() => {
+    jobs.scheduleChannelEmbeds.mockReset();
+    mocks.publishEvent.mockReset();
+    mocks.isChannelDeleted.mockReset();
+    mocks.isChannelDeleted.mockResolvedValue(false);
+    mocks.checkChannelMembership.mockReset();
+    mocks.checkChannelMembership.mockResolvedValue({
+      allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'], serverId: SERVER_ID,
+    });
+    mocks.resolveMentions.mockReset();
+    mocks.resolveMentions.mockResolvedValue({ userIds: [], roleIds: [], everyone: false });
+  });
+
+  it('el envío las agenda sin esperarlas, y un reintento no', async () => {
+    jobs.scheduleChannelEmbeds.mockReturnValue(new Promise(() => {}));
+    mocks.sendMessage.mockResolvedValue({ message: createdMessage, wasReplayed: false });
+    const res = await request(app)
+      .post(`/channels/${CHANNEL}/messages`)
+      .set('x-user-id', AUTHOR)
+      .send({ clientMsgId: 'client-1', content: 'https://a.com' });
+    expect(res.status).toBe(201);
+    expect(jobs.scheduleChannelEmbeds).toHaveBeenCalledWith(createdMessage, SERVER_ID);
+
+    jobs.scheduleChannelEmbeds.mockClear();
+    mocks.sendMessage.mockResolvedValue({ message: createdMessage, wasReplayed: true });
+    await request(app)
+      .post(`/channels/${CHANNEL}/messages`)
+      .set('x-user-id', AUTHOR)
+      .send({ clientMsgId: 'client-1', content: 'https://a.com' });
+    expect(jobs.scheduleChannelEmbeds).not.toHaveBeenCalled();
+  });
+
+  it('la edición las recalcula', async () => {
+    const updated = { ...createdMessage, content: 'https://b.com', edited: true };
+    mocks.editMessage.mockResolvedValue(updated);
+    const res = await request(app)
+      .patch(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`)
+      .set('x-user-id', AUTHOR)
+      .send({ content: 'https://b.com' });
+    expect(res.status).toBe(200);
+    expect(jobs.scheduleChannelEmbeds).toHaveBeenCalledWith(updated, SERVER_ID);
   });
 });

@@ -22,6 +22,8 @@ vi.mock('../data/direct-pins.js', () => ({ listDirectPins: mocks.listDirectPins,
 vi.mock('../data/direct-blocks.js', () => ({ isDirectBlocked: mocks.directBlocked, setDirectBlock: mocks.setBlock }));
 vi.mock('../infra/revocation.js', () => ({ isTokenRevoked: mocks.revoked }));
 vi.mock('../infra/rabbitmq.js', () => ({ publishEvent: mocks.publishEvent }));
+const jobs = vi.hoisted(() => ({ scheduleDirectEmbeds: vi.fn() }));
+vi.mock('../jobs/link-embeds.js', () => jobs);
 import { createApp } from './server.js';
 
 const A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -414,5 +416,22 @@ describe('direct pinned messages', () => {
     mocks.deleteDirectPin.mockResolvedValue(true);
     expect((await request(app).delete(messagePath).set('authorization', token())).status).toBe(204);
     expect(mocks.publishEvent).toHaveBeenCalledWith('dm.unpinned', { conversation, messageId: MESSAGE, userId: A });
+  });
+});
+
+describe('direct message link previews', () => {
+  it('schedules the previews after a new send and after an edit, not on a retry', async () => {
+    await request(app).post('/direct-messages').set('authorization', token())
+      .send({ recipientId: B, content: 'https://a.com', clientMsgId: 'send-1' });
+    expect(jobs.scheduleDirectEmbeds).toHaveBeenCalledWith(message);
+
+    jobs.scheduleDirectEmbeds.mockClear();
+    mocks.sendDirectMessage.mockResolvedValue({ conversation, message, wasReplayed: true, wasCreated: false });
+    await request(app).post('/direct-messages').set('authorization', token())
+      .send({ recipientId: B, content: 'https://a.com', clientMsgId: 'send-1' });
+    expect(jobs.scheduleDirectEmbeds).not.toHaveBeenCalled();
+
+    await request(app).patch(messagePath).set('authorization', token()).send({ content: 'editado' });
+    expect(jobs.scheduleDirectEmbeds).toHaveBeenCalledWith({ ...message, content: 'editado', edited: true });
   });
 });

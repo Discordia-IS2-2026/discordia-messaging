@@ -5,6 +5,7 @@ import { getCassandraClient } from '../infra/cassandra.js';
 import { loggerFor } from '../logging/logger.js';
 import { attachmentsColumn, attachmentsFromColumn, type MessageAttachment } from './attachments.js';
 import { bucketFor } from './bucket.js';
+import { embedsColumn, embedsField, type MessageEmbed } from './embeds.js';
 import { forwardedColumn, forwardedFromColumn, type ForwardedInfo } from './forward.js';
 import { createPoll, getPolls, type Poll, type PollInput } from './polls.js';
 import { getReplyReferences, type ReplyReference } from './replies.js';
@@ -68,6 +69,11 @@ export interface Message {
    * una copia del original; `source` dice de dónde viene, o null si no se muestra.
    */
   forwarded?: ForwardedInfo;
+  /**
+   * Vistas previas de los links del texto (src/data/embeds.ts). Llegan después
+   * del envío, por `message.updated`; ausente equivale a ninguna.
+   */
+  embeds?: MessageEmbed[];
   createdAt: string;
   reactionsCount: number;
   /**
@@ -181,9 +187,18 @@ const INSERT_MESSAGE_BY_ID_CQL = `
 
 const SELECT_MESSAGE_BY_CHANNEL_CQL = `
   SELECT author_id, content, mentions, mentioned_roles, mentions_everyone, reply_to_message_id,
-    has_poll, system_type, attachments, forwarded, edited, deleted
+    has_poll, system_type, attachments, forwarded, embeds, edited, deleted
   FROM ${KEYSPACE}.messages_by_channel
   WHERE channel_id = ? AND bucket = ? AND message_id = ?
+`;
+
+// Solo si el texto sigue siendo el que se usó para armarlas: si el mensaje se
+// editó (o borró) mientras tanto, gana el job de la edición.
+const UPDATE_MESSAGE_EMBEDS_CQL = `
+  UPDATE ${KEYSPACE}.messages_by_channel
+  SET embeds = ?
+  WHERE channel_id = ? AND bucket = ? AND message_id = ?
+  IF content = ? AND deleted = false
 `;
 
 const SELECT_MESSAGE_INDEX_CQL = `
@@ -498,11 +513,30 @@ export const editMessage = async ({
     mentionsEveryone,
     replyTo,
     attachments,
+    ...embedsField(currentRow?.get('embeds')),
     edited: true,
     deleted,
     createdAt: TimeUuid.fromString(messageId).getDate().toISOString(),
     reactionsCount,
   });
+};
+
+/**
+ * Guarda las vistas previas del mensaje si su texto sigue siendo `content`.
+ * Devuelve false si no se guardaron (se editó o borró mientras tanto).
+ */
+export const setMessageEmbeds = async (input: {
+  channelId: string;
+  messageId: string;
+  content: string;
+  embeds: readonly MessageEmbed[];
+}): Promise<boolean> => {
+  const result = await getCassandraClient().execute(
+    UPDATE_MESSAGE_EMBEDS_CQL,
+    [embedsColumn(input.embeds), input.channelId, bucketForMessageId(input.messageId), input.messageId, input.content],
+    { prepare: true },
+  );
+  return result.wasApplied();
 };
 
 export interface DeleteMessageInput {

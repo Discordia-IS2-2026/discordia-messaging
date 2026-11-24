@@ -24,6 +24,7 @@ import { loggerFor } from '../logging/logger.js';
 import { UUID_RE } from '../validation.js';
 import { publishDirectEvent } from '../events/direct.js';
 import { isDirectBlocked, setDirectBlock } from '../data/direct-blocks.js';
+import { scheduleDirectEmbeds } from '../jobs/link-embeds.js';
 
 const logger = loggerFor('direct-http');
 const TIMEUUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-1[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -171,6 +172,8 @@ export const createDirectRouter = (): Router => {
       const kept = new Set((result.message.attachments ?? []).map((attachment) => attachment.url));
       await discardForwardCopies(forward.attachments.filter((attachment) => !kept.has(attachment.url)));
     }
+    // Vista previa de los links: en segundo plano, llega por dm.updated.
+    if (!result.wasReplayed) void scheduleDirectEmbeds(result.message);
     res.status(result.wasReplayed ? 200 : 201).json(result.message);
   };
 
@@ -230,6 +233,7 @@ export const createDirectRouter = (): Router => {
     await publishDirectEvent('dm.updated', () => ({
       conversation: res.locals.directConversation as DirectConversation, message,
     }));
+    void scheduleDirectEmbeds(message);
     res.json(message);
   });
   router.delete(messagePath, async (req, res) => {

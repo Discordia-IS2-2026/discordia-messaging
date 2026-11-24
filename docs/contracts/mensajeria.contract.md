@@ -36,6 +36,7 @@
   "pinned": false,              // fijado en el canal (ver Mensajes fijados); solo en el historial
   "system": { ... },            // solo en avisos del sistema (ver Mensajes fijados)
   "forwarded": { "source": ... }, // solo en mensajes reenviados (ver Reenviar)
+  "embeds": [ ... ],            // vistas previas de los links (ver Vista previa de links); ausente si no hay
   "clientMsgId": "uuid"         // se devuelve para dedupe del reintento
 }
 ```
@@ -395,6 +396,43 @@ Canal (`POST /channels/{channelId}/messages`) y DM (`POST /direct-messages`,
 | `404` | `forward_source_not_found` | no existe, está borrado o quien reenvía no lo puede ver |
 | `503` | `media_unavailable` | media no pudo copiar los archivos |
 
+## Vista previa de links
+
+Cuando el texto de un mensaje (de canal o DM) trae URLs `http(s)`, el servicio arma
+en segundo plano una tarjeta por URL a partir de las etiquetas OpenGraph / Twitter
+Cards (`<title>` y `<meta name="description">` como fallback). El envío y la edición
+**no esperan**: la respuesta y `message.created` salen sin `embeds`, y las tarjetas
+llegan después por `message.updated` (canal) o `dm.updated` (DM).
+
+```jsonc
+// Message.embeds
+[
+  {
+    "type": "link",                 // "image" si la URL es directamente una imagen
+    "url": "https://github.com/",   // la URL tal como está en el mensaje
+    "siteName": "GitHub",           // og:site_name, o el host sin www
+    "title": "GitHub",              // hasta 256 caracteres
+    "description": "...",           // hasta 350 caracteres
+    "image": { "url": "https://...", "width": 1200, "height": 630 } // width/height opcionales
+  }
+]
+```
+
+- Hasta **3** URLs por mensaje, sin repetir y en orden. Una URL entre `<...>` no lleva
+  tarjeta (como en Discord). Las que no se pueden armar no aparecen.
+- **Editar** recalcula: si cambiaron, llega `message.updated` / `dm.updated` con las
+  nuevas; si el texto ya no tiene links, con `embeds: []`.
+- `message.updated` trae `embeds` solo cuando cambiaron. **Ausente: el cliente conserva
+  las que tenía** (una edición sin tarjetas nuevas no las borra).
+- Viaja en el historial, en el mensaje de un DM y en esos eventos. Un mensaje borrado
+  no la trae.
+- Seguridad: el servicio nunca se conecta a la red interna (IPs privadas, loopback,
+  link-local con los metadatos de la nube, CGNAT, multicast), ni siquiera por una
+  redirección o un DNS que resuelva ahí. Solo puertos 80/443, hasta 3 redirecciones,
+  3 s y 512 KB de HTML por URL. Las imágenes las carga el cliente desde su origen.
+- Configuración: `LINK_PREVIEWS_ENABLED` (default `true`), `UNFURL_TIMEOUT_MS`,
+  `UNFURL_MAX_BYTES`.
+
 ## Endpoints REST
 
 Base: `/` dentro de `discordia-messaging` (enrutado por el gateway).
@@ -645,7 +683,7 @@ Exchange `discordia.messaging` (topic), mensajes en JSON con `eventId` para idem
 ```
 
 - `message.created` — nuevo mensaje persistido.
-- `message.updated` — edit (`content`, `edited=true`). Mismos campos que `message.created`, sin `clientMsgId`.
+- `message.updated` — edit (`content`, `edited=true`). Mismos campos que `message.created`, sin `clientMsgId`. También se publica cuando cambian las vistas previas de los links, con `embeds` (ver [Vista previa de links](#vista-previa-de-links)); `edited` refleja el estado del mensaje.
 - `message.deleted` — soft delete (`deleted=true`). Mismos campos que `message.updated`, con `content` siempre `""`: el texto borrado no se publica.
 
 `mentions`, `mentionedRoles`, `mentionsEveryone`, `replyTo` y `attachments` viajan **solo en `message.created`**: editar o eliminar un mensaje no recalcula las menciones ni re-notifica (fuera de alcance, ver ADR-0002). `mentions` incluye a los miembros expandidos de `mentionedRoles` y de `@everyone`.

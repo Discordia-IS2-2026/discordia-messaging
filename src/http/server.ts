@@ -103,6 +103,7 @@ import { createDirectRouter } from './direct.js';
 import { createActivityRouter } from './activity.js';
 import { createGifsRouter } from './gifs.js';
 import { createSearchRouter } from './search.js';
+import { scheduleChannelEmbeds } from '../jobs/link-embeds.js';
 
 const logger = loggerFor('http');
 
@@ -530,6 +531,8 @@ export const createApp = (): Express => {
             'failed to publish message.created event',
           );
         }
+        // Vista previa de los links: en segundo plano, llega por message.updated.
+        void scheduleChannelEmbeds(message, membership.serverId);
       }
 
       res.status(wasReplayed ? 200 : 201).json(message);
@@ -630,6 +633,8 @@ export const createApp = (): Express => {
             'failed to publish message.updated event',
           );
         }
+        // El texto cambió: las vistas previas se recalculan (y se borran si no hay links).
+        void scheduleChannelEmbeds(updated, membership.serverId);
 
         res.status(200).json(updated);
       } catch (error) {
