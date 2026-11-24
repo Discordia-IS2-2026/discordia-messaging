@@ -111,9 +111,14 @@ export async function accessibleSearchChannels(
     ) {
       throw new Error("invalid channel list");
     }
-    const ids = (channels as { id: string; type: string }[])
-      .filter((channel) => channel.type === "TEXT")
-      .map((channel) => channel.id);
+    // Los canales de voz también tienen chat de texto: se buscan igual.
+    const types = new Map(
+      (channels as { id: string; type: string }[]).map((channel) => [
+        channel.id,
+        channel.type,
+      ]),
+    );
+    const ids = [...types.keys()];
     const accessible: string[] = [];
     // The list authorizes server membership, not access to each channel. Always
     // consult effective VIEW_CHANNEL, even if dev skips ordinary history checks.
@@ -145,7 +150,7 @@ export async function accessibleSearchChannels(
             !("serverId" in access) ||
             access.serverId !== serverId ||
             !("channelType" in access) ||
-            access.channelType !== "TEXT" ||
+            access.channelType !== types.get(channelId) ||
             !("permissions" in access) ||
             !Array.isArray(access.permissions) ||
             access.permissions.some(
