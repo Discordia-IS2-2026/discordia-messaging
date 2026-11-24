@@ -646,7 +646,7 @@ Exchange `discordia.messaging` (topic), mensajes en JSON con `eventId` para idem
 
 - `message.created` — nuevo mensaje persistido.
 - `message.updated` — edit (`content`, `edited=true`). Mismos campos que `message.created`, sin `clientMsgId`.
-- `message.deleted` — soft delete (`deleted=true`). Mismos campos que `message.updated`.
+- `message.deleted` — soft delete (`deleted=true`). Mismos campos que `message.updated`, con `content` siempre `""`: el texto borrado no se publica.
 
 `mentions`, `mentionedRoles`, `mentionsEveryone`, `replyTo` y `attachments` viajan **solo en `message.created`**: editar o eliminar un mensaje no recalcula las menciones ni re-notifica (fuera de alcance, ver ADR-0002). `mentions` incluye a los miembros expandidos de `mentionedRoles` y de `@everyone`.
 

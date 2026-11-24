@@ -77,6 +77,7 @@ import { indexSearchDocument } from './search-index.js';
 const CHANNEL = '11111111-2222-3333-4444-555555555555';
 const AUTHOR = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
 const OTHER_AUTHOR = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
+const OTHER_CHANNEL = '66666666-7777-8888-9999-aaaaaaaaaaaa';
 const MESSAGE_ID = types.TimeUuid.fromDate(new Date('2026-09-01T00:00:00.000Z'), 0);
 
 const uuidRow = (value: string): types.Uuid => types.Uuid.fromString(value);
@@ -432,12 +433,29 @@ describe('editMessage', () => {
     state.currentRow = undefined;
     state.countRow = undefined;
     state.executed = [];
+    vi.mocked(indexSearchDocument).mockClear();
+  });
+
+  it('devuelve null sin escribir si el mensaje es de otro canal, aun siendo el autor', async () => {
+    state.indexRow = { channel_id: uuidRow(CHANNEL), bucket: 202609, author_id: uuidRow(AUTHOR) };
+    state.currentRow = { content: 'original', deleted: false };
+
+    await expect(
+      editMessage({
+        channelId: OTHER_CHANNEL,
+        messageId: MESSAGE_ID.toString(),
+        authorId: AUTHOR,
+        newContent: 'x',
+      }),
+    ).resolves.toBeNull();
+    expect(state.executed.every((cql) => cql.includes('SELECT'))).toBe(true);
+    expect(indexSearchDocument).not.toHaveBeenCalled();
   });
 
   it('devuelve null si el mensaje no existe', async () => {
     state.indexRow = undefined;
     await expect(
-      editMessage({ messageId: MESSAGE_ID.toString(), authorId: AUTHOR, newContent: 'x' }),
+      editMessage({ channelId: CHANNEL, messageId: MESSAGE_ID.toString(), authorId: AUTHOR, newContent: 'x' }),
     ).resolves.toBeNull();
   });
 
@@ -449,6 +467,7 @@ describe('editMessage', () => {
     };
     await expect(
       editMessage({
+        channelId: CHANNEL,
         messageId: MESSAGE_ID.toString(),
         authorId: OTHER_AUTHOR,
         newContent: 'x',
@@ -461,7 +480,7 @@ describe('editMessage', () => {
     state.currentRow = { has_poll: true, deleted: false };
 
     await expect(
-      editMessage({ messageId: MESSAGE_ID.toString(), authorId: AUTHOR, newContent: 'x' }),
+      editMessage({ channelId: CHANNEL, messageId: MESSAGE_ID.toString(), authorId: AUTHOR, newContent: 'x' }),
     ).rejects.toBeInstanceOf(PollNotEditableError);
     expect(state.executed.some((cql) => cql.includes('UPDATE'))).toBe(false);
   });
@@ -471,7 +490,7 @@ describe('editMessage', () => {
     state.currentRow = { system_type: 'pin', deleted: false };
 
     await expect(
-      editMessage({ messageId: MESSAGE_ID.toString(), authorId: AUTHOR, newContent: 'x' }),
+      editMessage({ channelId: CHANNEL, messageId: MESSAGE_ID.toString(), authorId: AUTHOR, newContent: 'x' }),
     ).rejects.toBeInstanceOf(SystemMessageNotEditableError);
     expect(state.executed.some((cql) => cql.includes('UPDATE'))).toBe(false);
   });
@@ -481,7 +500,7 @@ describe('editMessage', () => {
     state.currentRow = { forwarded: JSON.stringify({ source: null }), deleted: false };
 
     await expect(
-      editMessage({ messageId: MESSAGE_ID.toString(), authorId: AUTHOR, newContent: 'x' }),
+      editMessage({ channelId: CHANNEL, messageId: MESSAGE_ID.toString(), authorId: AUTHOR, newContent: 'x' }),
     ).rejects.toBeInstanceOf(ForwardedNotEditableError);
     expect(state.executed.some((cql) => cql.includes('UPDATE'))).toBe(false);
   });
@@ -500,6 +519,7 @@ describe('editMessage', () => {
     state.countRow = { count: types.Long.fromNumber(5) };
 
     const result = await editMessage({
+      channelId: CHANNEL,
       messageId: MESSAGE_ID.toString(),
       authorId: AUTHOR,
       newContent: 'nuevo texto',
@@ -526,7 +546,7 @@ describe('editMessage', () => {
     state.indexRow = { channel_id: uuidRow(CHANNEL), bucket: 202609, author_id: uuidRow(AUTHOR) };
     state.currentRow = { deleted: false };
     vi.mocked(indexSearchDocument).mockRejectedValueOnce(new Error('index unavailable'));
-    await expect(editMessage({ messageId: MESSAGE_ID.toString(), authorId: AUTHOR, newContent: 'nuevo' }))
+    await expect(editMessage({ channelId: CHANNEL, messageId: MESSAGE_ID.toString(), authorId: AUTHOR, newContent: 'nuevo' }))
       .rejects.toThrow('index unavailable');
     expect(state.executed.some((cql) => cql.includes('UPDATE') && cql.includes('content'))).toBe(false);
   });
@@ -541,6 +561,7 @@ describe('editMessage', () => {
     state.countRow = { count: types.Long.fromNumber(3) };
 
     const result = await editMessage({
+      channelId: CHANNEL,
       messageId: MESSAGE_ID.toString(),
       authorId: AUTHOR,
       newContent: 'nuevo texto',
@@ -564,9 +585,23 @@ describe('deleteMessage', () => {
     state.executed = [];
   });
 
+  it('devuelve null sin escribir si el mensaje es de otro canal, aun siendo el autor', async () => {
+    state.indexRow = { channel_id: uuidRow(CHANNEL), bucket: 202609, author_id: uuidRow(AUTHOR) };
+    state.currentRow = { content: 'original', edited: false };
+
+    await expect(
+      deleteMessage({
+        channelId: OTHER_CHANNEL,
+        messageId: MESSAGE_ID.toString(),
+        authorId: AUTHOR,
+      }),
+    ).resolves.toBeNull();
+    expect(state.executed.every((cql) => cql.includes('SELECT'))).toBe(true);
+  });
+
   it('devuelve null si el mensaje no existe', async () => {
     state.indexRow = undefined;
-    await expect(deleteMessage({ messageId: MESSAGE_ID.toString(), authorId: AUTHOR })).resolves.toBeNull();
+    await expect(deleteMessage({ channelId: CHANNEL, messageId: MESSAGE_ID.toString(), authorId: AUTHOR })).resolves.toBeNull();
   });
 
   it('rechaza si el autor no coincide', async () => {
@@ -576,7 +611,7 @@ describe('deleteMessage', () => {
       author_id: uuidRow(AUTHOR),
     };
     await expect(
-      deleteMessage({ messageId: MESSAGE_ID.toString(), authorId: OTHER_AUTHOR }),
+      deleteMessage({ channelId: CHANNEL, messageId: MESSAGE_ID.toString(), authorId: OTHER_AUTHOR }),
     ).rejects.toBeInstanceOf(ForbiddenMessageActionError);
   });
 
@@ -588,9 +623,9 @@ describe('deleteMessage', () => {
     };
     state.currentRow = { content: 'a borrar', edited: false };
 
-    const result = await deleteMessage({ messageId: MESSAGE_ID.toString(), authorId: AUTHOR });
+    const result = await deleteMessage({ channelId: CHANNEL, messageId: MESSAGE_ID.toString(), authorId: AUTHOR });
 
-    expect(result).toEqual({ channelId: CHANNEL, content: 'a borrar', edited: false, attachments: [] });
+    expect(result).toEqual({ channelId: CHANNEL, edited: false, attachments: [] });
     expect(state.executed.some((cql) => cql.includes('deleted = true'))).toBe(true);
   });
 });
@@ -636,6 +671,7 @@ describe('editMessage de una respuesta', () => {
     state.countRow = { count: types.Long.fromNumber(0) };
 
     const result = await editMessage({
+      channelId: CHANNEL,
       messageId: MESSAGE_ID.toString(),
       authorId: AUTHOR,
       newContent: 'editada',

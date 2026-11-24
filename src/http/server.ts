@@ -596,11 +596,12 @@ export const createApp = (): Express => {
         if (rejectBlockedWords(res, content, membership.blockedWords)) return;
 
         const updated = await editMessage({
+          channelId,
           messageId,
           authorId,
           newContent: await applyCustomEmojis(content, authorId),
         });
-        if (!updated || updated.channelId !== channelId) {
+        if (!updated) {
           sendError(res, 404, 'not_found', 'message not found');
           return;
         }
@@ -700,8 +701,8 @@ export const createApp = (): Express => {
           return;
         }
 
-        const result = await deleteMessage({ messageId, authorId });
-        if (!result || result.channelId !== channelId) {
+        const result = await deleteMessage({ channelId, messageId, authorId });
+        if (!result) {
           sendError(res, 404, 'not_found', 'message not found');
           return;
         }
@@ -724,7 +725,8 @@ export const createApp = (): Express => {
             bucket: bucketForMessageId(messageId),
             messageId,
             authorId,
-            content: result.content,
+            // El texto borrado no sale del servicio: este evento llega a todo el canal.
+            content: '',
             edited: result.edited,
             deleted: true,
             createdAt: createdAtForMessageId(messageId),
