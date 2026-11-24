@@ -4,6 +4,7 @@ import { config } from '../config/index.js';
 import { getCassandraClient } from '../infra/cassandra.js';
 import { loggerFor } from '../logging/logger.js';
 import { attachmentsFromColumn, type MessageAttachment } from './attachments.js';
+import { embedsFromColumn, type MessageEmbed } from './embeds.js';
 import { forwardedFromColumn, type ForwardedInfo } from './forward.js';
 import { currentBucket, nextBucket, previousBucket } from './bucket.js';
 import {
@@ -79,13 +80,14 @@ interface RawMessage {
   system: SystemMessageInfo | undefined;
   attachments: MessageAttachment[];
   forwarded: ForwardedInfo | undefined;
+  embeds: MessageEmbed[];
   edited: boolean;
   deleted: boolean;
 }
 
 const SELECT_MESSAGES_BASE = `
   SELECT message_id, author_id, content, mentions, mentioned_roles, mentions_everyone,
-    reply_to_message_id, has_poll, system_type, system_ref, attachments, forwarded, edited, deleted
+    reply_to_message_id, has_poll, system_type, system_ref, attachments, forwarded, embeds, edited, deleted
   FROM ${KEYSPACE}.messages_by_channel
   WHERE channel_id = ? AND bucket = ?
 `;
@@ -124,6 +126,7 @@ const rawFromRow = (row: types.Row): RawMessage => ({
   system: systemFromColumns(row.get('system_type'), row.get('system_ref')),
   attachments: attachmentsFromColumn(row.get('attachments')),
   forwarded: forwardedFromColumn(row.get('forwarded')),
+  embeds: embedsFromColumn(row.get('embeds')),
   edited: row.get('edited') as boolean,
   deleted: row.get('deleted') as boolean,
 });
@@ -216,6 +219,7 @@ const toWireMessage = (
     ...(raw.hasPoll ? { poll: polls.get(messageId) ?? null } : {}),
     attachments: raw.attachments,
     ...(raw.forwarded ? { forwarded: raw.forwarded } : {}),
+    ...(raw.embeds.length > 0 ? { embeds: raw.embeds } : {}),
     edited: raw.edited,
     deleted: false,
     pinned: pinned.has(messageId),

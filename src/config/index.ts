@@ -45,6 +45,14 @@ export interface AppConfig {
     /** Idioma de la búsqueda (código de 2 letras). */
     lang: string;
   };
+  /** Vista previa de links (src/infra/unfurl.ts). */
+  linkPreviews: {
+    enabled: boolean;
+    /** Tiempo total para armar una tarjeta, redirecciones incluidas. */
+    timeoutMs: number;
+    /** Cuánto HTML (descomprimido) se lee como máximo. */
+    maxBytes: number;
+  };
   /** Primer bucket (año*100+mes) que se purga al borrar un canal cuando el evento
    * channel.deleted no trae channelCreatedAt (eventos viejos). */
   purgeFloorBucket: number;
@@ -106,6 +114,11 @@ export const config: AppConfig = {
     baseUrl: (process.env.GIPHY_BASE_URL || 'https://api.giphy.com').replace(/\/+$/, ''),
     rating: process.env.GIPHY_RATING || 'pg-13',
     lang: process.env.GIPHY_LANG || 'es',
+  },
+  linkPreviews: {
+    enabled: boolFromEnv('LINK_PREVIEWS_ENABLED', true),
+    timeoutMs: intFromEnv('UNFURL_TIMEOUT_MS', 3000),
+    maxBytes: intFromEnv('UNFURL_MAX_BYTES', 512 * 1024),
   },
   // 202601: antes de que existiera el servicio, así que ningún mensaje queda afuera.
   purgeFloorBucket: intFromEnv('MESSAGING_PURGE_FLOOR_BUCKET', 202601),

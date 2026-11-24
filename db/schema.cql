@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS messages_by_channel (
     system_ref   timeuuid,     -- mensaje al que se refiere el aviso (el fijado)
     attachments  text,         -- JSON [{url, name, contentType, sizeBytes}] (null si no tiene)
     forwarded    text,         -- JSON {"source": {...} | null} si es un reenvío (null si no)
+    embeds       text,         -- JSON [{type, url, title, ...}]: vistas previas de links (null si no tiene)
     edited       boolean,
     deleted      boolean,
     PRIMARY KEY ((channel_id, bucket), message_id)
@@ -142,6 +143,7 @@ CREATE TABLE IF NOT EXISTS direct_messages (
     system_type text, -- aviso del sistema ('pin'); null en los mensajes comunes
     system_ref timeuuid, -- mensaje al que se refiere el aviso (el fijado)
     forwarded text, -- JSON {"source": {...} | null} si es un reenvío (null si no)
+    embeds text, -- JSON [{type, url, title, ...}]: vistas previas de links (null si no tiene)
     edited boolean,
     deleted boolean,
     PRIMARY KEY ((conversation_id, bucket), message_id)

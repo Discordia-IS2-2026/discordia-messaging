@@ -7,6 +7,7 @@ import { config } from '../config/index.js';
 import type { Poll } from '../data/polls.js';
 import type { ForwardedInfo } from '../data/forward.js';
 import type { MessageAttachment } from '../data/attachments.js';
+import type { MessageEmbed } from '../data/embeds.js';
 import type { Message } from '../data/messages.js';
 import type { ReplyReference } from '../data/replies.js';
 import { loggerFor } from '../logging/logger.js';
@@ -180,6 +181,11 @@ export interface MessageUpdatedEventPayload {
   edited: boolean;
   deleted: boolean;
   createdAt: string;
+  /**
+   * Vistas previas de los links, solo si cambiaron (las publica
+   * src/jobs/link-embeds.ts). Ausente: el cliente conserva las que tenía.
+   */
+  embeds?: MessageEmbed[];
   /** Servidor del canal, si check-membership lo devolvió; si no, el campo no va. */
   serverId?: string;
 }
