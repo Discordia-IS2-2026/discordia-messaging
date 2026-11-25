@@ -1673,6 +1673,7 @@ describe('GET /internal/messages/:messageId', () => {
     channelId: CHANNEL,
     authorId: AUTHOR,
     content: 'hola',
+    attachments: [],
     createdAt: '2026-09-01T00:00:00.000Z',
   };
 

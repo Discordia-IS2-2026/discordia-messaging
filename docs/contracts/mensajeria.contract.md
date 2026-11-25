@@ -675,8 +675,10 @@ Lo usa discordia-servers al reportar un mensaje; el gateway no expone
 `x-internal-token` (**401** si falta o no coincide). No chequea membresía:
 quién puede reportar lo decide servers.
 
-- **200** `{ "messageId", "channelId", "authorId", "content", "createdAt" }`
-  con el contenido vigente.
+- **200** `{ "messageId", "channelId", "authorId", "content", "attachments", "createdAt" }`
+  con el contenido vigente. `attachments` es la misma lista que en los mensajes
+  (imágenes, videos, archivos y GIFs; `[]` si no tiene): servers la guarda con el
+  reporte para que el moderador vea lo reportado, aunque `content` sea `""`.
 - **404** si no existe, está borrado (soft delete) o su canal fue borrado.
 - **400** si `messageId` no es un UUID; **500** ante un error de Cassandra.
 

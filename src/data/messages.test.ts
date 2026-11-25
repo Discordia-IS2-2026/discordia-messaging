@@ -744,7 +744,28 @@ describe('getMessageForReport', () => {
       channelId: CHANNEL,
       authorId: AUTHOR,
       content: 'texto editado',
+      attachments: [],
       createdAt: '2026-09-01T00:00:00.000Z',
+    });
+  });
+
+  it('incluye los adjuntos (imágenes, GIFs y archivos) del mensaje', async () => {
+    const ATTACHMENT = {
+      url: 'https://media.example/attachment/a.png',
+      name: 'a.png',
+      contentType: 'image/png',
+      sizeBytes: 10,
+    };
+    state.indexRow = { channel_id: uuidRow(CHANNEL), bucket: 202609, author_id: uuidRow(AUTHOR) };
+    state.currentRow = {
+      author_id: uuidRow(AUTHOR),
+      content: '',
+      attachments: JSON.stringify([ATTACHMENT]),
+      deleted: false,
+    };
+    await expect(getMessageForReport(MESSAGE_ID.toString())).resolves.toMatchObject({
+      content: '',
+      attachments: [ATTACHMENT],
     });
   });
 
