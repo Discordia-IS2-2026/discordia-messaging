@@ -9,6 +9,7 @@ import { componentsColumn, componentsField, componentsFromColumn, type MessageCo
 import { embedsColumn, embedsField, type MessageEmbed } from './embeds.js';
 import { forwardedColumn, forwardedFromColumn, type ForwardedInfo } from './forward.js';
 import { createPoll, getPolls, type Poll, type PollInput } from './polls.js';
+import { indexMessageMedia, unindexMessageMedia } from './media-gallery-index.js';
 import { getReplyReferences, type ReplyReference } from './replies.js';
 import { indexSearchDocument } from './search-index.js';
 
@@ -349,6 +350,12 @@ export const sendMessage = async ({
       content: row.get('content') as string,
       deleted: row.get('deleted') as boolean,
     });
+    await indexMessageMedia({
+      channelId: existing.channelId,
+      messageId: existing.messageId,
+      attachments: attachmentsFromColumn(row.get('attachments')),
+      deleted: row.get('deleted') as boolean,
+    });
 
     return {
       message: redactIfDeleted({
@@ -409,6 +416,7 @@ export const sendMessage = async ({
   logger.info({ clientMsgId, messageId: messageId.toString(), channelId }, 'message sent');
 
   await indexSearchDocument({ channelId, messageId: messageId.toString(), authorId, content });
+  await indexMessageMedia({ channelId, messageId: messageId.toString(), attachments });
 
   return {
     message: {
@@ -718,6 +726,11 @@ export const deleteMessage = async ({
   logger.info(
     { messageId, channelId, authorId: realAuthorId, deletedBy: userId },
     'message deleted (soft)',
+  );
+
+  // Best effort: si falla, la galería igual descarta los eliminados al leer.
+  await unindexMessageMedia({ channelId, messageId, attachments }).catch((error: unknown) =>
+    logger.warn({ err: error, messageId, channelId }, 'media gallery unindex failed'),
   );
 
   return { channelId, authorId: realAuthorId, deletedBy: userId, edited, attachments };

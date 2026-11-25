@@ -4,6 +4,7 @@ import { loggerFor } from '../logging/logger.js';
 import { deleteMediaObjects } from '../infra/media.js';
 import { attachmentsFromColumn, objectKeyForAttachment } from './attachments.js';
 import { bucketFor, currentBucket } from './bucket.js';
+import { purgeChannelMedia } from './media-gallery-index.js';
 import { purgeChannelPins, purgeMessagePin } from './pins.js';
 import { purgePoll } from './polls.js';
 
@@ -115,6 +116,8 @@ export const purgeChannel = async (
   }
   // Los fijados son una sola partición por canal: se borran al final, con los mensajes ya purgados.
   await purgeChannelPins(channelId);
+  // La galería del canal (las filas solo apuntan a mensajes que ya no existen).
+  await purgeChannelMedia(channelId);
 
   logger.info({ channelId, buckets: buckets.length, messages }, 'channel messages purged');
   return { buckets: buckets.length, messages };

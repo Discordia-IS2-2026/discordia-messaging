@@ -219,6 +219,26 @@ CREATE TABLE IF NOT EXISTS message_search_postings (
     PRIMARY KEY ((channel_id, bucket, search_key), created_at, message_id)
 ) WITH CLUSTERING ORDER BY (created_at DESC, message_id DESC);
 
+-- Galería multimedia del servidor (docs/contracts/media-gallery.contract.md).
+-- Una fila por mensaje y pestaña ('image' | 'video' | 'file'; los GIFs no van):
+-- solo ubica el mensaje, los adjuntos se leen de messages_by_channel. Partición
+-- por canal, pestaña y mes, como messages_by_channel.
+CREATE TABLE IF NOT EXISTS media_by_channel (
+    channel_id   uuid,
+    kind         text,
+    bucket       int,
+    message_id   timeuuid,
+    PRIMARY KEY ((channel_id, kind, bucket), message_id)
+) WITH CLUSTERING ORDER BY (message_id DESC);
+
+-- Meses con algo de cada pestaña: la galería no consulta particiones vacías.
+CREATE TABLE IF NOT EXISTS media_buckets_by_channel (
+    channel_id   uuid,
+    kind         text,
+    bucket       int,
+    PRIMARY KEY ((channel_id, kind), bucket)
+) WITH CLUSTERING ORDER BY (bucket DESC);
+
 -- Successful historical backfills survive container recreation and restarts.
 CREATE TABLE IF NOT EXISTS message_search_jobs (
     job text PRIMARY KEY,

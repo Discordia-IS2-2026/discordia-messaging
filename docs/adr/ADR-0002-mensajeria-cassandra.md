@@ -142,6 +142,24 @@ servicio se rompió. Desde entonces:
 
 Reglas completas en `db/README.md`.
 
+### Índices de lectura por servidor (búsqueda y galería)
+
+`messages_by_channel` solo se lee por canal y mes. Las vistas que cruzan los
+canales de un servidor tienen tablas propias, particionadas también por canal y
+mes, que **solo ubican mensajes**: el contenido y el flag `deleted` se leen siempre
+de `messages_by_channel`, y los permisos se piden a Servers en cada página.
+
+- Búsqueda: `message_search_buckets` y `message_search_postings`
+  (`docs/contracts/message-search.contract.md`).
+- Galería multimedia: `media_by_channel ((channel_id, kind, bucket), message_id)` y
+  `media_buckets_by_channel ((channel_id, kind), bucket)`, una fila por mensaje y
+  pestaña (`image`, `video`, `file`; sin GIFs)
+  (`docs/contracts/media-gallery.contract.md`).
+
+Son tablas nuevas, así que las crea el baseline (`CREATE TABLE IF NOT EXISTS`), sin
+migración. Los datos anteriores se cargan con un job de backfill que corre una vez
+por base (`message_search_jobs`).
+
 ## Alternativas descartadas
 
 - **PostgreSQL para mensajes**: ya se usa para los dominios relacionales; no suma diversidad NoSQL que el RNF pide. La paginación por `OFFSET` no escala con volumen de un canal activo, y escalar escritura horizontal requiere sharding manual sin un mecanismo natural para particionar por canal. Queda como candidato solo para el outbox/idempotencia de eventos; se eligió centralizar en Cassandra para mantener una sola tecnología en el servicio.
