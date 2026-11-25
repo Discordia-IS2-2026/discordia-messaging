@@ -742,6 +742,8 @@ export interface MessageForReport {
   channelId: string;
   authorId: string;
   content: string;
+  /** Imágenes, GIFs y archivos del mensaje: el moderador tiene que poder verlos. */
+  attachments: MessageAttachment[];
   createdAt: string;
 }
 
@@ -776,6 +778,7 @@ export const getMessageForReport = async (messageId: string): Promise<MessageFor
     channelId,
     authorId: (row.get('author_id') as types.Uuid).toString(),
     content: row.get('content') as string,
+    attachments: attachmentsFromColumn(row.get('attachments')),
     createdAt: createdAtForMessageId(messageId),
   };
 };
