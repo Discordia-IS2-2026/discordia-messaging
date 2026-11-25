@@ -434,6 +434,38 @@ llegan después por `message.updated` (canal) o `dm.updated` (DM).
 - Configuración: `LINK_PREVIEWS_ENABLED` (default `true`), `UNFURL_TIMEOUT_MS`,
   `UNFURL_MAX_BYTES`.
 
+## Botones (componentes)
+
+Un **bot** (cuenta con el claim `bot` en el JWT; el gateway lo pasa como
+`x-user-bot: true` y pisa el del cliente) puede poner botones en sus mensajes de
+canal, p. ej. el reproductor del bot de música (⏯️ ⏭️).
+
+```jsonc
+// Message.components (solo si tiene)
+[
+  { "type": "button", "id": "music:toggle", "label": "Pausar o reanudar", "emoji": "⏯️" },
+  { "type": "button", "id": "music:skip", "label": "Saltar", "emoji": "⏭️" }
+]
+```
+
+- **Enviar:** `components` en el body de `POST /channels/:id/messages`. Hasta **5**;
+  `id` de 1 a 64 caracteres (`A-Z a-z 0-9 : _ -`) sin repetir; `label` de 1 a 80
+  (texto accesible, y visible si no hay `emoji`); `emoji` opcional. Una cuenta común
+  recibe **403 `components_bot_only`**; una forma inválida, en una encuesta o en un
+  reenvío, **400 `invalid_components`**.
+- **Cambiar o sacar:** `PUT /channels/:id/messages/:messageId/components`
+  `{ "components": [] }`. Solo un bot y solo sobre sus mensajes (403); borrado o
+  inexistente, 404. **No marca el mensaje como editado.** Publica `message.updated`
+  con `components` (vacío si se sacaron). Responde `{ channelId, messageId, components }`.
+- **Tocar un botón:** `POST /channels/:id/messages/:messageId/interactions`
+  `{ "componentId": "music:skip" }`. Hace falta `VIEW_CHANNEL` (y no estar aislado);
+  un botón que el mensaje no tiene (o ya se sacó) es **404 `component_not_found`**.
+  Responde **202** y publica `message.interaction` para el bot: el mensaje no cambia y
+  el resultado lo decide el bot (p. ej. manda un mensaje nuevo).
+- Viajan en el historial, en `message.created` y en `message.updated` (solo si
+  cambiaron; **ausente: el cliente conserva los que tenía**). Un mensaje borrado no
+  los trae. Los DMs no tienen botones.
+
 ## Endpoints REST
 
 Base: `/` dentro de `discordia-messaging` (enrutado por el gateway).
@@ -701,6 +733,7 @@ Exchange `discordia.messaging` (topic), mensajes en JSON con `eventId` para idem
 - `reaction.added` / `reaction.removed` — `{ eventId, type, channelId, messageId, emoji, userId }`.
 - `message.pinned` — se fijó un mensaje: `{ eventId, type, channelId, messageId, userId, pinnedAt, message, systemMessage, serverId? }` (`userId` es quien lo fijó; `message` es el Message completo; `systemMessage` es el aviso que quedó en el canal, o `null`).
 - `message.unpinned` — se desfijó (a mano o porque se borró el mensaje): `{ eventId, type, channelId, messageId, userId, serverId? }`.
+- `message.interaction` — alguien tocó un botón: `{ eventId, type, channelId, messageId, messageAuthorId, componentId, userId, createdAt, serverId? }`. **No va a los clientes** (no está en el fanout WS): lo consume el bot autor del mensaje (ver [Botones](#botones-componentes)).
 - `poll.updated` — votos o fin de una encuesta: `{ eventId, type, channelId, messageId, userId, poll, serverId? }`, con la encuesta completa ya actualizada (`userId` es quien votó o la terminó). `message.created` de una encuesta lleva `poll`; el resto de los mensajes, `poll: null`.
 
 ### Consumidos (entrada)

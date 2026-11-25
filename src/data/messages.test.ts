@@ -108,7 +108,7 @@ describe('sendMessage', () => {
       replyTo: replyRef,
     });
 
-    expect(insertParams().at(-3)).toBe(REPLIED);
+    expect(insertParams().at(-4)).toBe(REPLIED);
     expect(result.message.replyTo).toEqual(replyRef);
   });
 
@@ -131,7 +131,7 @@ describe('sendMessage', () => {
     const messageAt = state.executed.findIndex((cql) => cql.includes('INSERT INTO') && cql.includes('messages_by_channel'));
     expect(pollAt).toBeGreaterThan(-1);
     expect(pollAt).toBeLessThan(messageAt);
-    expect(insertParams().at(-4)).toBe(true);
+    expect(insertParams().at(-5)).toBe(true);
     expect(result.message.poll).toMatchObject({
       question: '¿Qué comemos?',
       answers: [{ answerId: 1, text: 'Pizza' }, { answerId: 2, text: 'Empanadas' }],
@@ -148,7 +148,7 @@ describe('sendMessage', () => {
       mentions: [],
     });
 
-    expect(insertParams().at(-4)).toBe(types.unset);
+    expect(insertParams().at(-5)).toBe(types.unset);
     expect(result.message).not.toHaveProperty('poll');
   });
 
@@ -161,7 +161,7 @@ describe('sendMessage', () => {
       mentions: [],
     });
 
-    expect(insertParams().at(-3)).toBe(types.unset);
+    expect(insertParams().at(-4)).toBe(types.unset);
     expect(result.message.replyTo).toBeNull();
   });
 
@@ -214,7 +214,7 @@ describe('sendMessage', () => {
 
     expect(state.executed.find((cql) => cql.includes('INSERT INTO') && cql.includes('messages_by_channel')))
       .toContain('attachments');
-    expect(JSON.parse(insertParams().at(-2) as string)).toEqual([ATTACHMENT]);
+    expect(JSON.parse(insertParams().at(-3) as string)).toEqual([ATTACHMENT]);
     expect(result.message.attachments).toEqual([ATTACHMENT]);
   });
 
@@ -223,7 +223,7 @@ describe('sendMessage', () => {
       channelId: CHANNEL, authorId: AUTHOR, content: 'hola', clientMsgId: 'client-noattach', mentions: [],
     });
 
-    expect(insertParams().at(-2)).toBe(types.unset);
+    expect(insertParams().at(-3)).toBe(types.unset);
     expect(result.message.attachments).toEqual([]);
   });
 
@@ -235,7 +235,7 @@ describe('sendMessage', () => {
 
     expect(state.executed.find((cql) => cql.includes('INSERT INTO') && cql.includes('messages_by_channel')))
       .toContain('forwarded');
-    expect(JSON.parse(insertParams().at(-1) as string)).toEqual(forwarded);
+    expect(JSON.parse(insertParams().at(-2) as string)).toEqual(forwarded);
     expect(result.message.forwarded).toEqual(forwarded);
   });
 
@@ -244,8 +244,27 @@ describe('sendMessage', () => {
       channelId: CHANNEL, authorId: AUTHOR, content: 'hola', clientMsgId: 'client-plain', mentions: [],
     });
 
-    expect(insertParams().at(-1)).toBe(types.unset);
+    expect(insertParams().at(-2)).toBe(types.unset);
     expect(result.message).not.toHaveProperty('forwarded');
+  });
+
+  it('los botones de un bot se guardan como JSON; sin botones la columna no se escribe', async () => {
+    const components = [{ type: 'button' as const, id: 'music:skip', label: 'Saltar', emoji: '⏭️' }];
+    const result = await sendMessage({
+      channelId: CHANNEL, authorId: AUTHOR, content: 'sonando', clientMsgId: 'client-btn', mentions: [], components,
+    });
+
+    expect(JSON.parse(insertParams().at(-1) as string)).toEqual(components);
+    expect(result.message.components).toEqual(components);
+
+    await sendMessage({
+      channelId: CHANNEL, authorId: AUTHOR, content: 'hola', clientMsgId: 'client-nobtn', mentions: [],
+    });
+    const inserts = state.executed
+      .map((cql, index) => (cql.includes('INSERT INTO') && cql.includes('messages_by_channel') ? index : -1))
+      .filter((index) => index >= 0);
+    const lastInsert = inserts[inserts.length - 1]!;
+    expect(state.params[lastInsert]!.at(-1)).toBe(types.unset);
   });
 
   it('el replay de un reenvío devuelve la marca guardada', async () => {
