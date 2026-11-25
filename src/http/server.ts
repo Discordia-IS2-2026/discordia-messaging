@@ -44,10 +44,13 @@ import {
   editMessage,
   ForbiddenMessageActionError,
   ForwardedNotEditableError,
+  getMessageComponents,
   getMessageForReport,
+  MessageDeletedError,
   PollNotEditableError,
   createSystemMessage,
   sendMessage,
+  setMessageComponents,
   SystemMessageNotEditableError,
   type Message,
 } from '../data/messages.js';
@@ -73,6 +76,7 @@ import {
   unpinMessage,
 } from '../data/pins.js';
 import { findBlockedWords } from '../data/word-filter.js';
+import { InvalidComponentsError, parseComponentsInput, type MessageComponent } from '../data/components.js';
 import { MAX_REACTION_EMOJI_LENGTH } from '../data/custom-emojis.js';
 import {
   applyCustomEmojis,
@@ -92,6 +96,7 @@ import { publishEvent } from '../infra/rabbitmq.js';
 import type {
   MessageCreatedEventPayload,
   MessageDeletedEventPayload,
+  MessageInteractionEventPayload,
   MessagePinnedEventPayload,
   MessageUnpinnedEventPayload,
   MessageUpdatedEventPayload,
@@ -112,6 +117,11 @@ const logger = loggerFor('http');
 // derivado de un JWT verificado (gateway / discordia-users) cuando esa
 // integración esté lista. Hoy confía en que quien llama manda este header.
 const AUTHOR_ID_HEADER = 'x-user-id';
+/** Lo pone el gateway (a partir del claim `bot` del JWT) y pisa el del cliente. */
+const BOT_HEADER = 'x-user-bot';
+
+/** La request viene de una cuenta de servicio (un bot): puede poner botones. */
+const isBotRequest = (req: Request): boolean => req.header(BOT_HEADER) === 'true';
 
 interface ErrorBody {
   error: { message: string; code: string; words?: string[]; until?: string };
@@ -248,6 +258,7 @@ export const createApp = (): Express => {
       gif: rawGif,
       poll: rawPoll,
       forward: rawForward,
+      components: rawComponents,
     } = req.body as {
       clientMsgId?: unknown;
       content?: unknown;
@@ -257,6 +268,7 @@ export const createApp = (): Express => {
       gif?: unknown;
       poll?: unknown;
       forward?: unknown;
+      components?: unknown;
     };
     if (typeof clientMsgId !== 'string' || clientMsgId.length === 0) {
       sendError(res, 400, 'invalid_client_msg_id', 'clientMsgId is required');
@@ -306,6 +318,25 @@ export const createApp = (): Express => {
       }
     }
     const rawContent = poll ? poll.question : forwardRef ? '' : (req.body as { content?: unknown }).content;
+    // Botones: solo un bot los pone, y no en encuestas ni reenvíos.
+    let components: MessageComponent[] = [];
+    if (rawComponents !== undefined && rawComponents !== null) {
+      if (!isBotRequest(req)) {
+        sendError(res, 403, 'components_bot_only', 'only bot accounts can send message components');
+        return;
+      }
+      if (poll || forwardRef) {
+        sendError(res, 400, 'invalid_components', 'polls and forwarded messages cannot have components');
+        return;
+      }
+      try {
+        components = parseComponentsInput(rawComponents);
+      } catch (componentsError) {
+        if (!(componentsError instanceof InvalidComponentsError)) throw componentsError;
+        sendError(res, 400, 'invalid_components', componentsError.message);
+        return;
+      }
+    }
     // Adjuntos: primero la forma (sin red). El texto puede quedar vacío si hay
     // al menos uno; el tipo y el tamaño reales se validan después contra media.
     // Un GIF cuenta como adjunto (el texto puede quedar vacío) y va sin archivos.
@@ -484,6 +515,7 @@ export const createApp = (): Express => {
           poll,
           attachments: forward ? forward.attachments : resolvedAttachments,
           forwarded: forward?.forwarded ?? null,
+          components,
         });
       } catch (failure) {
         if (forward) await discardForwardCopies(forward.attachments);
@@ -517,6 +549,7 @@ export const createApp = (): Express => {
             poll: message.poll ?? null,
             attachments: message.attachments ?? [],
             ...(message.forwarded ? { forwarded: message.forwarded } : {}),
+            ...(message.components ? { components: message.components } : {}),
             edited: message.edited,
             deleted: message.deleted,
             createdAt: message.createdAt,
@@ -661,6 +694,162 @@ export const createApp = (): Express => {
         }
         logger.error({ err: error, channelId, messageId, authorId }, 'editMessage failed');
         sendError(res, 500, 'internal_error', 'unexpected error editing message');
+      }
+    },
+  );
+
+  /** Valida los ids de una ruta de mensaje; si no son válidos ya respondió 400. */
+  const validMessageRoute = (req: Request<MessageParams>, res: Response): string | null => {
+    const userId = extractAuthorId(req);
+    if (!userId) {
+      sendError(res, 400, 'missing_author', `missing ${AUTHOR_ID_HEADER} header`);
+      return null;
+    }
+    if (!UUID_RE.test(req.params.channelId)) {
+      sendError(res, 400, 'invalid_channel_id', 'channelId must be a uuid');
+      return null;
+    }
+    if (!TIMEUUID_RE.test(req.params.messageId)) {
+      sendError(res, 400, 'invalid_message_id', 'messageId must be a message id');
+      return null;
+    }
+    return userId;
+  };
+
+  /**
+   * Cambia los botones de un mensaje propio (un bot). `{ components: [] }` los
+   * saca: así el reproductor viejo deja de ser clickeable cuando cambia la
+   * canción. No marca el mensaje como editado.
+   */
+  app.put(
+    '/channels/:channelId/messages/:messageId/components',
+    async (req: Request<MessageParams>, res: Response) => {
+      const authorId = validMessageRoute(req, res);
+      if (!authorId) return;
+      const { channelId } = req.params;
+      const messageId = req.params.messageId.toLowerCase();
+      if (!isBotRequest(req)) {
+        sendError(res, 403, 'components_bot_only', 'only bot accounts can change message components');
+        return;
+      }
+      let components: MessageComponent[];
+      try {
+        components = parseComponentsInput((req.body as { components?: unknown } | undefined)?.components);
+      } catch (componentsError) {
+        if (!(componentsError instanceof InvalidComponentsError)) throw componentsError;
+        sendError(res, 400, 'invalid_components', componentsError.message);
+        return;
+      }
+
+      try {
+        if (await isChannelDeleted(channelId)) {
+          sendError(res, 404, 'channel_deleted', 'channel has been deleted');
+          return;
+        }
+        const membership = await checkChannelMembership(authorId, channelId);
+        if (!membership.allowed) {
+          sendError(res, 403, 'forbidden', `user ${authorId} is not a member of channel ${channelId}`);
+          return;
+        }
+        const updated = await setMessageComponents({ channelId, messageId, authorId, components });
+        if (!updated) {
+          sendError(res, 404, 'not_found', 'message not found');
+          return;
+        }
+
+        try {
+          const payload: MessageUpdatedEventPayload = {
+            channelId,
+            bucket: bucketForMessageId(messageId),
+            messageId,
+            authorId: updated.authorId,
+            content: updated.content,
+            edited: updated.edited,
+            deleted: false,
+            createdAt: createdAtForMessageId(messageId),
+            components: updated.components,
+            ...serverIdField(membership.serverId),
+          };
+          await publishEvent('message.updated', payload);
+        } catch (publishError) {
+          logger.error({ err: publishError, channelId, messageId }, 'failed to publish message.updated event');
+        }
+
+        res.status(200).json({ channelId, messageId, components: updated.components });
+      } catch (error) {
+        if (error instanceof MessageDeletedError) {
+          sendError(res, 404, 'not_found', 'message not found or deleted');
+          return;
+        }
+        if (error instanceof ForbiddenMessageActionError) {
+          sendError(res, 403, 'forbidden', error.message);
+          return;
+        }
+        logger.error({ err: error, channelId, messageId }, 'setMessageComponents failed');
+        sendError(res, 500, 'internal_error', 'unexpected error updating components');
+      }
+    },
+  );
+
+  /**
+   * Tocar un botón de un mensaje: publica `message.interaction` para el bot que
+   * lo puso (202, no espera su respuesta). Hace falta ver el canal, y un miembro
+   * aislado no puede (como enviar).
+   */
+  app.post(
+    '/channels/:channelId/messages/:messageId/interactions',
+    async (req: Request<MessageParams>, res: Response) => {
+      const userId = validMessageRoute(req, res);
+      if (!userId) return;
+      const { channelId } = req.params;
+      const messageId = req.params.messageId.toLowerCase();
+      const { componentId } = (req.body ?? {}) as { componentId?: unknown };
+      if (typeof componentId !== 'string' || componentId.length === 0 || componentId.length > 64) {
+        sendError(res, 400, 'invalid_component_id', 'componentId is required');
+        return;
+      }
+
+      try {
+        if (await isChannelDeleted(channelId)) {
+          sendError(res, 404, 'channel_deleted', 'channel has been deleted');
+          return;
+        }
+        const membership = await checkChannelMembership(userId, channelId);
+        if (!membership.allowed || !membership.permissions?.includes('VIEW_CHANNEL')) {
+          sendError(res, 403, 'forbidden', `user ${userId} cannot view channel ${channelId}`);
+          return;
+        }
+        const timedOutUntil = timedOutUntilBlockingSend(membership);
+        if (timedOutUntil) {
+          sendMemberTimedOut(res, timedOutUntil);
+          return;
+        }
+        const message = await getMessageComponents(channelId, messageId);
+        if (!message || !message.components.some((component) => component.id === componentId)) {
+          sendError(res, 404, 'component_not_found', 'message or component not found');
+          return;
+        }
+
+        const payload: MessageInteractionEventPayload = {
+          channelId,
+          messageId,
+          messageAuthorId: message.authorId,
+          componentId,
+          userId,
+          createdAt: new Date().toISOString(),
+          ...serverIdField(membership.serverId),
+        };
+        try {
+          await publishEvent('message.interaction', payload);
+        } catch (publishError) {
+          logger.error({ err: publishError, channelId, messageId }, 'failed to publish message.interaction');
+          sendError(res, 503, 'interaction_unavailable', 'could not deliver the interaction, try again');
+          return;
+        }
+        res.status(202).json({ channelId, messageId, componentId });
+      } catch (error) {
+        logger.error({ err: error, channelId, messageId }, 'message interaction failed');
+        sendError(res, 500, 'internal_error', 'unexpected error handling the interaction');
       }
     },
   );

@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS messages_by_channel (
     attachments  text,         -- JSON [{url, name, contentType, sizeBytes}] (null si no tiene)
     forwarded    text,         -- JSON {"source": {...} | null} si es un reenvío (null si no)
     embeds       text,         -- JSON [{type, url, title, ...}]: vistas previas de links (null si no tiene)
+    components   text,         -- JSON [{type, id, label, emoji}]: botones que puso un bot (null si no tiene)
     edited       boolean,
     deleted      boolean,
     deleted_by   uuid,         -- quién lo eliminó (autor o moderador); null si no está eliminado
