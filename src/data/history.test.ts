@@ -303,6 +303,20 @@ describe('getMessages', () => {
       authorId: AUTHOR,
     });
     expect(item?.createdAt).toBeTruthy();
+    expect(item).not.toHaveProperty('byModerator');
+  });
+
+  it.each([
+    ['un moderador', MENTIONED, true],
+    ['el autor', AUTHOR, false],
+  ])('eliminado por %s: byModerator solo si no fue el autor, sin decir quién', async (_name, by, moderated) => {
+    state.messageRows = [[messageRow({ deleted: true, deleted_by: uuidRow(by) })]];
+
+    const item = (await getMessages({ channelId: CHANNEL })).items[0];
+    expect(item?.deleted).toBe(true);
+    expect('byModerator' in item!).toBe(moderated);
+    if (moderated) expect(item?.byModerator).toBe(true);
+    expect(JSON.stringify(item)).not.toContain(MENTIONED);
   });
 
   it('sin mensajes: página vacía con cursores null', async () => {

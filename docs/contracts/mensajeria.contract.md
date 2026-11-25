@@ -25,6 +25,7 @@
   "content": "texto hasta 2000 chars",
   "edited": false,
   "deleted": false,
+  "byModerator": true,          // solo en el historial, si lo eliminó alguien que no es el autor; si no, ausente
   "createdAt": "2026-09-12T15:04:05Z",
   "reactionsCount": 0,          // agregado para UI; se calcula server-side
   "mentions": ["uuid"],         // ids de usuarios mencionados, validados server-side

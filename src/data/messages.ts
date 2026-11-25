@@ -57,6 +57,8 @@ export interface Message {
   attachments?: MessageAttachment[];
   edited: boolean;
   deleted: boolean;
+  /** Solo en el historial y si lo eliminó alguien que no es el autor. */
+  byModerator?: true;
   /**
    * Fijado en el canal (src/data/pins.ts). Lo completa el historial; ausente
    * equivale a `false` (mensajes recién enviados, borrados y DMs).
