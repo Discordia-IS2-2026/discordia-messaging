@@ -116,6 +116,17 @@ describe('resolveMentions', () => {
     );
   });
 
+  it('manda x-internal-token si INTERNAL_SERVICE_TOKEN está definido', async () => {
+    vi.stubEnv('INTERNAL_SERVICE_TOKEN', 'secreto');
+    fetchMock.mockResolvedValueOnce(ok({ userIds: [], roleIds: [] }));
+    await resolveMentions(SERVER_ID, USER_A, { userIds: [USER_A], roleIds: [] });
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ headers: { 'x-user-id': USER_A, 'x-internal-token': 'secreto' } }),
+    );
+    vi.unstubAllEnvs();
+  });
+
   it('omite userIds cuando solo hay roles', async () => {
     fetchMock.mockResolvedValueOnce(ok({ userIds: [USER_A], roleIds: [ROLE_A] }));
     await resolveMentions(SERVER_ID, USER_A, {
