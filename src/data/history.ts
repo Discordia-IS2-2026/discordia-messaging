@@ -83,11 +83,13 @@ interface RawMessage {
   embeds: MessageEmbed[];
   edited: boolean;
   deleted: boolean;
+  deletedBy: string | null;
 }
 
 const SELECT_MESSAGES_BASE = `
   SELECT message_id, author_id, content, mentions, mentioned_roles, mentions_everyone,
-    reply_to_message_id, has_poll, system_type, system_ref, attachments, forwarded, embeds, edited, deleted
+    reply_to_message_id, has_poll, system_type, system_ref, attachments, forwarded, embeds, edited, deleted,
+    deleted_by
   FROM ${KEYSPACE}.messages_by_channel
   WHERE channel_id = ? AND bucket = ?
 `;
@@ -129,6 +131,7 @@ const rawFromRow = (row: types.Row): RawMessage => ({
   embeds: embedsFromColumn(row.get('embeds')),
   edited: row.get('edited') as boolean,
   deleted: row.get('deleted') as boolean,
+  deletedBy: row.get('deleted_by') ? String(row.get('deleted_by')) : null,
 });
 
 const fetchBucketPage = async (
@@ -194,6 +197,7 @@ const toWireMessage = (
       authorId: raw.authorId.toString(),
       edited: raw.edited,
       deleted: true,
+      ...(raw.deletedBy && raw.deletedBy !== raw.authorId.toString() ? { byModerator: true } : {}),
       content: '',
       mentions: [],
       mentionedRoles: [],

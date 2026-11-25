@@ -1107,6 +1107,8 @@ describe('DELETE /channels/:channelId/messages/:messageId', () => {
   it('hace soft delete y publica message.deleted sin el texto borrado', async () => {
     mocks.deleteMessage.mockResolvedValue({
       channelId: CHANNEL,
+      authorId: AUTHOR,
+      deletedBy: AUTHOR,
       edited: false,
       attachments: [],
     });
@@ -1121,6 +1123,8 @@ describe('DELETE /channels/:channelId/messages/:messageId', () => {
       bucket: expect.any(Number),
       messageId: MESSAGE_ID,
       authorId: AUTHOR,
+      deletedBy: AUTHOR,
+      byModerator: false,
       content: '',
       edited: false,
       deleted: true,
@@ -1135,6 +1139,8 @@ describe('DELETE /channels/:channelId/messages/:messageId', () => {
     mocks.checkChannelMembership.mockResolvedValue(membership);
     mocks.deleteMessage.mockResolvedValue({
       channelId: CHANNEL,
+      authorId: AUTHOR,
+      deletedBy: AUTHOR,
       edited: false,
       attachments: [],
     });
@@ -1153,6 +1159,8 @@ describe('DELETE /channels/:channelId/messages/:messageId', () => {
   it('devuelve 204 aunque falle la publicación del evento', async () => {
     mocks.deleteMessage.mockResolvedValue({
       channelId: CHANNEL,
+      authorId: AUTHOR,
+      deletedBy: AUTHOR,
       edited: false,
       attachments: [],
     });
@@ -1625,7 +1633,7 @@ describe('escrituras que compiten con el borrado del canal', () => {
   });
 
   it('DELETE: el soft delete (también un UPDATE) se purga', async () => {
-    mocks.deleteMessage.mockResolvedValue({ channelId: CHANNEL, edited: false, attachments: [] });
+    mocks.deleteMessage.mockResolvedValue({ channelId: CHANNEL, authorId: AUTHOR, deletedBy: AUTHOR, edited: false, attachments: [] });
     const res = await request(app)
       .delete(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`)
       .set('x-user-id', AUTHOR);
@@ -1783,7 +1791,7 @@ describe('aislamiento temporal (member timeout) con el adaptador real de Servers
     mocks.isChannelDeleted.mockResolvedValue(false);
     mocks.sendMessage.mockResolvedValue({ message: storedMessage, wasReplayed: false });
     mocks.editMessage.mockResolvedValue({ ...storedMessage, content: 'editado', edited: true });
-    mocks.deleteMessage.mockResolvedValue({ channelId: CHANNEL, edited: false, attachments: [] });
+    mocks.deleteMessage.mockResolvedValue({ channelId: CHANNEL, authorId: AUTHOR, deletedBy: AUTHOR, edited: false, attachments: [] });
     mocks.addReaction.mockResolvedValue({ added: true });
     mocks.removeReaction.mockResolvedValue({ removed: true });
     mocks.publishEvent.mockResolvedValue(undefined);
@@ -1816,7 +1824,8 @@ describe('aislamiento temporal (member timeout) con el adaptador real de Servers
     expect(mocks.deleteMessage).toHaveBeenCalledWith({
       channelId: CHANNEL,
       messageId: MESSAGE_ID,
-      authorId: AUTHOR,
+      userId: AUTHOR,
+      canManageMessages: false,
     });
     expect((await unreact()).status).toBe(204);
     expect(mocks.removeReaction).toHaveBeenCalledWith({

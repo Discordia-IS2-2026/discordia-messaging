@@ -57,6 +57,8 @@ export interface Message {
   attachments?: MessageAttachment[];
   edited: boolean;
   deleted: boolean;
+  /** Solo en el historial y si lo eliminó alguien que no es el autor. */
+  byModerator?: true;
   /**
    * Fijado en el canal (src/data/pins.ts). Lo completa el historial; ausente
    * equivale a `false` (mensajes recién enviados, borrados y DMs).
@@ -187,7 +189,7 @@ const INSERT_MESSAGE_BY_ID_CQL = `
 
 const SELECT_MESSAGE_BY_CHANNEL_CQL = `
   SELECT author_id, content, mentions, mentioned_roles, mentions_everyone, reply_to_message_id,
-    has_poll, system_type, attachments, forwarded, embeds, edited, deleted
+    has_poll, system_type, attachments, forwarded, embeds, edited, deleted, deleted_by
   FROM ${KEYSPACE}.messages_by_channel
   WHERE channel_id = ? AND bucket = ? AND message_id = ?
 `;
@@ -215,7 +217,7 @@ const UPDATE_MESSAGE_CONTENT_CQL = `
 
 const UPDATE_MESSAGE_DELETED_CQL = `
   UPDATE ${KEYSPACE}.messages_by_channel
-  SET deleted = true
+  SET deleted = true, deleted_by = ?
   WHERE channel_id = ? AND bucket = ? AND message_id = ?
 `;
 
@@ -543,21 +545,33 @@ export interface DeleteMessageInput {
   /** El canal sobre el que se autorizó: el mensaje tiene que ser de ahí. */
   channelId: string;
   messageId: string;
-  authorId: string;
+  /** Quien lo elimina. */
+  userId: string;
+  /** Puede eliminar mensajes ajenos en ese canal (MANAGE_MESSAGES o ADMINISTRATOR). */
+  canManageMessages: boolean;
 }
 
 export interface DeleteMessageResult {
   channelId: string;
+  /** El autor del mensaje: no cambia aunque lo elimine otra persona. */
+  authorId: string;
+  /** Quien lo eliminó. Si ya estaba eliminado, quien lo hizo la primera vez. */
+  deletedBy: string;
   edited: boolean;
   /** Los adjuntos que tenía: la capa HTTP borra sus archivos en media. */
   attachments: MessageAttachment[];
 }
 
-/** null si el mensaje no existe o es de otro canal (ver editMessage): no escribe nada. */
+/**
+ * Lo elimina su autor o quien puede gestionar mensajes en el canal; si no, lanza
+ * ForbiddenMessageActionError. null si el mensaje no existe o es de otro canal (ver
+ * editMessage). En los dos casos no escribe nada.
+ */
 export const deleteMessage = async ({
   channelId,
   messageId,
-  authorId,
+  userId,
+  canManageMessages,
 }: DeleteMessageInput): Promise<DeleteMessageResult | null> => {
   const client = getCassandraClient();
 
@@ -574,9 +588,9 @@ export const deleteMessage = async ({
   const bucket = indexRow.get('bucket') as number;
   const realAuthorId = (indexRow.get('author_id') as types.Uuid).toString();
 
-  if (realAuthorId !== authorId) {
+  if (realAuthorId !== userId && !canManageMessages) {
     throw new ForbiddenMessageActionError(
-      `authorId ${authorId} is not the author of message ${messageId}`,
+      `user ${userId} is not the author of message ${messageId} and cannot manage messages`,
     );
   }
 
@@ -588,13 +602,29 @@ export const deleteMessage = async ({
   const edited = currentRow ? (currentRow.get('edited') as boolean) : false;
   const attachments = currentRow ? attachmentsFromColumn(currentRow.get('attachments')) : [];
 
-  await client.execute(UPDATE_MESSAGE_DELETED_CQL, [channelId, bucket, messageId], {
+  // Reintento sobre uno ya eliminado: no se pisa quién lo hizo. Sin deleted_by (de
+  // antes de esa columna) solo pudo ser su autor.
+  if (currentRow?.get('deleted') === true) {
+    const storedDeletedBy = currentRow.get('deleted_by') as types.Uuid | null | undefined;
+    return {
+      channelId,
+      authorId: realAuthorId,
+      deletedBy: storedDeletedBy ? storedDeletedBy.toString() : realAuthorId,
+      edited,
+      attachments,
+    };
+  }
+
+  await client.execute(UPDATE_MESSAGE_DELETED_CQL, [userId, channelId, bucket, messageId], {
     prepare: true,
   });
 
-  logger.info({ messageId, channelId, authorId }, 'message deleted (soft)');
+  logger.info(
+    { messageId, channelId, authorId: realAuthorId, deletedBy: userId },
+    'message deleted (soft)',
+  );
 
-  return { channelId, edited, attachments };
+  return { channelId, authorId: realAuthorId, deletedBy: userId, edited, attachments };
 };
 
 /** Lo que discordia-servers guarda de un mensaje reportado (GET /internal/messages/:id). */

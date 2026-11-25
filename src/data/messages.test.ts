@@ -579,10 +579,19 @@ describe('editMessage', () => {
 });
 
 describe('deleteMessage', () => {
+  const target = {
+    channelId: CHANNEL,
+    messageId: MESSAGE_ID.toString(),
+    canManageMessages: false,
+  };
+  /** Parámetros del UPDATE que marca el borrado. */
+  const deletedParams = () =>
+    state.params[state.executed.findIndex((cql) => cql.includes('deleted = true'))];
   beforeEach(() => {
     state.indexRow = undefined;
     state.currentRow = undefined;
     state.executed = [];
+    state.params = [];
   });
 
   it('devuelve null sin escribir si el mensaje es de otro canal, aun siendo el autor', async () => {
@@ -590,18 +599,14 @@ describe('deleteMessage', () => {
     state.currentRow = { content: 'original', edited: false };
 
     await expect(
-      deleteMessage({
-        channelId: OTHER_CHANNEL,
-        messageId: MESSAGE_ID.toString(),
-        authorId: AUTHOR,
-      }),
+      deleteMessage({ ...target, channelId: OTHER_CHANNEL, userId: AUTHOR, canManageMessages: true }),
     ).resolves.toBeNull();
     expect(state.executed.every((cql) => cql.includes('SELECT'))).toBe(true);
   });
 
   it('devuelve null si el mensaje no existe', async () => {
     state.indexRow = undefined;
-    await expect(deleteMessage({ channelId: CHANNEL, messageId: MESSAGE_ID.toString(), authorId: AUTHOR })).resolves.toBeNull();
+    await expect(deleteMessage({ ...target, userId: AUTHOR })).resolves.toBeNull();
   });
 
   it('rechaza si el autor no coincide', async () => {
@@ -611,8 +616,37 @@ describe('deleteMessage', () => {
       author_id: uuidRow(AUTHOR),
     };
     await expect(
-      deleteMessage({ channelId: CHANNEL, messageId: MESSAGE_ID.toString(), authorId: OTHER_AUTHOR }),
+      deleteMessage({ ...target, userId: OTHER_AUTHOR }),
     ).rejects.toBeInstanceOf(ForbiddenMessageActionError);
+    expect(deletedParams()).toBeUndefined();
+  });
+
+  it('quien gestiona mensajes elimina uno ajeno sin cambiar el autor', async () => {
+    state.indexRow = { channel_id: uuidRow(CHANNEL), bucket: 202609, author_id: uuidRow(AUTHOR) };
+    state.currentRow = { content: 'ajeno', edited: true, deleted: false };
+
+    await expect(
+      deleteMessage({ ...target, userId: OTHER_AUTHOR, canManageMessages: true }),
+    ).resolves.toEqual({
+      channelId: CHANNEL,
+      authorId: AUTHOR,
+      deletedBy: OTHER_AUTHOR,
+      edited: true,
+      attachments: [],
+    });
+    expect(deletedParams()).toEqual([OTHER_AUTHOR, CHANNEL, 202609, MESSAGE_ID.toString()]);
+  });
+
+  it.each([
+    ['con deleted_by guardado', uuidRow(OTHER_AUTHOR), OTHER_AUTHOR],
+    ['eliminado antes de la columna: fue su autor', null, AUTHOR],
+  ])('repetir el borrado no pisa quién lo eliminó (%s)', async (_name, deletedBy, expected) => {
+    state.indexRow = { channel_id: uuidRow(CHANNEL), bucket: 202609, author_id: uuidRow(AUTHOR) };
+    state.currentRow = { content: 'x', edited: false, deleted: true, deleted_by: deletedBy };
+
+    const result = await deleteMessage({ ...target, userId: AUTHOR });
+    expect(result?.deletedBy).toBe(expected);
+    expect(deletedParams()).toBeUndefined();
   });
 
   it('hace soft delete y devuelve el resultado', async () => {
@@ -623,10 +657,16 @@ describe('deleteMessage', () => {
     };
     state.currentRow = { content: 'a borrar', edited: false };
 
-    const result = await deleteMessage({ channelId: CHANNEL, messageId: MESSAGE_ID.toString(), authorId: AUTHOR });
+    const result = await deleteMessage({ ...target, userId: AUTHOR });
 
-    expect(result).toEqual({ channelId: CHANNEL, edited: false, attachments: [] });
-    expect(state.executed.some((cql) => cql.includes('deleted = true'))).toBe(true);
+    expect(result).toEqual({
+      channelId: CHANNEL,
+      authorId: AUTHOR,
+      deletedBy: AUTHOR,
+      edited: false,
+      attachments: [],
+    });
+    expect(deletedParams()).toEqual([AUTHOR, CHANNEL, 202609, MESSAGE_ID.toString()]);
   });
 });
 

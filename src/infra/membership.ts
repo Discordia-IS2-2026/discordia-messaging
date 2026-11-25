@@ -133,7 +133,7 @@ export const checkChannelMembership = async (
   if (config.skipMembershipCheck) {
     return {
       allowed: true,
-      permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES', 'PIN_MESSAGES'],
+      permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES', 'PIN_MESSAGES', 'MANAGE_MESSAGES'],
       blockedWords: [],
     };
   }
@@ -167,6 +167,15 @@ export const timedOutUntilBlockingSend = (
   membership.allowed && !membership.permissions.includes('SEND_MESSAGES')
     ? membership.timedOutUntil
     : undefined;
+
+/**
+ * Puede eliminar mensajes de cualquier miembro en ese canal. Servers ya resuelve rol,
+ * overrides y owner; ADMINISTRATOR lo incluye (por si servers no conoce MANAGE_MESSAGES).
+ */
+export const canManageMessages = (membership: MembershipCheckResult): boolean =>
+  membership.allowed &&
+  (membership.permissions.includes('MANAGE_MESSAGES') ||
+    membership.permissions.includes('ADMINISTRATOR'));
 
 /**
  * Misma puerta, solo el boolean: la usan el WebSocket (src/ws/server.ts), el

@@ -81,6 +81,7 @@ import {
 } from '../infra/custom-emojis.js';
 import { InvalidReplyTargetError, resolveReplyTarget, type ReplyReference } from '../data/replies.js';
 import {
+  canManageMessages,
   checkChannelMembership,
   requireMembership,
   timedOutUntilBlockingSend,
@@ -668,8 +669,8 @@ export const createApp = (): Express => {
     '/channels/:channelId/messages/:messageId',
     async (req: Request<MessageParams>, res: Response) => {
       const { channelId, messageId } = req.params;
-      const authorId = extractAuthorId(req);
-      if (!authorId) {
+      const userId = extractAuthorId(req);
+      if (!userId) {
         sendError(res, 400, 'missing_author', `missing ${AUTHOR_ID_HEADER} header`);
         return;
       }
@@ -683,30 +684,29 @@ export const createApp = (): Express => {
       }
 
       try {
-        // El contrato permite "autor o moderador con permiso de gestión de
-        // mensajes validado en discordia-servers", pero checkChannelMembership()
-        // solo devuelve membresía (y el serverId), sin rol/permiso — no hay
-        // ninguna fuente de esa info en el repo todavía. Limitación conocida:
-        // hoy este chequeo solo cubre membresía básica; el override de
-        // moderador queda pendiente de que discordia-servers exponga rol.
         const isDeleted = await isChannelDeleted(channelId);
         if (isDeleted) {
           sendError(res, 404, 'channel_deleted', 'channel has been deleted');
           return;
         }
 
-        const membership = await checkChannelMembership(authorId, channelId);
+        const membership = await checkChannelMembership(userId, channelId);
         if (!membership.allowed) {
           sendError(
             res,
             403,
             'forbidden',
-            `user ${authorId} is not a member of channel ${channelId}`,
+            `user ${userId} is not a member of channel ${channelId}`,
           );
           return;
         }
 
-        const result = await deleteMessage({ channelId, messageId, authorId });
+        const result = await deleteMessage({
+          channelId,
+          messageId,
+          userId,
+          canManageMessages: canManageMessages(membership),
+        });
         if (!result) {
           sendError(res, 404, 'not_found', 'message not found');
           return;
@@ -729,7 +729,9 @@ export const createApp = (): Express => {
             channelId: result.channelId,
             bucket: bucketForMessageId(messageId),
             messageId,
-            authorId,
+            authorId: result.authorId,
+            deletedBy: result.deletedBy,
+            byModerator: result.deletedBy !== result.authorId,
             // El texto borrado no sale del servicio: este evento llega a todo el canal.
             content: '',
             edited: result.edited,
@@ -752,7 +754,7 @@ export const createApp = (): Express => {
             const payload: MessageUnpinnedEventPayload = {
               channelId,
               messageId: messageId.toLowerCase(),
-              userId: authorId,
+              userId,
               ...serverIdField(membership.serverId),
             };
             await publishEvent('message.unpinned', payload);
@@ -767,7 +769,7 @@ export const createApp = (): Express => {
           sendError(res, 403, 'forbidden', error.message);
           return;
         }
-        logger.error({ err: error, channelId, messageId, authorId }, 'deleteMessage failed');
+        logger.error({ err: error, channelId, messageId, userId }, 'deleteMessage failed');
         sendError(res, 500, 'internal_error', 'unexpected error deleting message');
       }
     },

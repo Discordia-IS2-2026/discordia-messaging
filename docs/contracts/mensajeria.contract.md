@@ -25,6 +25,7 @@
   "content": "texto hasta 2000 chars",
   "edited": false,
   "deleted": false,
+  "byModerator": true,          // solo en el historial, si lo eliminó alguien que no es el autor; si no, ausente
   "createdAt": "2026-09-12T15:04:05Z",
   "reactionsCount": 0,          // agregado para UI; se calcula server-side
   "mentions": ["uuid"],         // ids de usuarios mencionados, validados server-side
@@ -567,8 +568,15 @@ Si el `content` de un `POST` o un `PATCH` contiene alguna:
 DELETE /channels/{channelId}/messages/{messageId}
 ```
 
-- `204` → soft delete, se propaga `message.deleted`. Autor o moderador (permiso de gestión de mensajes validado en `discordia-servers`).
-- Un miembro aislado temporalmente puede borrar sus mensajes (no suma contenido).
+- `204` → soft delete, se propaga `message.deleted`. Lo puede hacer el autor o quien tenga
+  `MANAGE_MESSAGES` (o `ADMINISTRATOR`) en los permisos efectivos del canal que devuelve
+  `check-membership`. Cualquier otro: `403` `forbidden`, sin cambios.
+- `404` si el mensaje no existe o es de otro canal (se valida antes de escribir).
+- El autor no cambia: quién lo eliminó se guarda aparte (`deleted_by`). Repetir el borrado
+  no lo pisa.
+- `MANAGE_MESSAGES` **no** permite editar mensajes ajenos: editar es solo del autor.
+- Un miembro aislado temporalmente puede borrar sus mensajes (no suma contenido) y, si
+  tiene `MANAGE_MESSAGES`, también los ajenos: el aislamiento no limita moderar.
 
 ### Reacciones (US 48 — F)
 
@@ -684,7 +692,7 @@ Exchange `discordia.messaging` (topic), mensajes en JSON con `eventId` para idem
 
 - `message.created` — nuevo mensaje persistido.
 - `message.updated` — edit (`content`, `edited=true`). Mismos campos que `message.created`, sin `clientMsgId`. También se publica cuando cambian las vistas previas de los links, con `embeds` (ver [Vista previa de links](#vista-previa-de-links)); `edited` refleja el estado del mensaje.
-- `message.deleted` — soft delete (`deleted=true`). Mismos campos que `message.updated`, con `content` siempre `""`: el texto borrado no se publica.
+- `message.deleted` — soft delete (`deleted=true`). Mismos campos que `message.updated`, con `content` siempre `""` (el texto borrado no se publica), más `deletedBy` (uuid de quien lo eliminó) y `byModerator` (`true` si no es el autor). `authorId` es siempre el autor del mensaje.
 
 `mentions`, `mentionedRoles`, `mentionsEveryone`, `replyTo` y `attachments` viajan **solo en `message.created`**: editar o eliminar un mensaje no recalcula las menciones ni re-notifica (fuera de alcance, ver ADR-0002). `mentions` incluye a los miembros expandidos de `mentionedRoles` y de `@everyone`.
 
