@@ -103,6 +103,7 @@ import { TIMEUUID_RE, UUID_RE } from '../validation.js';
 import { createDirectRouter } from './direct.js';
 import { createActivityRouter } from './activity.js';
 import { createGifsRouter } from './gifs.js';
+import { createMediaGalleryRouter } from './media-gallery.js';
 import { createSearchRouter } from './search.js';
 import { scheduleChannelEmbeds } from '../jobs/link-embeds.js';
 
@@ -226,6 +227,7 @@ export const createApp = (): Express => {
   app.use(createActivityRouter());
   app.use(createDirectRouter());
   app.use(createSearchRouter());
+  app.use(createMediaGalleryRouter());
   app.use(createGifsRouter());
 
   app.post('/channels/:channelId/messages', async (req: Request<ChannelParams>, res: Response) => {

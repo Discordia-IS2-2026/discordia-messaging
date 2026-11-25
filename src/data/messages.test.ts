@@ -2,6 +2,10 @@ import { types } from 'cassandra-driver';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('./search-index.js', () => ({ indexSearchDocument: vi.fn().mockResolvedValue(undefined) }));
+vi.mock('./media-gallery-index.js', () => ({
+  indexMessageMedia: vi.fn().mockResolvedValue(undefined),
+  unindexMessageMedia: vi.fn().mockResolvedValue(undefined),
+}));
 
 const REPLIED = '0b1c7e40-c6d1-11f0-8de9-0242ac120002';
 const replyRef = vi.hoisted(() => ({
@@ -73,6 +77,7 @@ import {
   sendMessage,
 } from './messages.js';
 import { indexSearchDocument } from './search-index.js';
+import { indexMessageMedia, unindexMessageMedia } from './media-gallery-index.js';
 
 const CHANNEL = '11111111-2222-3333-4444-555555555555';
 const AUTHOR = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
@@ -283,6 +288,10 @@ describe('sendMessage', () => {
 
     expect(result.wasReplayed).toBe(true);
     expect(result.message.attachments).toEqual([ATTACHMENT]);
+    // El reintento repara la galería si la indexación había fallado.
+    expect(indexMessageMedia).toHaveBeenLastCalledWith({
+      channelId: CHANNEL, messageId: MESSAGE_ID.toString(), attachments: [ATTACHMENT], deleted: false,
+    });
   });
 
   it('un mensaje borrado se entrega sin adjuntos', async () => {
@@ -332,6 +341,9 @@ describe('sendMessage', () => {
     expect(state.executed.some((cql) => cql.includes('messages_by_id'))).toBe(true);
     expect(indexSearchDocument).toHaveBeenLastCalledWith({ channelId: CHANNEL,
       messageId: result.message.messageId, authorId: AUTHOR, content: 'hola' });
+    expect(indexMessageMedia).toHaveBeenLastCalledWith({
+      channelId: CHANNEL, messageId: result.message.messageId, attachments: [],
+    });
   });
 
   it('reproduce (wasReplayed=true) cuando el clientMsgId ya fue procesado', async () => {
@@ -667,6 +679,30 @@ describe('deleteMessage', () => {
       attachments: [],
     });
     expect(deletedParams()).toEqual([AUTHOR, CHANNEL, 202609, MESSAGE_ID.toString()]);
+  });
+
+  it('saca el mensaje de la galería con los adjuntos que tenía', async () => {
+    const ATTACHMENT = {
+      url: 'http://media/attachment/a.png', name: 'a.png', contentType: 'image/png', sizeBytes: 10,
+    };
+    state.indexRow = { channel_id: uuidRow(CHANNEL), bucket: 202609, author_id: uuidRow(AUTHOR) };
+    state.currentRow = { content: '', edited: false, attachments: JSON.stringify([ATTACHMENT]) };
+
+    await deleteMessage({ ...target, userId: AUTHOR });
+
+    expect(unindexMessageMedia).toHaveBeenLastCalledWith({
+      channelId: CHANNEL, messageId: MESSAGE_ID.toString(), attachments: [ATTACHMENT],
+    });
+  });
+
+  it('si sacarlo de la galería falla, el borrado igual responde', async () => {
+    state.indexRow = { channel_id: uuidRow(CHANNEL), bucket: 202609, author_id: uuidRow(AUTHOR) };
+    state.currentRow = { content: 'x', edited: false };
+    vi.mocked(unindexMessageMedia).mockRejectedValueOnce(new Error('cassandra down'));
+
+    await expect(deleteMessage({ ...target, userId: AUTHOR })).resolves.toMatchObject({
+      deletedBy: AUTHOR,
+    });
   });
 });
 

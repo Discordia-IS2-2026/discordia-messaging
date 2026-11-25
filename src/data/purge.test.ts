@@ -27,6 +27,9 @@ vi.mock('../infra/cassandra.js', () => ({
   }),
 }));
 
+const purgeChannelMedia = vi.hoisted(() => vi.fn(async () => undefined));
+vi.mock('./media-gallery-index.js', () => ({ purgeChannelMedia }));
+
 import { config } from '../config/index.js';
 import { bucketsBetween, firstBucketToPurge, purgeChannel, purgeMessage } from './purge.js';
 
@@ -75,6 +78,8 @@ describe('purgeChannel', () => {
     const selects = state.executed.filter(({ cql }) => cql.includes('SELECT'));
     expect(selects.map(({ params }) => params[1])).toEqual([202609, 202610, 202610, 202611]);
     expect(selects[2]!.pageState).toBe('1');
+    // La galería del canal también se purga.
+    expect(purgeChannelMedia).toHaveBeenCalledWith(CHANNEL);
 
     const reactionDeletes = deletes().filter(({ cql }) => cql.includes('reactions_by_message'));
     const indexDeletes = deletes().filter(({ cql }) => cql.includes('messages_by_id'));

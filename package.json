@@ -16,7 +16,8 @@
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "db:migrate": "docker compose exec -T cassandra cqlsh -f /db/schema.cql",
-    "search:backfill": "tsx src/jobs/backfill-search.ts"
+    "search:backfill": "tsx src/jobs/backfill-search.ts",
+    "media:backfill": "tsx src/jobs/backfill-media-gallery.ts"
   },
   "dependencies": {
     "@socket.io/redis-adapter": "^8.3.0",

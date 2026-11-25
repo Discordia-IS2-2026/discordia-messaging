@@ -1,11 +1,9 @@
 import { Router } from "express";
-import jwt from "jsonwebtoken";
 
-import { config } from "../config/index.js";
 import { searchMessages, SearchError } from "../data/search.js";
-import { isTokenRevoked } from "../infra/revocation.js";
 import { loggerFor } from "../logging/logger.js";
 import { UUID_RE } from "../validation.js";
+import { userIdFromAuthorization } from "./access-token.js";
 
 const logger = loggerFor("search-http");
 
@@ -13,23 +11,8 @@ export function createSearchRouter(): Router {
   const router = Router();
   router.get("/messages/search", async (req, res) => {
     try {
-      const authorization = req.header("authorization");
-      let userId: string;
-      try {
-        if (!authorization?.startsWith("Bearer ")) throw new Error();
-        const payload = jwt.verify(authorization.slice(7), config.jwtSecret, {
-          algorithms: ["HS256"],
-        });
-        if (
-          typeof payload === "string" ||
-          payload.type !== "access" ||
-          typeof payload.sub !== "string" ||
-          !UUID_RE.test(payload.sub) ||
-          (await isTokenRevoked(payload.sub, payload.iat))
-        )
-          throw new Error();
-        userId = payload.sub.toLowerCase();
-      } catch {
+      const userId = await userIdFromAuthorization(req.header("authorization"));
+      if (!userId) {
         throw new SearchError(
           401,
           "unauthorized",
