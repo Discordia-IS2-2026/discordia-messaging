@@ -4,6 +4,7 @@ import { config } from '../config/index.js';
 import { getCassandraClient } from '../infra/cassandra.js';
 import { loggerFor } from '../logging/logger.js';
 import { attachmentsFromColumn, type MessageAttachment } from './attachments.js';
+import { componentsFromColumn, type MessageComponent } from './components.js';
 import { embedsFromColumn, type MessageEmbed } from './embeds.js';
 import { forwardedFromColumn, type ForwardedInfo } from './forward.js';
 import { currentBucket, nextBucket, previousBucket } from './bucket.js';
@@ -81,6 +82,7 @@ interface RawMessage {
   attachments: MessageAttachment[];
   forwarded: ForwardedInfo | undefined;
   embeds: MessageEmbed[];
+  components: MessageComponent[];
   edited: boolean;
   deleted: boolean;
   deletedBy: string | null;
@@ -88,8 +90,8 @@ interface RawMessage {
 
 const SELECT_MESSAGES_BASE = `
   SELECT message_id, author_id, content, mentions, mentioned_roles, mentions_everyone,
-    reply_to_message_id, has_poll, system_type, system_ref, attachments, forwarded, embeds, edited, deleted,
-    deleted_by
+    reply_to_message_id, has_poll, system_type, system_ref, attachments, forwarded, embeds, components, edited,
+    deleted, deleted_by
   FROM ${KEYSPACE}.messages_by_channel
   WHERE channel_id = ? AND bucket = ?
 `;
@@ -129,6 +131,7 @@ const rawFromRow = (row: types.Row): RawMessage => ({
   attachments: attachmentsFromColumn(row.get('attachments')),
   forwarded: forwardedFromColumn(row.get('forwarded')),
   embeds: embedsFromColumn(row.get('embeds')),
+  components: componentsFromColumn(row.get('components')),
   edited: row.get('edited') as boolean,
   deleted: row.get('deleted') as boolean,
   deletedBy: row.get('deleted_by') ? String(row.get('deleted_by')) : null,
@@ -224,6 +227,7 @@ const toWireMessage = (
     attachments: raw.attachments,
     ...(raw.forwarded ? { forwarded: raw.forwarded } : {}),
     ...(raw.embeds.length > 0 ? { embeds: raw.embeds } : {}),
+    ...(raw.components.length > 0 ? { components: raw.components } : {}),
     edited: raw.edited,
     deleted: false,
     pinned: pinned.has(messageId),

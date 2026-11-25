@@ -5,6 +5,7 @@ import { getCassandraClient } from '../infra/cassandra.js';
 import { loggerFor } from '../logging/logger.js';
 import { attachmentsColumn, attachmentsFromColumn, type MessageAttachment } from './attachments.js';
 import { bucketFor } from './bucket.js';
+import { componentsColumn, componentsField, componentsFromColumn, type MessageComponent } from './components.js';
 import { embedsColumn, embedsField, type MessageEmbed } from './embeds.js';
 import { forwardedColumn, forwardedFromColumn, type ForwardedInfo } from './forward.js';
 import { createPoll, getPolls, type Poll, type PollInput } from './polls.js';
@@ -77,6 +78,8 @@ export interface Message {
    * del envío, por `message.updated`; ausente equivale a ninguna.
    */
   embeds?: MessageEmbed[];
+  /** Botones del mensaje (src/data/components.ts); solo los pone un bot. */
+  components?: MessageComponent[];
   createdAt: string;
   reactionsCount: number;
   /**
@@ -149,6 +152,7 @@ const redactIfDeleted = (message: Message): Message =>
         poll: null,
         attachments: [],
         forwarded: undefined,
+        components: undefined,
         reactionsCount: 0,
       }
     : message;
@@ -179,8 +183,8 @@ const INSERT_IDEMPOTENCY_CQL = `
 const INSERT_MESSAGE_BY_CHANNEL_CQL = `
   INSERT INTO ${KEYSPACE}.messages_by_channel
     (channel_id, bucket, message_id, author_id, content, mentions, mentioned_roles, mentions_everyone,
-     has_poll, reply_to_message_id, attachments, forwarded, edited, deleted)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, false, false)
+     has_poll, reply_to_message_id, attachments, forwarded, components, edited, deleted)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, false, false)
 `;
 
 const INSERT_MESSAGE_BY_ID_CQL = `
@@ -190,7 +194,7 @@ const INSERT_MESSAGE_BY_ID_CQL = `
 
 const SELECT_MESSAGE_BY_CHANNEL_CQL = `
   SELECT author_id, content, mentions, mentioned_roles, mentions_everyone, reply_to_message_id,
-    has_poll, system_type, attachments, forwarded, embeds, edited, deleted, deleted_by
+    has_poll, system_type, attachments, forwarded, embeds, components, edited, deleted, deleted_by
   FROM ${KEYSPACE}.messages_by_channel
   WHERE channel_id = ? AND bucket = ? AND message_id = ?
 `;
@@ -245,6 +249,8 @@ export interface SendMessageInput {
   attachments?: MessageAttachment[];
   /** Marca del reenvío (src/data/forward.ts): content y attachments son la copia. */
   forwarded?: ForwardedInfo | null;
+  /** Botones ya validados (parseComponentsInput); solo los manda un bot. */
+  components?: MessageComponent[];
 }
 
 /** Encuesta de una fila con has_poll, o null. */
@@ -282,6 +288,7 @@ export const sendMessage = async ({
   poll = null,
   attachments = [],
   forwarded = null,
+  components = [],
 }: SendMessageInput): Promise<SendMessageResult> => {
   const client = getCassandraClient();
   const now = new Date();
@@ -363,6 +370,7 @@ export const sendMessage = async ({
         poll: await pollFromRow(existing.messageId, row.get('has_poll')),
         attachments: attachmentsFromColumn(row.get('attachments')),
         ...forwardedField(row.get('forwarded')),
+        ...componentsField(row.get('components')),
         edited: row.get('edited') as boolean,
         deleted: row.get('deleted') as boolean,
         createdAt: TimeUuid.fromString(existing.messageId).getDate().toISOString(),
@@ -395,6 +403,8 @@ export const sendMessage = async ({
         replyTo ? replyTo.messageId : types.unset,
         attachmentsColumn(attachments),
         forwardedColumn(forwarded),
+        // unset: un mensaje sin botones (casi todos) no deja tombstone.
+        components.length > 0 ? componentsColumn(components) : types.unset,
       ],
       { prepare: true },
     ),
@@ -421,6 +431,7 @@ export const sendMessage = async ({
       ...(createdPoll ? { poll: createdPoll } : {}),
       attachments,
       ...(forwarded ? { forwarded } : {}),
+      ...(components.length > 0 ? { components } : {}),
       edited: false,
       deleted: false,
       createdAt: messageId.getDate().toISOString(),
@@ -524,6 +535,7 @@ export const editMessage = async ({
     replyTo,
     attachments,
     ...embedsField(currentRow?.get('embeds')),
+    ...componentsField(currentRow?.get('components')),
     edited: true,
     deleted,
     createdAt: TimeUuid.fromString(messageId).getDate().toISOString(),
@@ -547,6 +559,90 @@ export const setMessageEmbeds = async (input: {
     { prepare: true },
   );
   return result.wasApplied();
+};
+
+const UPDATE_MESSAGE_COMPONENTS_CQL = `
+  UPDATE ${KEYSPACE}.messages_by_channel
+  SET components = ?
+  WHERE channel_id = ? AND bucket = ? AND message_id = ?
+`;
+
+/** El mensaje está borrado: no se le cambian los botones ni se lo toca (404 en HTTP). */
+export class MessageDeletedError extends Error {
+  constructor(message = 'message was deleted') {
+    super(message);
+    this.name = 'MessageDeletedError';
+  }
+}
+
+export interface MessageComponentsInfo {
+  authorId: string;
+  content: string;
+  edited: boolean;
+  components: MessageComponent[];
+}
+
+/**
+ * Botones actuales de un mensaje del canal. null si no existe, es de otro canal
+ * o está borrado.
+ */
+export const getMessageComponents = async (
+  channelId: string,
+  messageId: string,
+): Promise<MessageComponentsInfo | null> => {
+  const client = getCassandraClient();
+  const indexRow = (await client.execute(SELECT_MESSAGE_INDEX_CQL, [messageId], { prepare: true })).first();
+  if (!indexRow || (indexRow.get('channel_id') as types.Uuid).toString() !== channelId) return null;
+  const row = (
+    await client.execute(SELECT_MESSAGE_BY_CHANNEL_CQL, [channelId, indexRow.get('bucket') as number, messageId], {
+      prepare: true,
+    })
+  ).first();
+  if (!row || row.get('deleted') === true) return null;
+  return {
+    authorId: (row.get('author_id') as types.Uuid).toString(),
+    content: row.get('content') as string,
+    edited: row.get('edited') === true,
+    components: componentsFromColumn(row.get('components')),
+  };
+};
+
+/**
+ * Reemplaza los botones de un mensaje (una lista vacía los saca). Solo su autor;
+ * si no, ForbiddenMessageActionError. null si no existe o es de otro canal;
+ * MessageDeletedError si está borrado. No marca el mensaje como editado.
+ */
+export const setMessageComponents = async (input: {
+  channelId: string;
+  messageId: string;
+  authorId: string;
+  components: readonly MessageComponent[];
+}): Promise<MessageComponentsInfo | null> => {
+  const current = await getMessageComponents(input.channelId, input.messageId);
+  if (!current) {
+    const exists = (
+      await getCassandraClient().execute(SELECT_MESSAGE_INDEX_CQL, [input.messageId], { prepare: true })
+    ).first();
+    if (exists && (exists.get('channel_id') as types.Uuid).toString() === input.channelId) {
+      throw new MessageDeletedError();
+    }
+    return null;
+  }
+  if (current.authorId !== input.authorId.toLowerCase()) {
+    throw new ForbiddenMessageActionError(
+      `authorId ${input.authorId} is not the author of message ${input.messageId}`,
+    );
+  }
+  await getCassandraClient().execute(
+    UPDATE_MESSAGE_COMPONENTS_CQL,
+    [componentsColumn(input.components), input.channelId, bucketForMessageId(input.messageId), input.messageId],
+    { prepare: true },
+  );
+  logger.info(
+    { messageId: input.messageId, channelId: input.channelId, count: input.components.length },
+    'message components updated',
+  );
+  return { ...current, components: [...input.components] };
 };
 
 export interface DeleteMessageInput {

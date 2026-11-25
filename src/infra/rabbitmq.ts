@@ -7,6 +7,7 @@ import { config } from '../config/index.js';
 import type { Poll } from '../data/polls.js';
 import type { ForwardedInfo } from '../data/forward.js';
 import type { MessageAttachment } from '../data/attachments.js';
+import type { MessageComponent } from '../data/components.js';
 import type { MessageEmbed } from '../data/embeds.js';
 import type { Message } from '../data/messages.js';
 import type { ReplyReference } from '../data/replies.js';
@@ -164,6 +165,8 @@ export interface MessageCreatedEventPayload {
   attachments: MessageAttachment[];
   /** Solo si es un reenvío (src/data/forward.ts). */
   forwarded?: ForwardedInfo;
+  /** Botones del mensaje (solo si los puso un bot). */
+  components?: MessageComponent[];
   edited: boolean;
   deleted: boolean;
   createdAt: string;
@@ -186,7 +189,28 @@ export interface MessageUpdatedEventPayload {
    * src/jobs/link-embeds.ts). Ausente: el cliente conserva las que tenía.
    */
   embeds?: MessageEmbed[];
+  /**
+   * Botones del mensaje, solo si cambiaron (PUT .../components; [] = se sacaron).
+   * Ausente: el cliente conserva los que tenía.
+   */
+  components?: MessageComponent[];
   /** Servidor del canal, si check-membership lo devolvió; si no, el campo no va. */
+  serverId?: string;
+}
+
+/**
+ * Alguien tocó un botón de un mensaje (`message.interaction`). No va a los
+ * clientes: lo consume el bot autor del mensaje (p. ej. discordia-music).
+ */
+export interface MessageInteractionEventPayload {
+  channelId: string;
+  messageId: string;
+  /** Autor del mensaje: el bot que tiene que responder. */
+  messageAuthorId: string;
+  componentId: string;
+  /** Quien tocó el botón. */
+  userId: string;
+  createdAt: string;
   serverId?: string;
 }
 
