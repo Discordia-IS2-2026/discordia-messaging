@@ -68,16 +68,9 @@ export const resolveMentions = async (
     `/mentions?${query.toString()}`;
 
   try {
-    const headers: Record<string, string> = {
-      ...(authorId ? { 'x-user-id': authorId } : {}),
-      // Servers exige x-internal-token en /internal/* si INTERNAL_SERVICE_TOKEN está definido.
-      ...(process.env.INTERNAL_SERVICE_TOKEN
-        ? { 'x-internal-token': process.env.INTERNAL_SERVICE_TOKEN }
-        : {}),
-    };
     const response = await fetch(url, {
       signal: AbortSignal.timeout(5000),
-      ...(Object.keys(headers).length > 0 ? { headers } : {}),
+      ...(authorId ? { headers: { 'x-user-id': authorId } } : {}),
     });
     if (response.status !== 200) {
       logger.warn(
