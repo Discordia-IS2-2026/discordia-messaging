@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS messages_by_channel (
     embeds       text,         -- JSON [{type, url, title, ...}]: vistas previas de links (null si no tiene)
     edited       boolean,
     deleted      boolean,
+    deleted_by   uuid,         -- quién lo eliminó (autor o moderador); null si no está eliminado
     PRIMARY KEY ((channel_id, bucket), message_id)
 ) WITH CLUSTERING ORDER BY (message_id DESC);
 

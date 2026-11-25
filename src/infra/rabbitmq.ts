@@ -195,6 +195,10 @@ export interface MessageDeletedEventPayload {
   bucket: number;
   messageId: string;
   authorId: string;
+  /** Quien lo eliminó: el autor o alguien con MANAGE_MESSAGES/ADMINISTRATOR. */
+  deletedBy: string;
+  /** true si quien lo eliminó no es el autor (`authorId`). */
+  byModerator: boolean;
   /** Siempre vacío: el texto de un mensaje borrado no se publica. */
   content: '';
   edited: boolean;
