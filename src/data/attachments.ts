@@ -46,12 +46,22 @@ export const ATTACHMENT_TYPES: readonly string[] = [
   'image/jpeg',
   'image/png',
   'image/webp',
+  'image/gif',
   'application/pdf',
+  'text/plain',
+  'application/zip',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   'video/mp4',
   'video/webm',
   'video/quicktime',
 ];
-export const ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024;
+/**
+ * Tope duro: 50 MB, el máximo de Premium. El límite según el plan (10 MB, o 50 MB con
+ * Premium) lo aplica media al firmar la subida: la URL firmada incluye el Content-Length
+ * declarado, así que el tamaño real que se ve acá es el que media autorizó.
+ */
+export const ATTACHMENT_MAX_BYTES = 50 * 1024 * 1024;
 export const ATTACHMENT_MAX_COUNT = 10;
 export const ATTACHMENT_NAME_MAX_LENGTH = 255;
 
@@ -144,7 +154,7 @@ export const resolveAttachments = async (raw: unknown): Promise<MessageAttachmen
         throw new AttachmentError(
           422,
           'unsupported_attachment_type',
-          `"${ref.name}" has an unsupported format. Allowed: JPG, PNG, WebP, PDF, MP4, WebM and MOV`,
+          `"${ref.name}" has an unsupported format. Allowed: JPG, PNG, WebP, GIF, PDF, TXT, ZIP, DOCX, XLSX, MP4, WebM and MOV`,
         );
       }
       if (found.sizeBytes > ATTACHMENT_MAX_BYTES) {

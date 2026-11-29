@@ -163,7 +163,7 @@ describe('POST /channels/:channelId/messages con adjuntos', () => {
   });
 
   it('CA2: un archivo de formato no permitido se rechaza con 422 descriptivo, sin persistir', async () => {
-    mocks.getMediaObject.mockResolvedValue({ objectKey: KEY, sizeBytes: 10, contentType: 'image/gif' });
+    mocks.getMediaObject.mockResolvedValue({ objectKey: KEY, sizeBytes: 10, contentType: 'application/x-msdownload' });
 
     const res = await post({ clientMsgId: 'c-1', content: 'x', attachments: [IMAGE] });
 
@@ -174,16 +174,16 @@ describe('POST /channels/:channelId/messages con adjuntos', () => {
     expect(mocks.publishEvent).not.toHaveBeenCalled();
   });
 
-  it('CA3: un archivo de más de 10 MB se rechaza con 422 descriptivo, sin persistir', async () => {
+  it('CA3: un archivo de más de 50 MB (el tope Premium) se rechaza con 422 descriptivo, sin persistir', async () => {
     mocks.getMediaObject.mockResolvedValue({
-      objectKey: KEY, sizeBytes: 10 * 1024 * 1024 + 1, contentType: 'image/png',
+      objectKey: KEY, sizeBytes: 50 * 1024 * 1024 + 1, contentType: 'image/png',
     });
 
     const res = await post({ clientMsgId: 'c-1', content: 'x', attachments: [IMAGE] });
 
     expect(res.status).toBe(422);
     expect(res.body.error.code).toBe('attachment_too_large');
-    expect(res.body.error.message).toContain('10 MB');
+    expect(res.body.error.message).toContain('50 MB');
     expect(mocks.sendMessage).not.toHaveBeenCalled();
   });
 
@@ -261,7 +261,7 @@ describe('POST /direct-messages con adjuntos', () => {
   });
 
   it('CA2: formato no permitido → 422', async () => {
-    mocks.getMediaObject.mockResolvedValue({ objectKey: KEY, sizeBytes: 10, contentType: 'text/plain' });
+    mocks.getMediaObject.mockResolvedValue({ objectKey: KEY, sizeBytes: 10, contentType: 'application/x-msdownload' });
 
     const res = await send({ content: 'x', attachments: [IMAGE] });
 
@@ -272,7 +272,7 @@ describe('POST /direct-messages con adjuntos', () => {
 
   it('CA3: demasiado grande → 422', async () => {
     mocks.getMediaObject.mockResolvedValue({
-      objectKey: KEY, sizeBytes: 11 * 1024 * 1024, contentType: 'image/png',
+      objectKey: KEY, sizeBytes: 51 * 1024 * 1024, contentType: 'image/png',
     });
 
     const res = await send({ content: 'x', attachments: [IMAGE] });
