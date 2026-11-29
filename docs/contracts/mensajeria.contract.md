@@ -191,7 +191,8 @@ Flujo del cliente:
 
 Reglas (las mismas de media para `attachment`):
 
-- Formatos: imágenes JPG, PNG y WebP, PDF y videos MP4, WebM y MOV (`image/jpeg`, `image/png`, `image/webp`, `application/pdf`, `video/mp4`, `video/webm`, `video/quicktime`). Hasta **10 MB** por archivo, videos incluidos.
+- Formatos: imágenes JPG, PNG, WebP y GIF, PDF, texto (TXT), ZIP, Word (DOCX), Excel (XLSX) y videos MP4, WebM y MOV (`image/jpeg`, `image/png`, `image/webp`, `image/gif`, `application/pdf`, `text/plain`, `application/zip`, `application/vnd.openxmlformats-officedocument.wordprocessingml.document`, `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`, `video/mp4`, `video/webm`, `video/quicktime`).
+- Tamaño: hasta **10 MB** por archivo, o **50 MB** si el usuario tiene Premium. El plan lo aplica `discordia-media` al firmar la subida (consulta a Billing y firma el `Content-Length`); messaging verifica el tamaño real contra el tope de 50 MB.
 - **El cliente no decide el tipo ni el tamaño.** Messaging le pide a media (`GET /media/objects/{key}`) los datos reales del archivo y valida con esos. El envío falla si el archivo no se subió.
 - La `url` tiene que estar bajo `MEDIA_PUBLIC_BASE_URL/attachment/` con una key generada por media. No se aceptan URLs externas ni de otros purposes (avatares, íconos). Tampoco el mismo archivo dos veces.
 - Los adjuntos se validan **después** del permiso del canal (o de la conversación): sin acceso no se revela si un archivo existe.
@@ -205,7 +206,7 @@ Errores al enviar (canal y DM):
 | `400` | `invalid_attachments` | `attachments` no es un array, más de 10, `url` que no es de media, nombre vacío o demasiado largo, archivo repetido |
 | `400` | `attachment_not_found` | el archivo no se subió (o la URL prefirmada venció sin subir) |
 | `422` | `unsupported_attachment_type` | **CA2**: el formato real no está permitido. El mensaje nombra el archivo y los formatos aceptados |
-| `422` | `attachment_too_large` | **CA3**: el archivo real supera los 10 MB. El mensaje nombra el archivo y el máximo |
+| `422` | `attachment_too_large` | **CA3**: el archivo real supera los 50 MB (el tope Premium; el límite de 10 MB para quien no es Premium lo rechaza media al pedir la subida). El mensaje nombra el archivo y el máximo |
 | `503` | `media_unavailable` / `attachments_unavailable` | media no responde, o messaging no tiene `MEDIA_PUBLIC_BASE_URL` |
 
 En los `4xx` no se persiste nada ni se publica ningún evento.
