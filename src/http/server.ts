@@ -557,6 +557,7 @@ export const createApp = (): Express => {
             createdAt: message.createdAt,
             clientMsgId,
             ...serverIdField(membership.serverId),
+            ...(membership.parentChannelId ? { parentChannelId: membership.parentChannelId } : {}),
           };
           await publishEvent('message.created', payload);
         } catch (publishError) {

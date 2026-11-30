@@ -721,7 +721,8 @@ Exchange `discordia.messaging` (topic), mensajes en JSON con `eventId` para idem
   "mentionsEveryone": false,    // @everyone validado server-side (CA3)
   "replyTo": null,     // cita del mensaje al que responde, o null (ver Responder mensajes)
   "attachments": [],   // adjuntos del mensaje (ver Adjuntos)
-  "serverId": "uuid"   // opcional: ver abajo
+  "serverId": "uuid",  // opcional: ver abajo
+  "parentChannelId": "uuid" // opcional, solo en message.created de un hilo: ver abajo
 }
 ```
 
@@ -732,6 +733,8 @@ Exchange `discordia.messaging` (topic), mensajes en JSON con `eventId` para idem
 `mentions`, `mentionedRoles`, `mentionsEveryone`, `replyTo` y `attachments` viajan **solo en `message.created`**: editar o eliminar un mensaje no recalcula las menciones ni re-notifica (fuera de alcance, ver ADR-0002). `mentions` incluye a los miembros expandidos de `mentionedRoles` y de `@everyone`.
 
 **`serverId` (opcional) en `message.created`, `message.updated` y `message.deleted`:** servidor dueño del canal. Sale del chequeo de membresía que el handler ya hace contra `discordia-servers` (`check-membership`, ver abajo); no se hace ninguna llamada extra para obtenerlo. El campo **no está presente** (no viene `null`) cuando servers no lo devuelve o no es un UUID válido (un servers sin actualizar), o con `SKIP_MEMBERSHIP_CHECK=true`. Los consumidores tienen que tolerar su ausencia.
+
+**`parentChannelId` (opcional, solo en `message.created`):** si el canal es un hilo, el canal del que salió. También sale del mismo check-membership, sin llamadas extra. Notifications lo usa para aplicarle al hilo las preferencias de notificación de su canal. Ausente fuera de un hilo, con un servers sin actualizar o con `SKIP_MEMBERSHIP_CHECK=true`.
 
 - `reaction.added` / `reaction.removed` — `{ eventId, type, channelId, messageId, emoji, userId }`.
 - `message.pinned` — se fijó un mensaje: `{ eventId, type, channelId, messageId, userId, pinnedAt, message, systemMessage, serverId? }` (`userId` es quien lo fijó; `message` es el Message completo; `systemMessage` es el aviso que quedó en el canal, o `null`).
@@ -763,6 +766,7 @@ Al conectar el WebSocket, el server primero valida contra el endpoint de `discor
 - Un array `permissions` ausente o malformado se trata como vacío para escritura: nunca se infiere `SEND_MESSAGES` de `allowed`. La lectura conserva la semántica de `allowed`.
 - Servers no disponible, timeout de 5 segundos, respuesta HTTP inesperada o cuerpo inválido: falla cerrado, conservando la respuesta HTTP 500 existente. Una denegación de permisos devuelve 403. No hay persistencia ni publicación en estos casos.
 - `serverId`: si viene y es un UUID, los handlers de mensajes (enviar, editar, eliminar) lo agregan a sus eventos. El adaptador tolera su ausencia en versiones anteriores.
+- `parentChannelId` (opcional, solo en hilos, UUID): se reenvía en `message.created`. Un valor inválido se ignora.
 - `serverName` / `channelName` (opcionales, solo con `allowed: true`): se guardan al reenviar un mensaje mostrando su origen (ver [Reenviar](#reenviar)).
 - `timedOutUntil` (opcional, ISO 8601): solo viene mientras el usuario está aislado. Se usa para responder `403 member_timed_out` al crear, editar y reaccionar (ver [Aislamiento temporal](#aislamiento-temporal-timeout)). Un valor inválido se ignora.
 - Socket.IO solo entrega mensajes; no hay un evento de cliente para crearlos. DM mantiene su autorización separada. No se implementa invalidación nueva de sockets abiertos.

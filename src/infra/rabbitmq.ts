@@ -173,6 +173,8 @@ export interface MessageCreatedEventPayload {
   clientMsgId: string;
   /** Servidor del canal, si check-membership lo devolvió; si no, el campo no va. */
   serverId?: string;
+  /** Solo en hilos: el canal del que salió, si check-membership lo devolvió. */
+  parentChannelId?: string;
 }
 
 export interface MessageUpdatedEventPayload {
