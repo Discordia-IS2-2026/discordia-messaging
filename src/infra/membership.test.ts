@@ -240,6 +240,28 @@ describe('checkChannelMembership', () => {
     });
   });
 
+  it('devuelve el canal padre de un hilo; ignora uno que no es UUID', async () => {
+    const PARENT = '77777777-8888-4999-8aaa-bbbbbbbbbbbb';
+    fetchMock.mockResolvedValueOnce(ok({
+      allowed: true, permissions: ['VIEW_CHANNEL'], serverId: SERVER_ID, channelType: 'THREAD',
+      parentChannelId: PARENT,
+    }));
+    await expect(checkChannelMembership('user-a', 'ch-1')).resolves.toStrictEqual({
+      allowed: true, permissions: ['VIEW_CHANNEL'], serverId: SERVER_ID, blockedWords: [],
+      parentChannelId: PARENT,
+    });
+    fetchMock.mockResolvedValueOnce(ok({ allowed: true, permissions: [], parentChannelId: PARENT }));
+    await expect(checkChannelMembership('user-a', 'ch-1')).resolves.toStrictEqual({
+      allowed: true, permissions: [], blockedWords: [], parentChannelId: PARENT,
+    });
+    fetchMock.mockResolvedValueOnce(ok({
+      allowed: true, permissions: [], serverId: SERVER_ID, parentChannelId: 'general',
+    }));
+    await expect(checkChannelMembership('user-a', 'ch-1')).resolves.toStrictEqual({
+      allowed: true, permissions: [], serverId: SERVER_ID, blockedWords: [],
+    });
+  });
+
   it('ignora nombres vacíos o que no son strings, y los de un canal no permitido', async () => {
     fetchMock.mockResolvedValueOnce(ok({
       allowed: true, permissions: [], serverId: SERVER_ID, serverName: '  ', channelName: 3,

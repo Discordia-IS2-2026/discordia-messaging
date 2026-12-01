@@ -38,7 +38,19 @@ export interface MembershipCheckResult {
    */
   serverName?: string;
   channelName?: string;
+  /**
+   * Solo en hilos: el canal del que salió, si servers lo devuelve como UUID válido.
+   * Se reenvía en message.created (notifications le aplica sus preferencias).
+   */
+  parentChannelId?: string;
 }
+
+const parseParentChannelId = (body: object): { parentChannelId?: string } =>
+  'parentChannelId' in body &&
+  typeof body.parentChannelId === 'string' &&
+  UUID_RE.test(body.parentChannelId)
+    ? { parentChannelId: body.parentChannelId }
+    : {};
 
 const parseTimedOutUntil = (body: object): { timedOutUntil?: string } =>
   'timedOutUntil' in body &&
@@ -113,8 +125,9 @@ const checkMembership = async (userId: string, channelId: string): Promise<Membe
     ? {
       allowed, permissions, blockedWords, serverId: body.serverId,
       ...parseTimedOutUntil(body), ...(allowed ? parseNames(body) : {}),
+      ...parseParentChannelId(body),
     }
-    : { allowed, permissions, blockedWords, ...parseTimedOutUntil(body) };
+    : { allowed, permissions, blockedWords, ...parseTimedOutUntil(body), ...parseParentChannelId(body) };
 };
 
 /**

@@ -467,6 +467,30 @@ describe('POST /channels/:channelId/messages', () => {
     expect('serverId' in publishedPayload()).toBe(false);
   });
 
+  it('en un hilo, message.created suma parentChannelId; fuera de un hilo no lo trae', async () => {
+    const PARENT = '77777777-8888-4999-8aaa-bbbbbbbbbbbb';
+    mocks.sendMessage.mockResolvedValue({ message: createdMessage, wasReplayed: false });
+    const send = () =>
+      request(app)
+        .post(`/channels/${CHANNEL}/messages`)
+        .set('x-user-id', AUTHOR)
+        .send({ clientMsgId: 'client-1', content: 'hola' });
+    const membership = { allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'], serverId: SERVER_ID };
+
+    mocks.checkChannelMembership.mockResolvedValue({ ...membership, parentChannelId: PARENT });
+    expect((await send()).status).toBe(201);
+    const inThread = publishedPayload();
+    expect(inThread.parentChannelId).toBe(PARENT);
+
+    mocks.publishEvent.mockClear();
+    mocks.checkChannelMembership.mockResolvedValue(membership);
+    expect((await send()).status).toBe(201);
+    const outside = publishedPayload();
+    expect('parentChannelId' in outside).toBe(false);
+    // Es el único campo que cambia.
+    expect({ ...inThread, parentChannelId: undefined }).toEqual(outside);
+  });
+
   it('resuelve las menciones de usuario del content contra servers y las publica', async () => {
     mocks.checkChannelMembership.mockResolvedValue({
       allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'],
