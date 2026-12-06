@@ -330,3 +330,30 @@ sesiones; los cambios deben aparecer en vivo. Desconectar B, enviar y editar
 desde A, y reconectar B: el historial debe recuperarse sin botones. Abrir una
 segunda pestaña de A: ambas reciben una copia. C no debe recibir ningún evento
 privado de A/B, aun intentando usar sus IDs en el handshake.
+
+## Emojis externos y Premium (ADR 0005)
+
+Todos los emojis personalizados utilizables en DMs requieren Premium vigente y
+pertenencia al servidor de origen. La política se aplica a ambos POST de envío,
+PATCH y PUT de reacciones; los reenvíos desde DMs o canales también son usos nuevos.
+El autor se obtiene del JWT validado, ignorando identidades del body/headers.
+La validación de Servers precede a una única consulta autenticada de beneficios
+a Billing, y esta precede a copias de adjuntos y persistencia.
+El token interno es opcional: ausente o vacío se omite el header, sin omitir la
+validación de Premium. Si Billing exige token, debe coincidir con el del emisor.
+
+Errores: `403 premium_required` si no hay cobertura;
+`503 premium_verification_unavailable` si Billing no permite verificarla;
+`503 emoji_lookup_unavailable` si falla Servers. No se guarda ni publica al rechazar.
+Servers excluye eliminados y orígenes inaccesibles: el texto nuevo usa `:nombre:`
+y una reacción nueva devuelve `422 unknown_emoji`.
+
+Una edición conserva hasta la cantidad de apariciones de cada token exacto del
+body persistido, sin requerir Premium actual para conservarlo; nuevas apariciones
+o tokens alterados se autorizan normalmente. Historial y DELETE de reacción se
+conservan. Texto normal, Unicode y GIFs del buscador no consultan Billing.
+
+Los reintentos HTTP vuelven a autorizarse y pueden recibir 403/503 después de un
+envío aceptado. Mantener el mismo `clientMsgId` ante respuestas ambiguas y consultar
+historial. El relay del ADR 0004 completa los intents ya aceptados sin consultar
+Billing ni volver a autorizar; este cambio no modifica su recuperación.

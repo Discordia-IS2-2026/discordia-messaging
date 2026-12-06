@@ -497,6 +497,23 @@ describe('direct conversation persistence', () => {
 });
 
 describe('private message operations', () => {
+  it('authorizes edits against persisted history after author checks and before writes', async () => {
+    const { message } = await send();
+    const authorize = vi.fn().mockRejectedValue(new Error('Premium unavailable'));
+    const executedBefore = state.executed.length;
+    await expect(editDirectMessage(message.conversationId, message.messageId, A, 'nuevo', authorize))
+      .rejects.toThrow('Premium unavailable');
+    expect(authorize).toHaveBeenCalledExactlyOnceWith('nuevo', 'hola');
+    expect(state.executed.slice(executedBefore).every((cql) => cql.startsWith('SELECT'))).toBe(true);
+    expect((await getDirectMessage(message.conversationId, message.messageId)).content).toBe('hola');
+    authorize.mockClear();
+    await expect(editDirectMessage(message.conversationId, message.messageId, B, 'nuevo', authorize))
+      .rejects.toMatchObject({ status: 403 });
+    expect(authorize).not.toHaveBeenCalled();
+    authorize.mockResolvedValue('autorizado');
+    expect((await editDirectMessage(message.conversationId, message.messageId, A, 'nuevo', authorize)).content)
+      .toBe('autorizado');
+  });
   it('only the author may edit or delete, even when the other user participates', async () => {
     const { message } = await send();
     await expect(editDirectMessage(message.conversationId, message.messageId, B, 'bad')).rejects.toMatchObject({ status: 403 });

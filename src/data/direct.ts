@@ -327,6 +327,7 @@ export async function completeDirectEvent(intent: PendingDirectEvent): Promise<v
 
 export const editDirectMessage = async (
   conversationId: string, messageId: string, authorId: string, content: string,
+  authorizeContent?: (content: string, previousContent: string) => Promise<string>,
 ) => {
   const row = await directMessageRow(conversationId, messageId);
   if ((row.get('author_id') as types.Uuid).toString() !== authorId) {
@@ -339,10 +340,12 @@ export const editDirectMessage = async (
   if (forwardedFromColumn(row.get('forwarded'))) {
     throw new DirectError(400, 'forwarded_message_not_editable', 'forwarded messages cannot be edited');
   }
+  const authorizedContent = authorizeContent
+    ? await authorizeContent(content, (row.get('content') as string | null) ?? '') : content;
   const result = await getCassandraClient().execute(
     `UPDATE ${keyspace}.direct_messages SET content = ?, edited = true
       WHERE conversation_id = ? AND bucket = ? AND message_id = ? IF deleted = false`,
-    [content, conversationId, bucketFor(types.TimeUuid.fromString(messageId).getDate()), messageId], serialOptions,
+    [authorizedContent, conversationId, bucketFor(types.TimeUuid.fromString(messageId).getDate()), messageId], serialOptions,
   );
   if (!result.wasApplied()) throw new DirectError(404, 'not_found', 'message was deleted');
   return getDirectMessage(conversationId, messageId);

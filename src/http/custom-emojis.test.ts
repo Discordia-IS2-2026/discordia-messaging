@@ -70,6 +70,7 @@ describe('custom emojis in channel messages and reactions', () => {
       allowed: true,
       permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'],
       blockedWords: [],
+      serverId: CHANNEL,
     });
     mocks.sendMessage.mockImplementation(async (input: { content: string }) => ({
       message: { messageId: MESSAGE_ID, channelId: CHANNEL, authorId: AUTHOR, content: input.content },
@@ -84,6 +85,7 @@ describe('custom emojis in channel messages and reactions', () => {
     config.serversServiceUrl = originalUrl;
     config.skipMembershipCheck = originalSkip;
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
   });
 
   it('CA1: guarda un emoji disponible y deja como texto uno eliminado (CA3)', async () => {
@@ -109,13 +111,16 @@ describe('custom emojis in channel messages and reactions', () => {
   });
 
   it('editar también pasa por la validación', async () => {
-    mocks.editMessage.mockResolvedValue({ messageId: MESSAGE_ID, channelId: CHANNEL, authorId: AUTHOR, content: 'x' });
+    mocks.editMessage.mockImplementation(async (input) => {
+      const content = await input.authorizeContent(input.newContent, 'viejo');
+      return { messageId: MESSAGE_ID, channelId: CHANNEL, authorId: AUTHOR, content };
+    });
     const res = await request(app)
       .patch(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`)
       .set('x-user-id', AUTHOR)
       .send({ content: `<:viejo:${DELETED}>` });
     expect(res.status).toBe(200);
-    expect(mocks.editMessage.mock.calls[0]![0].newContent).toBe(':viejo:');
+    expect(res.body.content).toBe(':viejo:');
   });
 
   it('reacciona con un emoji disponible; uno eliminado o con otro nombre da 422 unknown_emoji', async () => {
@@ -151,5 +156,75 @@ describe('custom emojis in channel messages and reactions', () => {
     expect(react.status).toBe(503);
     expect(mocks.sendMessage).not.toHaveBeenCalled();
     expect(mocks.addReaction).not.toHaveBeenCalled();
+  });
+
+  it.each([403, 503])('protege envío, edición y reacción externa con respuesta %s de autorización', async (status) => {
+    vi.stubEnv('INTERNAL_SERVICE_TOKEN', 'test-internal-secret');
+    const oldBilling = config.billingServiceUrl;
+    config.billingServiceUrl = 'http://billing:4060';
+    try {
+      fetchMock.mockImplementation(async (url) => {
+        if (String(url).startsWith('http://servers:')) {
+          return Response.json({ emojis: [{ ...usable[0], serverId: AUTHOR }] });
+        }
+        if (status === 503) throw new Error('Billing offline');
+        return Response.json({ data: { active: false, validUntil: null } });
+      });
+      mocks.editMessage.mockImplementation(async (input) => {
+        await input.authorizeContent(input.newContent, 'sin emojis');
+      });
+      const token = `<:party_blob:${ACTIVE}>`;
+      const responses = [
+        await request(app).post(`/channels/${CHANNEL}/messages`).set('x-user-id', AUTHOR)
+          .send({ clientMsgId: 'external', content: token }),
+        await request(app).patch(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`).set('x-user-id', AUTHOR)
+          .send({ content: token }),
+        await request(app).put(`/channels/${CHANNEL}/messages/${MESSAGE_ID}/reactions/${encodeURIComponent(token)}`)
+          .set('x-user-id', AUTHOR),
+      ];
+      for (const response of responses) {
+        expect(response.status).toBe(status);
+        expect(response.body.error.code).toBe(status === 403 ? 'premium_required' : 'premium_verification_unavailable');
+      }
+      expect(mocks.sendMessage).not.toHaveBeenCalled();
+      expect(mocks.addReaction).not.toHaveBeenCalled();
+      expect(mocks.publishEvent).not.toHaveBeenCalled();
+    } finally { config.billingServiceUrl = oldBilling; }
+  });
+
+  it('editar conserva emojis históricos eliminados sin consultar dependencias', async () => {
+    const token = `<:viejo:${DELETED}>`;
+    mocks.editMessage.mockImplementation(async (input) => ({
+      messageId: MESSAGE_ID, channelId: CHANNEL, authorId: AUTHOR,
+      content: await input.authorizeContent(input.newContent, token),
+    }));
+    fetchMock.mockRejectedValue(new Error('all dependencies offline'));
+    const response = await request(app).patch(`/channels/${CHANNEL}/messages/${MESSAGE_ID}`)
+      .set('x-user-id', AUTHOR).send({ content: `corregido ${token}` });
+    expect(response.status).toBe(200);
+    expect(response.body.content).toBe(`corregido ${token}`);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('a completed send retry reauthorizes without duplicating writes when Billing later fails', async () => {
+    const oldBilling = config.billingServiceUrl;
+    config.billingServiceUrl = 'http://billing:4060';
+    vi.stubEnv('INTERNAL_SERVICE_TOKEN', 'test-secret');
+    let offline = false;
+    try {
+      fetchMock.mockImplementation(async (url) => {
+        if (String(url).startsWith('http://servers:')) return Response.json({ emojis: [{ ...usable[0], serverId: AUTHOR }] });
+        if (offline) throw new Error('Billing offline');
+        return Response.json({ data: { active: true, validUntil: new Date(Date.now() + 60000).toISOString() } });
+      });
+      const send = () => request(app).post(`/channels/${CHANNEL}/messages`).set('x-user-id', AUTHOR)
+        .send({ clientMsgId: 'same-key', content: `<:party_blob:${ACTIVE}>` });
+      expect((await send()).status).toBe(201);
+      const publications = mocks.publishEvent.mock.calls.length;
+      offline = true;
+      expect((await send()).status).toBe(503);
+      expect(mocks.sendMessage).toHaveBeenCalledTimes(1);
+      expect(mocks.publishEvent).toHaveBeenCalledTimes(publications);
+    } finally { config.billingServiceUrl = oldBilling; }
   });
 });

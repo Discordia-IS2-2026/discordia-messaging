@@ -28,8 +28,18 @@ describe('custom emoji tokens', () => {
 
   it('CA3: los que no se pueden usar quedan como :nombre:, los demás con su forma real', () => {
     const content = `gg <:viejo_nombre:${ID}> <a:borrado:${OTHER}>`;
-    expect(normalizeCustomEmojis(content, [{ id: ID, name: 'party_blob', animated: true }])).toBe(
+    expect(normalizeCustomEmojis(content, [{ id: ID, serverId: OTHER, name: 'party_blob', animated: true }])).toBe(
       `gg <a:party_blob:${ID}> :borrado:`,
     );
+  });
+
+  it('preserva solo las apariciones históricas exactas; duplicar o alterar es un nuevo uso', () => {
+    const token = `<:party_blob:${ID}>`;
+    expect(extractCustomEmojiIds(`editado ${token}`, token)).toEqual([]);
+    expect(normalizeCustomEmojis(`editado ${token}`, [], token)).toBe(`editado ${token}`);
+    expect(extractCustomEmojiIds(`${token} ${token}`, token)).toEqual([ID]);
+    expect(normalizeCustomEmojis(`${token} ${token}`, [], token)).toBe(`${token} :party_blob:`);
+    expect(extractCustomEmojiIds(`<a:party_blob:${ID}>`, token)).toEqual([ID]);
+    expect(extractCustomEmojiIds(`<:otro_nombre:${ID}>`, token)).toEqual([ID]);
   });
 });

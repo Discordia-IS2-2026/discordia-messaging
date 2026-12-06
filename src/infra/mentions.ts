@@ -70,7 +70,11 @@ export const resolveMentions = async (
   try {
     const response = await fetch(url, {
       signal: AbortSignal.timeout(5000),
-      ...(authorId ? { headers: { 'x-user-id': authorId } } : {}),
+      redirect: 'error',
+      headers: {
+        ...(authorId ? { 'x-user-id': authorId } : {}),
+        ...(process.env.INTERNAL_SERVICE_TOKEN ? { 'x-internal-token': process.env.INTERNAL_SERVICE_TOKEN } : {}),
+      },
     });
     if (response.status !== 200) {
       logger.warn(

@@ -8,6 +8,18 @@ import {
 } from '../data/custom-emojis.js';
 import { loggerFor } from '../logging/logger.js';
 import { UUID_RE } from '../validation.js';
+import { requirePremium } from './premium.js';
+
+export type EmojiDestination = { kind: 'channel'; serverId: string | undefined } | { kind: 'direct' };
+
+const authorizeExternal = async (emojis: UsableEmoji[], userId: string, destination: EmojiDestination) => {
+  if (destination.kind === 'channel' && (!destination.serverId || !UUID_RE.test(destination.serverId))) {
+    throw new CustomEmojiLookupError('invalid destination server');
+  }
+  if (emojis.some((emoji) => destination.kind === 'direct' ||
+      emoji.serverId !== destination.serverId?.toLowerCase())) await requirePremium(userId);
+  else logger.debug({ reason: 'not_required' }, 'custom emoji Premium authorization');
+};
 
 const logger = loggerFor('custom-emojis');
 
@@ -43,9 +55,10 @@ export const fetchUsableEmojis = async (
         ? { 'x-internal-token': process.env.INTERNAL_SERVICE_TOKEN }
         : {},
       signal: AbortSignal.timeout(5000),
+      redirect: 'error',
     });
-  } catch (error) {
-    logger.error({ err: error }, 'custom emoji lookup failed');
+  } catch {
+    logger.error('custom emoji lookup failed');
     throw new CustomEmojiLookupError('custom emoji lookup failed');
   }
   if (response.status !== 200) {
@@ -55,22 +68,38 @@ export const fetchUsableEmojis = async (
   if (!body || !Array.isArray(body.emojis)) {
     throw new CustomEmojiLookupError('invalid custom emoji response');
   }
-  return body.emojis.filter(
+  const seen = new Set<string>();
+  const valid = body.emojis.every(
     (emoji): emoji is UsableEmoji =>
       typeof emoji === 'object' &&
       emoji !== null &&
       typeof (emoji as UsableEmoji).id === 'string' &&
       UUID_RE.test((emoji as UsableEmoji).id) &&
+      typeof (emoji as UsableEmoji).serverId === 'string' &&
+      UUID_RE.test((emoji as UsableEmoji).serverId) &&
       typeof (emoji as UsableEmoji).name === 'string' &&
+      /^[A-Za-z0-9_]{2,32}$/.test((emoji as UsableEmoji).name) &&
       typeof (emoji as UsableEmoji).animated === 'boolean',
   );
+  if (!valid) throw new CustomEmojiLookupError('invalid custom emoji row');
+  const emojis = body.emojis as UsableEmoji[];
+  for (const emoji of emojis) {
+    const id = emoji.id.toLowerCase();
+    if (!ids.includes(id) || seen.has(id)) throw new CustomEmojiLookupError('unexpected custom emoji id');
+    seen.add(id);
+  }
+  return emojis.map((emoji) => ({ ...emoji, id: emoji.id.toLowerCase(), serverId: emoji.serverId.toLowerCase() }));
 };
 
 /** Texto listo para guardar: los emojis que el autor no puede usar quedan como `:nombre:`. */
-export const applyCustomEmojis = async (content: string, userId: string): Promise<string> => {
-  const ids = extractCustomEmojiIds(content);
+export const applyCustomEmojis = async (
+  content: string, userId: string, destination: EmojiDestination, previousContent = '',
+): Promise<string> => {
+  const ids = extractCustomEmojiIds(content, previousContent);
   if (ids.length === 0) return content;
-  return normalizeCustomEmojis(content, await fetchUsableEmojis(ids, userId));
+  const usable = await fetchUsableEmojis(ids, userId);
+  await authorizeExternal(usable, userId, destination);
+  return normalizeCustomEmojis(content, usable, previousContent);
 };
 
 /**
@@ -78,9 +107,13 @@ export const applyCustomEmojis = async (content: string, userId: string): Promis
  * exactamente ese token (nombre y marca de animado reales). Un emoji Unicode
  * siempre pasa sin llamar a servers.
  */
-export const isReactionEmojiUsable = async (emoji: string, userId: string): Promise<boolean> => {
+export const isReactionEmojiUsable = async (
+  emoji: string, userId: string, destination: EmojiDestination,
+): Promise<boolean> => {
   const token = parseCustomEmoji(emoji);
   if (!token) return true;
   const [usable] = await fetchUsableEmojis([token.id], userId);
-  return usable !== undefined && formatCustomEmoji(usable) === emoji;
+  if (!usable || formatCustomEmoji(usable) !== emoji) return false;
+  await authorizeExternal([usable], userId, destination);
+  return true;
 };
