@@ -39,6 +39,17 @@ describe('resolveMentions', () => {
     ).resolves.toEqual({ userIds: [USER_A, USER_B], roleIds: [ROLE_A], everyone: false });
   });
 
+  it('authenticates mention resolution without dropping the actor header', async () => {
+    vi.stubEnv('INTERNAL_SERVICE_TOKEN', 'test-shared-secret');
+    try {
+      fetchMock.mockResolvedValueOnce(ok({ userIds: [USER_A], roleIds: [], everyone: false }));
+      await resolveMentions(SERVER_ID, USER_A, { userIds: [USER_A], roleIds: [] });
+      expect(fetchMock.mock.calls[0]![1]).toMatchObject({
+        headers: { 'x-internal-token': 'test-shared-secret', 'x-user-id': USER_A }, redirect: 'error',
+      });
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it('filtra ids que no son UUID válidos en la respuesta', async () => {
     fetchMock.mockResolvedValueOnce(
       ok({ userIds: [USER_A, 'no-uuid', 42, null], roleIds: [ROLE_A, 'nope'] }),
@@ -163,9 +174,6 @@ describe('resolveMentions', () => {
       userIds: [USER_A],
       roleIds: [],
     });
-    expect(fetchMock).toHaveBeenCalledWith(
-      expect.any(String),
-      expect.not.objectContaining({ headers: expect.anything() }),
-    );
+    expect(fetchMock.mock.calls[0]![1]?.headers).not.toHaveProperty('x-user-id');
   });
 });

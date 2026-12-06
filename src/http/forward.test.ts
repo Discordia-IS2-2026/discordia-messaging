@@ -267,6 +267,74 @@ describe('PATCH de un mensaje reenviado', () => {
   });
 });
 
+describe('authorization of forwarded custom emojis', () => {
+  const original = { billing: config.billingServiceUrl, servers: config.serversServiceUrl, skip: config.skipMembershipCheck };
+  const ID = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+  const custom = `<:party_blob:${ID}>`;
+  beforeEach(() => {
+    config.billingServiceUrl = 'http://billing:4060';
+    config.serversServiceUrl = 'http://servers:4020';
+    config.skipMembershipCheck = false;
+    vi.stubEnv('INTERNAL_SERVICE_TOKEN', 'test-shared-secret');
+    mocks.loadForwardSource.mockResolvedValue(snapshot({ content: custom }));
+    mocks.sendDirectMessage.mockResolvedValue({
+      message: { ...sentMessage(), conversationId: CONVERSATION }, wasReplayed: false,
+    });
+    vi.stubGlobal('fetch', mocks.fetch);
+  });
+  afterEach(() => {
+    config.billingServiceUrl = original.billing;
+    config.serversServiceUrl = original.servers;
+    config.skipMembershipCheck = original.skip;
+    vi.unstubAllEnvs();
+  });
+  it.each([
+    { direct: false, fromDirect: false }, { direct: false, fromDirect: true },
+    { direct: true, fromDirect: false }, { direct: true, fromDirect: true },
+  ])('validates a new copy before any attachment side effect: %j', async ({ direct, fromDirect }) => {
+    const forward = fromDirect ? { messageId: SOURCE_ID, conversationId: CONVERSATION } : forwardFromChannel;
+    for (const status of [403, 503, 200]) {
+      mocks.copyForwardAttachments.mockClear();
+      mocks.sendMessage.mockClear();
+      mocks.sendDirectMessage.mockClear();
+      mocks.publishEvent.mockClear();
+      mocks.fetch.mockImplementation(async (url) => {
+        if (String(url).startsWith('http://servers:')) {
+          return Response.json({ emojis: [{ id: ID, serverId: SOURCE_CHANNEL, name: 'party_blob', animated: false }] });
+        }
+        if (String(url).startsWith('http://billing:')) {
+          if (status === 503) throw new Error('Billing offline');
+          return Response.json({ data: status === 403 ? { active: false, validUntil: null } :
+            { active: true, validUntil: new Date(Date.now() + 60000).toISOString() } });
+        }
+        return Response.json([{ id: RECIPIENT }]);
+      });
+      const response = direct
+        ? await request(app).post('/direct-messages').set('authorization', token)
+          .send({ recipientId: RECIPIENT, clientMsgId: 'forward-custom', forward })
+        : await post({ clientMsgId: 'forward-custom', forward });
+      expect(response.status).toBe(status === 200 ? 201 : status);
+      if (status !== 200) {
+        expect(mocks.copyForwardAttachments).not.toHaveBeenCalled();
+        expect(mocks.sendMessage).not.toHaveBeenCalled();
+        expect(mocks.sendDirectMessage).not.toHaveBeenCalled();
+        expect(mocks.publishEvent).not.toHaveBeenCalled();
+      } else expect(mocks.copyForwardAttachments).toHaveBeenCalledTimes(1);
+    }
+  });
+  it('normalizes unavailable forwarded emojis, without consulting Billing', async () => {
+    mocks.fetch.mockResolvedValue(Response.json({ emojis: [] }));
+    expect((await post({ clientMsgId: 'forward-deleted', forward: forwardFromChannel })).status).toBe(201);
+    expect(mocks.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ content: ':party_blob:' }));
+    expect(mocks.fetch).toHaveBeenCalledTimes(1);
+  });
+  it('does not consult Billing when forwarding an emoji back to its origin', async () => {
+    mocks.fetch.mockResolvedValue(Response.json({ emojis: [{ id: ID, serverId: SERVER, name: 'party_blob', animated: false }] }));
+    expect((await post({ clientMsgId: 'forward-local', forward: forwardFromChannel })).status).toBe(201);
+    expect(mocks.fetch).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('POST /direct-messages con forward', () => {
   const dm = (overrides: Record<string, unknown> = {}) => ({
     conversationId: 'dddddddd-dddd-5ddd-8ddd-dddddddddddd', messageId: MESSAGE_ID, authorId: AUTHOR,

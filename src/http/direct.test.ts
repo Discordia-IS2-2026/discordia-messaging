@@ -1,6 +1,6 @@
 import jwt from 'jsonwebtoken';
 import request from 'supertest';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { config } from '../config/index.js';
 import { DirectError } from '../data/direct.js';
 import { InvalidCursorError } from '../data/history.js';
@@ -38,6 +38,105 @@ const message = { conversationId: CONVERSATION, messageId: MESSAGE, authorId: A,
 const token = (user = A, type = 'access', secret = config.jwtSecret) =>
   `Bearer ${jwt.sign({ sub: user, type }, secret, { expiresIn: '1h' })}`;
 const app = createApp();
+
+describe('conditional Premium authorization in DMs', () => {
+  const original = { billing: config.billingServiceUrl, servers: config.serversServiceUrl, skip: config.skipMembershipCheck };
+  const ID = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+  const custom = `<:party_blob:${ID}>`;
+  beforeEach(() => {
+    vi.stubEnv('INTERNAL_SERVICE_TOKEN', 'test-shared-secret');
+    config.billingServiceUrl = 'http://billing:4060';
+    config.serversServiceUrl = 'http://servers:4020';
+    config.skipMembershipCheck = false;
+    mocks.editDirectMessage.mockImplementation(async (conversationId, messageId, authorId, content, authorizeContent) => ({
+      ...message, content: await authorizeContent(content, message.content),
+    }));
+  });
+  afterEach(() => {
+    config.billingServiceUrl = original.billing;
+    config.serversServiceUrl = original.servers;
+    config.skipMembershipCheck = original.skip;
+    vi.unstubAllEnvs();
+  });
+  const dependencies = (status: number) => {
+    mocks.fetch.mockImplementation(async (url) => {
+      if (String(url).startsWith('http://servers:')) {
+        return Response.json({ emojis: [{ id: ID, serverId: C, name: 'party_blob', animated: false }] });
+      }
+      if (String(url).startsWith('http://billing:')) {
+        if (status === 503) throw new Error('Billing offline');
+        return Response.json({ data: status === 403 ? { active: false, validUntil: null } :
+          { active: true, validUntil: new Date(Date.now() + 60000).toISOString() } });
+      }
+      return Response.json([{ id: B }]);
+    });
+  };
+  it.each([403, 503])('rejects all new custom emoji operations with %s and publishes nothing', async (status) => {
+    dependencies(status);
+    const responses = [
+      await request(app).post('/direct-messages').set('authorization', token())
+        .send({ recipientId: B, clientMsgId: 'new', content: custom, 'x-user-id': C }),
+      await request(app).post(`${base}/messages`).set('authorization', token())
+        .send({ clientMsgId: 'new', content: custom }),
+      await request(app).patch(messagePath).set('authorization', token()).send({ content: custom }),
+      await request(app).put(`${messagePath}/reactions/${encodeURIComponent(custom)}`).set('authorization', token()),
+    ];
+    for (const response of responses) {
+      expect(response.status).toBe(status);
+      expect(response.body.error.code).toBe(status === 403 ? 'premium_required' : 'premium_verification_unavailable');
+    }
+    expect(mocks.sendDirectMessage).not.toHaveBeenCalled();
+    expect(mocks.changeDirectReaction).not.toHaveBeenCalled();
+    expect(mocks.publishEvent).not.toHaveBeenCalled();
+    for (const [, options] of mocks.fetch.mock.calls.filter(([url]) => String(url).startsWith('http://billing:'))) {
+      expect(options.headers['x-user-id']).toBe(A);
+    }
+  });
+  it('allows Premium custom sends, edits and reactions through every DM entry', async () => {
+    dependencies(200);
+    expect((await request(app).post('/direct-messages').set('authorization', token())
+      .send({ recipientId: B, clientMsgId: 'new', content: custom })).status).toBe(201);
+    expect((await request(app).post(`${base}/messages`).set('authorization', token())
+      .send({ clientMsgId: 'new', content: custom })).status).toBe(201);
+    expect((await request(app).patch(messagePath).set('authorization', token()).send({ content: custom })).status).toBe(200);
+    expect((await request(app).put(`${messagePath}/reactions/${encodeURIComponent(custom)}`)
+      .set('authorization', token())).status).toBe(201);
+  });
+  it('keeps normal sends/edits, Unicode reactions and custom reaction removal working with Billing offline', async () => {
+    dependencies(503);
+    expect((await request(app).post('/direct-messages').set('authorization', token())
+      .send({ recipientId: B, clientMsgId: 'normal', content: 'hola 👍' })).status).toBe(201);
+    expect((await request(app).post(`${base}/messages`).set('authorization', token())
+      .send({ clientMsgId: 'normal', content: 'hola' })).status).toBe(201);
+    expect((await request(app).patch(messagePath).set('authorization', token()).send({ content: 'editado' })).status).toBe(200);
+    expect((await request(app).put(`${messagePath}/reactions/${encodeURIComponent('👍')}`)
+      .set('authorization', token())).status).toBe(201);
+    expect((await request(app).delete(`${messagePath}/reactions/${encodeURIComponent(custom)}`)
+      .set('authorization', token())).status).toBe(204);
+    expect(mocks.fetch.mock.calls.some(([url]) => String(url).startsWith('http://billing:'))).toBe(false);
+  });
+  it('preserves existing historical tokens but rejects extra uses when Premium expired', async () => {
+    dependencies(403);
+    mocks.editDirectMessage.mockImplementation(async (_conversationId, _messageId, _authorId, content, authorizeContent) => ({
+      ...message, content: await authorizeContent(content, custom),
+    }));
+    const preserved = await request(app).patch(messagePath).set('authorization', token()).send({ content: `hola ${custom}` });
+    expect(preserved.status).toBe(200);
+    expect(preserved.body.content).toBe(`hola ${custom}`);
+    expect(mocks.fetch).not.toHaveBeenCalled();
+    const duplicate = await request(app).patch(messagePath).set('authorization', token()).send({ content: `${custom} ${custom}` });
+    expect(duplicate.status).toBe(403);
+  });
+  it('does not repeat persistence on an HTTP retry after completed Premium send and expiry', async () => {
+    dependencies(200);
+    const send = () => request(app).post('/direct-messages').set('authorization', token())
+      .send({ recipientId: B, clientMsgId: 'same-key', content: custom });
+    expect((await send()).status).toBe(201);
+    dependencies(403);
+    expect((await send()).status).toBe(403);
+    expect(mocks.sendDirectMessage).toHaveBeenCalledTimes(1);
+  });
+});
 
 beforeEach(() => {
   vi.resetAllMocks();
@@ -289,7 +388,7 @@ describe('editing, deleting and reacting to direct messages', () => {
     const res = await request(app).patch(messagePath).set('authorization', token()).send({ content: 'editado' });
     expect(res.status).toBe(200);
     expect(res.body.edited).toBe(true);
-    expect(mocks.editDirectMessage).toHaveBeenCalledWith(CONVERSATION, MESSAGE, A, 'editado');
+    expect(mocks.editDirectMessage).toHaveBeenCalledWith(CONVERSATION, MESSAGE, A, 'editado', expect.any(Function));
     expect((await request(app).delete(messagePath).set('authorization', token())).status).toBe(204);
     expect(mocks.deleteDirectMessage).toHaveBeenCalledWith(CONVERSATION, MESSAGE, A);
   });

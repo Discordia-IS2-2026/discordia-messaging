@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { MAX_REACTION_EMOJI_LENGTH } from '../data/custom-emojis.js';
 import { applyCustomEmojis, CustomEmojiLookupError, isReactionEmojiUsable } from '../infra/custom-emojis.js';
+import { PremiumAuthorizationError } from '../infra/premium.js';
 import type { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 
@@ -145,18 +146,16 @@ export const createDirectRouter = (): Router => {
       throw new DirectError(400, 'invalid_client_msg_id', 'clientMsgId must have 1 to 200 characters');
     }
     await recipientExists(recipientId, req.header('authorization')!);
-    // El original, con los archivos copiados (el reenviado tiene los suyos).
-    const forward = forwardRef
-      ? await copyForwardAttachments(await loadForwardSource(forwardRef, userId))
-      : null;
+    // Autorizar el contenido nuevo antes de copiar archivos del reenvío.
+    let forward = forwardRef ? await loadForwardSource(forwardRef, userId) : null;
+    const content = await applyCustomEmojis(forward ? forward.content : ownContent as string,
+      userId, { kind: 'direct' });
+    if (forward) forward = await copyForwardAttachments({ ...forward, content });
     // Real type and size from the storage (CA2/CA3), not what the client declared.
     const attachments = forward
       ? forward.attachments
       : gifRef ? [await resolveGif(gifRef)]
         : attachmentCount > 0 ? await resolveAttachments(body!.attachments) : [];
-    // Emojis personalizados: solo los de servidores del autor y no eliminados (CA3).
-    // Un reenvío es una copia del contenido histórico: se guarda tal cual.
-    const content = forward ? forward.content : await applyCustomEmojis(ownContent as string, userId);
     let result: Awaited<ReturnType<typeof sendDirectMessage>>;
     try {
       result = await sendDirectMessage({
@@ -228,7 +227,8 @@ export const createDirectRouter = (): Router => {
     if (!validContent(content)) throw new DirectError(400, 'invalid_content', 'content must have 1 to 2000 characters');
     const { conversationId, messageId, userId } = ids(req, res);
     const message = await editDirectMessage(
-      conversationId, messageId, userId, await applyCustomEmojis(content, userId),
+      conversationId, messageId, userId, content,
+      (next, previous) => applyCustomEmojis(next, userId, { kind: 'direct' }, previous),
     );
     await publishDirectEvent('dm.updated', () => ({
       conversation: res.locals.directConversation as DirectConversation, message,
@@ -318,7 +318,7 @@ export const createDirectRouter = (): Router => {
       }
       const { conversationId, messageId, userId } = ids(req, res);
       // Quitar una reacción vieja siempre se puede; agregar, solo con un emoji disponible.
-      if (method === 'put' && !(await isReactionEmojiUsable(emoji, userId))) {
+      if (method === 'put' && !(await isReactionEmojiUsable(emoji, userId, { kind: 'direct' }))) {
         throw new DirectError(422, 'unknown_emoji', 'this custom emoji is not available');
       }
       const changed = await changeDirectReaction(conversationId, messageId, userId, emoji, method === 'put');
@@ -332,7 +332,8 @@ export const createDirectRouter = (): Router => {
     });
   }
   router.use((error: unknown, _req: Request, res: Response, next: NextFunction) => {
-    if (error instanceof DirectError || error instanceof AttachmentError || error instanceof ForwardError) {
+    if (error instanceof DirectError || error instanceof AttachmentError || error instanceof ForwardError ||
+        error instanceof PremiumAuthorizationError) {
       fail(res, error.status, error.code, error.message);
     } else if (error instanceof CustomEmojiLookupError) {
       fail(res, 503, 'emoji_lookup_unavailable', 'custom emojis cannot be validated right now');

@@ -467,6 +467,21 @@ describe('editMessage', () => {
     vi.mocked(indexSearchDocument).mockClear();
   });
 
+  it('authorizes using persisted history after ownership, before any write or indexing', async () => {
+    state.indexRow = { channel_id: uuidRow(CHANNEL), bucket: 202609, author_id: uuidRow(AUTHOR) };
+    state.currentRow = { content: 'histórico', deleted: false };
+    const authorizeContent = vi.fn().mockRejectedValue(new Error('Premium unavailable'));
+    const input = { channelId: CHANNEL, messageId: MESSAGE_ID.toString(), authorId: AUTHOR,
+      newContent: 'nuevo', authorizeContent };
+    await expect(editMessage(input)).rejects.toThrow('Premium unavailable');
+    expect(authorizeContent).toHaveBeenCalledExactlyOnceWith('nuevo', 'histórico');
+    expect(state.executed.every((cql) => cql.includes('SELECT'))).toBe(true);
+    expect(indexSearchDocument).not.toHaveBeenCalled();
+    authorizeContent.mockClear();
+    await expect(editMessage({ ...input, authorId: OTHER_AUTHOR })).rejects.toBeInstanceOf(ForbiddenMessageActionError);
+    expect(authorizeContent).not.toHaveBeenCalled();
+  });
+
   it('devuelve null sin escribir si el mensaje es de otro canal, aun siendo el autor', async () => {
     state.indexRow = { channel_id: uuidRow(CHANNEL), bucket: 202609, author_id: uuidRow(AUTHOR) };
     state.currentRow = { content: 'original', deleted: false };

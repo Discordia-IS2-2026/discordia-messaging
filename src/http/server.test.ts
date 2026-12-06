@@ -1039,6 +1039,7 @@ describe('PATCH /channels/:channelId/messages/:messageId', () => {
       messageId: MESSAGE_ID,
       authorId: AUTHOR,
       newContent: 'nuevo',
+      authorizeContent: expect.any(Function),
     });
     expect(mocks.publishEvent).not.toHaveBeenCalled();
   });

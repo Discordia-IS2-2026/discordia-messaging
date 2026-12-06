@@ -46,6 +46,18 @@ describe('requireMembership', () => {
     await expect(requireMembership('user-a', 'ch-1')).resolves.toBe(true);
   });
 
+  it('authenticates membership lookups when the service token is configured', async () => {
+    vi.stubEnv('INTERNAL_SERVICE_TOKEN', 'test-shared-secret');
+    try {
+      config.serversServiceUrl = 'http://servers:8080';
+      fetchMock.mockResolvedValueOnce({ status: 200, json: async () => ({ allowed: true, permissions: [] }) } as Response);
+      expect(await requireMembership('user-a', 'ch-1')).toBe(true);
+      expect(fetchMock.mock.calls[0]![1]).toMatchObject({
+        headers: { 'x-internal-token': 'test-shared-secret' }, redirect: 'error',
+      });
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it('devuelve false con 200 {allowed:false}', async () => {
     config.serversServiceUrl = 'http://servers:8080';
     fetchMock.mockResolvedValueOnce({ status: 200, json: async () => ({ allowed: false, permissions: [] }) } as Response);
@@ -133,7 +145,7 @@ describe('checkChannelMembership', () => {
       fetchMock.mockRejectedValueOnce(new DOMException('timed out', 'TimeoutError'));
       await expect(checkChannelMembership('user-a', 'ch-1')).rejects.toBeInstanceOf(MembershipCheckError);
       expect(timeout).toHaveBeenCalledWith(5000);
-      expect(fetchMock).toHaveBeenCalledWith(expect.any(String), { signal });
+      expect(fetchMock).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ signal }));
     } finally {
       timeout.mockRestore();
     }

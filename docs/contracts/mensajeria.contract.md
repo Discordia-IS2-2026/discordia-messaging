@@ -796,3 +796,36 @@ X-User-Id: <UUID del autor>
 - `everyone=true` se **expande a todos los miembros del servidor**; `everyone` en la respuesta confirma si fue aceptado. Messaging solo marca `mentionsEveryone` cuando lo pidió y la respuesta trae `true`.
 - Es un endpoint **interno**. Devuelve intersección para usuarios y validación + expansión para roles y `@everyone`.
 - **Fail-soft:** si el endpoint no responde (error/timeout/status != 200), el envío sigue con `mentions: []`, `mentionedRoles: []` y `mentionsEveryone: false`.
+
+## Autorización de emojis personalizados (ADR 0005)
+
+En POST de mensajes (incluidos respuestas y reenvíos), PATCH y PUT de reacciones,
+Messaging consulta `GET /internal/emojis?ids=&userId=` de Servers para validar
+actividad y pertenencia al origen. El `serverId` del destino proviene del chequeo
+de membresía, nunca del body. Un emoji del servidor actual no consulta Billing.
+Si hay algún emoji utilizable de otro servidor, consulta una sola vez
+`GET /billing/me/premium/benefits` con identidad autenticada y token interno si
+está configurado. Ausente o vacío, se omite el header y se verifica Premium igual.
+Se requiere cobertura pagada vigente, aunque la renovación esté cancelada.
+
+Texto normal, Unicode y GIFs del buscador no dependen de Billing. Los emojis
+personalizados animados sí usan esta política. Un emoji eliminado o sin acceso
+al origen se transforma en `:nombre:` en texto nuevo; en reacciones devuelve
+`422 unknown_emoji`. Premium no sustituye pertenencia al origen.
+
+Errores nuevos: `403 premium_required` para cobertura ausente/vencida;
+`503 premium_verification_unavailable` para falla, configuración ausente o
+respuesta inválida de Billing. Se conserva `503 emoji_lookup_unavailable` para
+fallas de Servers. No se persiste ni publica ni se copian adjuntos al rechazar.
+
+Un reenvío constituye un nuevo uso de todos sus emojis; no cambia el original.
+Editar permite conservar la cantidad original de apariciones de cada token
+exacto del contenido persistido, incluso si fue eliminado o venció Premium.
+Cada aparición adicional o token alterado es un nuevo uso y se autoriza.
+No se reescribe historial; DELETE de reacción no consulta Billing ni Servers por
+emojis. Los sockets distribuyen eventos y no agregan nuevas entradas de escritura.
+
+Cada intento HTTP se reautoriza, incluido un retry con el mismo `clientMsgId`:
+puede devolver 403/503 aunque un intento anterior se haya guardado. Se conserva
+la clave ante respuestas ambiguas y se consulta historial; no se revoca el envío
+anterior ni se crea un nuevo evento por el rechazo.

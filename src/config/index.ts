@@ -24,6 +24,8 @@ export interface AppConfig {
   };
   /** URL base de discordia-servers para check-membership. undefined si no está seteada. */
   serversServiceUrl: string | undefined;
+  billingServiceUrl: string | undefined;
+  billingTimeoutMs: number;
   usersServiceUrl: string;
   /** discordia-media: metadatos reales de los adjuntos y borrado de archivos. */
   mediaServiceUrl: string;
@@ -105,6 +107,8 @@ export const config: AppConfig = {
     url: process.env.REDIS_URL ?? 'redis://localhost:6379',
   },
   serversServiceUrl: process.env.SERVERS_SERVICE_URL,
+  billingServiceUrl: process.env.BILLING_SERVICE_URL?.replace(/\/+$/, '') || undefined,
+  billingTimeoutMs: intFromEnv('BILLING_TIMEOUT_MS', 2000),
   usersServiceUrl: process.env.USERS_SERVICE_URL ?? 'http://localhost:8000',
   mediaServiceUrl: process.env.MEDIA_SERVICE_URL ?? 'http://localhost:8001',
   mediaPublicBaseUrl: process.env.MEDIA_PUBLIC_BASE_URL?.replace(/\/+$/, '') || undefined,

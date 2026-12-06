@@ -448,6 +448,7 @@ export interface EditMessageInput {
   messageId: string;
   authorId: string;
   newContent: string;
+  authorizeContent?: (content: string, previousContent: string) => Promise<string>;
 }
 
 /**
@@ -459,6 +460,7 @@ export const editMessage = async ({
   messageId,
   authorId,
   newContent,
+  authorizeContent,
 }: EditMessageInput): Promise<Message | null> => {
   const client = getCassandraClient();
 
@@ -495,6 +497,9 @@ export const editMessage = async ({
   if (forwardedFromColumn(currentRow?.get('forwarded'))) {
     throw new ForwardedNotEditableError();
   }
+  const authorizedContent = authorizeContent
+    ? await authorizeContent(newContent, (currentRow?.get('content') as string | null) ?? '')
+    : newContent;
   const deleted = currentRow ? (currentRow.get('deleted') as boolean) : false;
   // Editar no recalcula menciones (fuera de alcance re-notificar por edición):
   // se devuelven las persistidas tal cual.
@@ -506,9 +511,9 @@ export const editMessage = async ({
 
   // Retain old postings for concurrent edits/backfills; searches recheck live content.
   await indexSearchDocument({ channelId, messageId, authorId: realAuthorId,
-    content: newContent, deleted });
+    content: authorizedContent, deleted });
 
-  await client.execute(UPDATE_MESSAGE_CONTENT_CQL, [newContent, channelId, bucket, messageId], {
+  await client.execute(UPDATE_MESSAGE_CONTENT_CQL, [authorizedContent, channelId, bucket, messageId], {
     prepare: true,
   });
 
@@ -528,7 +533,7 @@ export const editMessage = async ({
     messageId,
     channelId,
     authorId: realAuthorId,
-    content: newContent,
+    content: authorizedContent,
     mentions,
     mentionedRoles,
     mentionsEveryone,

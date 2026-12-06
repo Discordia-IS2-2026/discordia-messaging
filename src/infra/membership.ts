@@ -90,7 +90,12 @@ const checkMembership = async (userId: string, channelId: string): Promise<Membe
     `${config.serversServiceUrl}/internal/channels/${encodeURIComponent(channelId)}` +
     `/membership?userId=${encodeURIComponent(userId)}`;
 
-  const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
+  const response = await fetch(url, {
+    signal: AbortSignal.timeout(5000),
+    redirect: 'error',
+    headers: process.env.INTERNAL_SERVICE_TOKEN
+      ? { 'x-internal-token': process.env.INTERNAL_SERVICE_TOKEN } : {},
+  });
 
   if (response.status === 403) {
     return { allowed: false, permissions: [], blockedWords: [] };

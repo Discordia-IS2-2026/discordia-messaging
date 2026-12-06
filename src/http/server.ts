@@ -78,6 +78,7 @@ import {
 import { findBlockedWords } from '../data/word-filter.js';
 import { InvalidComponentsError, parseComponentsInput, type MessageComponent } from '../data/components.js';
 import { MAX_REACTION_EMOJI_LENGTH } from '../data/custom-emojis.js';
+import { PremiumAuthorizationError } from '../infra/premium.js';
 import {
   applyCustomEmojis,
   CustomEmojiLookupError,
@@ -422,11 +423,10 @@ export const createApp = (): Express => {
       // El filtro del servidor destino aplica también al texto reenviado.
       if (rejectBlockedWords(res, poll ? pollText(poll) : content, membership.blockedWords)) return;
 
-      // CA3: un emoji personalizado eliminado (o de un servidor ajeno) no entra
-      // en mensajes nuevos: queda como texto `:nombre:`. Una encuesta no lleva y un
-      // reenvío es una copia del contenido histórico: se guarda tal cual.
+      // Reenvíos son nuevos usos; las encuestas muestran texto plano.
       const finalContent =
-        poll || forward ? content : await applyCustomEmojis(content as string, authorId);
+        poll ? content : await applyCustomEmojis(content as string, authorId,
+          { kind: 'channel', serverId: membership.serverId });
 
       // Los archivos se copian recién ahora, con todo lo demás validado.
       if (forward) {
@@ -574,6 +574,10 @@ export const createApp = (): Express => {
 
       res.status(wasReplayed ? 200 : 201).json(message);
     } catch (error) {
+      if (error instanceof PremiumAuthorizationError) {
+        sendError(res, error.status, error.code, error.message);
+        return;
+      }
       if (error instanceof CustomEmojiLookupError) {
         sendEmojiLookupUnavailable(res);
         return;
@@ -639,7 +643,9 @@ export const createApp = (): Express => {
           channelId,
           messageId,
           authorId,
-          newContent: await applyCustomEmojis(content, authorId),
+          newContent: content,
+          authorizeContent: (next, previous) => applyCustomEmojis(next, authorId,
+            { kind: 'channel', serverId: membership.serverId }, previous),
         });
         if (!updated) {
           sendError(res, 404, 'not_found', 'message not found');
@@ -675,6 +681,10 @@ export const createApp = (): Express => {
 
         res.status(200).json(updated);
       } catch (error) {
+        if (error instanceof PremiumAuthorizationError) {
+          sendError(res, error.status, error.code, error.message);
+          return;
+        }
         if (error instanceof CustomEmojiLookupError) {
           sendEmojiLookupUnavailable(res);
           return;
@@ -1368,7 +1378,7 @@ export const createApp = (): Express => {
 
         // CA3: un emoji personalizado eliminado ya no sirve para reacciones nuevas.
         // Quitar una reacción vieja (DELETE) sigue andando.
-        if (!(await isReactionEmojiUsable(emoji, userId))) {
+        if (!(await isReactionEmojiUsable(emoji, userId, { kind: 'channel', serverId: membership.serverId }))) {
           sendError(res, 422, 'unknown_emoji', 'this custom emoji is not available');
           return;
         }
@@ -1407,6 +1417,10 @@ export const createApp = (): Express => {
 
         res.status(result.added ? 201 : 200).send();
       } catch (error) {
+        if (error instanceof PremiumAuthorizationError) {
+          sendError(res, error.status, error.code, error.message);
+          return;
+        }
         if (error instanceof CustomEmojiLookupError) {
           sendEmojiLookupUnavailable(res);
           return;

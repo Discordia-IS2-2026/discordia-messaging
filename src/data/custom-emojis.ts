@@ -21,11 +21,12 @@ export interface CustomEmojiToken {
 /** Lo que servers dice que el autor puede usar ahora (`GET /internal/emojis`). */
 export interface UsableEmoji {
   id: string;
+  serverId: string;
   name: string;
   animated: boolean;
 }
 
-export const formatCustomEmoji = (emoji: UsableEmoji): string =>
+export const formatCustomEmoji = (emoji: CustomEmojiToken): string =>
   `<${emoji.animated ? 'a' : ''}:${emoji.name}:${emoji.id}>`;
 
 /** El token de una reacción, o null si es un emoji Unicode común. */
@@ -37,9 +38,25 @@ export const parseCustomEmoji = (value: string): CustomEmojiToken | null => {
 };
 
 /** Ids distintos de los emojis personalizados que aparecen en el texto. */
-export const extractCustomEmojiIds = (content: string): string[] => [
-  ...new Set([...content.matchAll(new RegExp(TOKEN_SOURCE, 'g'))].map((m) => m[3]!.toLowerCase())),
-];
+/** Exact historical occurrences may remain; extra occurrences are new uses. */
+const historicalUses = (previousContent: string) => {
+  const counts = new Map<string, number>();
+  for (const [token] of previousContent.matchAll(new RegExp(TOKEN_SOURCE, 'g'))) {
+    counts.set(token, (counts.get(token) ?? 0) + 1);
+  }
+  return (token: string): boolean => {
+    const count = counts.get(token) ?? 0;
+    if (!count) return false;
+    counts.set(token, count - 1);
+    return true;
+  };
+};
+
+export const extractCustomEmojiIds = (content: string, previousContent = ''): string[] => {
+  const preserved = historicalUses(previousContent);
+  return [...new Set([...content.matchAll(new RegExp(TOKEN_SOURCE, 'g'))]
+    .filter(([token]) => !preserved(token)).map((m) => m[3]!.toLowerCase()))];
+};
 
 /**
  * CA3: un emoji eliminado (o que el autor no puede usar) deja de estar
@@ -50,9 +67,12 @@ export const extractCustomEmojiIds = (content: string): string[] => [
 export const normalizeCustomEmojis = (
   content: string,
   usable: readonly UsableEmoji[],
+  previousContent = '',
 ): string => {
   const byId = new Map(usable.map((emoji) => [emoji.id.toLowerCase(), emoji]));
-  return content.replace(new RegExp(TOKEN_SOURCE, 'g'), (_token, _a, name: string, id: string) => {
+  const preserved = historicalUses(previousContent);
+  return content.replace(new RegExp(TOKEN_SOURCE, 'g'), (token, _a, name: string, id: string) => {
+    if (preserved(token)) return token;
     const emoji = byId.get(id.toLowerCase());
     return emoji ? formatCustomEmoji(emoji) : `:${name}:`;
   });
