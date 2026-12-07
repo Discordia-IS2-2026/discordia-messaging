@@ -24,8 +24,37 @@ export interface AppConfig {
   };
   /** URL base de discordia-servers para check-membership. undefined si no está seteada. */
   serversServiceUrl: string | undefined;
+  billingServiceUrl: string | undefined;
+  billingTimeoutMs: number;
   usersServiceUrl: string;
+  /** discordia-media: metadatos reales de los adjuntos y borrado de archivos. */
+  mediaServiceUrl: string;
+  /**
+   * Base pública de las URLs de media (STORAGE_PUBLIC_BASE_URL de media). Un
+   * adjunto tiene que estar bajo `<base>/attachment/`; sin base no se aceptan.
+   */
+  mediaPublicBaseUrl: string | undefined;
   skipMembershipCheck: boolean;
+  /**
+   * GIPHY: búsqueda de GIFs y validación del GIF de un mensaje. Sin apiKey,
+   * /gifs/* responde 503 y los mensajes no aceptan `gif`.
+   */
+  giphy: {
+    apiKey: string | undefined;
+    baseUrl: string;
+    /** Rating máximo (g, pg, pg-13, r). */
+    rating: string;
+    /** Idioma de la búsqueda (código de 2 letras). */
+    lang: string;
+  };
+  /** Vista previa de links (src/infra/unfurl.ts). */
+  linkPreviews: {
+    enabled: boolean;
+    /** Tiempo total para armar una tarjeta, redirecciones incluidas. */
+    timeoutMs: number;
+    /** Cuánto HTML (descomprimido) se lee como máximo. */
+    maxBytes: number;
+  };
   /** Primer bucket (año*100+mes) que se purga al borrar un canal cuando el evento
    * channel.deleted no trae channelCreatedAt (eventos viejos). */
   purgeFloorBucket: number;
@@ -78,8 +107,23 @@ export const config: AppConfig = {
     url: process.env.REDIS_URL ?? 'redis://localhost:6379',
   },
   serversServiceUrl: process.env.SERVERS_SERVICE_URL,
+  billingServiceUrl: process.env.BILLING_SERVICE_URL?.replace(/\/+$/, '') || undefined,
+  billingTimeoutMs: intFromEnv('BILLING_TIMEOUT_MS', 2000),
   usersServiceUrl: process.env.USERS_SERVICE_URL ?? 'http://localhost:8000',
+  mediaServiceUrl: process.env.MEDIA_SERVICE_URL ?? 'http://localhost:8001',
+  mediaPublicBaseUrl: process.env.MEDIA_PUBLIC_BASE_URL?.replace(/\/+$/, '') || undefined,
   skipMembershipCheck: boolFromEnv('SKIP_MEMBERSHIP_CHECK', false),
+  giphy: {
+    apiKey: process.env.GIPHY_API_KEY || undefined,
+    baseUrl: (process.env.GIPHY_BASE_URL || 'https://api.giphy.com').replace(/\/+$/, ''),
+    rating: process.env.GIPHY_RATING || 'pg-13',
+    lang: process.env.GIPHY_LANG || 'es',
+  },
+  linkPreviews: {
+    enabled: boolFromEnv('LINK_PREVIEWS_ENABLED', true),
+    timeoutMs: intFromEnv('UNFURL_TIMEOUT_MS', 3000),
+    maxBytes: intFromEnv('UNFURL_MAX_BYTES', 512 * 1024),
+  },
   // 202601: antes de que existiera el servicio, así que ningún mensaje queda afuera.
   purgeFloorBucket: intFromEnv('MESSAGING_PURGE_FLOOR_BUCKET', 202601),
   jwtSecret:

@@ -1,5 +1,7 @@
 import { types } from 'cassandra-driver';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+
+import { config } from '../config/index.js';
 
 const state = vi.hoisted(() => ({
   conversations: new Map<string, Record<string, unknown>>(),
@@ -9,6 +11,7 @@ const state = vi.hoisted(() => ({
   outbox: new Map<string, Record<string, unknown>>(),
   reactions: new Map<string, Record<string, unknown>>(),
   blocks: new Set<string>(),
+  pins: new Map<string, Record<string, unknown>>(),
   failBlockCheck: false,
   failInbox: false,
   failOutbox: false,
@@ -18,6 +21,9 @@ const state = vi.hoisted(() => ({
   executed: [] as string[],
 }));
 
+const media = vi.hoisted(() => ({ deleteMediaObjects: vi.fn() }));
+vi.mock('../infra/media.js', () => ({ deleteMediaObjects: media.deleteMediaObjects }));
+
 vi.mock('../infra/cassandra.js', () => {
   const row = (values: Record<string, unknown>) => ({ get: (column: string) => values[column] });
   const result = (values: Record<string, unknown>[] = [], applied = false) => ({
@@ -26,6 +32,8 @@ vi.mock('../infra/cassandra.js', () => {
   });
   const uuid = (value: unknown) => ({ toString: () => String(value) });
   const timeuuid = (value: unknown) => ({ toString: () => String(value) });
+  // types.unset no se escribe: la columna queda null, como en Cassandra.
+  const column = (value: unknown) => (typeof value === 'string' ? value : null);
   return {
     getCassandraClient: () => ({
       execute: async (rawCql: string, params: unknown[]) => {
@@ -61,7 +69,10 @@ vi.mock('../infra/cassandra.js', () => {
           const existing = state.keys.get(key);
           if (insert) {
             if (existing) return result([existing]);
-            state.keys.set(key, { message_id: timeuuid(params[3]), content: params[4], persisted: false });
+            state.keys.set(key, {
+              message_id: timeuuid(params[3]), content: params[4], attachments: column(params[5]),
+              forwarded: column(params[6]), persisted: false,
+            });
             return result([], true);
           }
           if (cql.startsWith('SELECT')) return result(existing ? [existing] : []);
@@ -118,9 +129,18 @@ vi.mock('../infra/cassandra.js', () => {
             if (state.failMessage) { state.failMessage = false; throw new Error('message write failed'); }
             const key = params.slice(0, 3).join(':');
             if (state.messages.has(key)) return result();
+            if (cql.includes('system_type')) {
+              state.messages.set(key, {
+                conversation_id: uuid(params[0]), bucket: params[1], message_id: timeuuid(params[2]),
+                author_id: uuid(params[3]), content: '', attachments: null,
+                system_type: params[4], system_ref: timeuuid(params[5]), edited: false, deleted: false,
+              });
+              return result([], true);
+            }
             state.messages.set(key, {
               conversation_id: uuid(params[0]), bucket: params[1], message_id: timeuuid(params[2]),
-              author_id: uuid(params[3]), content: params[4], edited: false, deleted: false,
+              author_id: uuid(params[3]), content: params[4], attachments: column(params[5]),
+              forwarded: column(params[6]), edited: false, deleted: false,
             });
             return result([], true);
           }
@@ -143,6 +163,19 @@ vi.mock('../infra/cassandra.js', () => {
           filtered.sort((a, b) => (millis(a.message_id) - millis(b.message_id)) * (cql.includes(' ASC') ? 1 : -1));
           return result(filtered.slice(0, Number(params.at(-1))));
         }
+        if (cql.includes('.direct_pins_by_conversation')) {
+          if (cql.startsWith('INSERT')) {
+            state.pins.set(`${params[0]}:${params[1]}`, {
+              conversation_id: uuid(params[0]), message_id: timeuuid(params[1]),
+              pinned_by: uuid(params[2]), pinned_at: params[3],
+            });
+            return result();
+          }
+          if (cql.startsWith('DELETE')) { state.pins.delete(`${params[0]}:${params[1]}`); return result(); }
+          const rows = [...state.pins.values()].filter((value) => String(value.conversation_id) === params[0]);
+          return result(cql.includes('message_id = ?')
+            ? rows.filter((value) => String(value.message_id) === params[1]) : rows);
+        }
         throw new Error(`unexpected CQL ${cql}`);
       },
     }),
@@ -153,8 +186,9 @@ import {
   changeDirectReaction, deleteDirectMessage, directConversationId, editDirectMessage,
   getDirectConversation, getDirectHistory, getDirectMessage, getDirectReactions,
   listDirectConversations, sendDirectMessage,
-  recoverDirectSend, completeDirectEvent,
+  recoverDirectSend, completeDirectEvent, pinDirectMessage, createDirectSystemMessage,
 } from './direct.js';
+import { deleteDirectPin, listDirectPins } from './direct-pins.js';
 import { isDirectBlocked, setDirectBlock } from './direct-blocks.js';
 import { pendingDirectEvents } from './direct-outbox.js';
 import { DirectEventRelay } from '../jobs/direct-event-relay.js';
@@ -162,6 +196,10 @@ import { DirectEventRelay } from '../jobs/direct-event-relay.js';
 const A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const C = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+const ATTACHMENT = {
+  url: 'http://storage.test/discordia-media/attachment/0f8fad5b-d9cb-469f-a165-70867728950e.png',
+  name: 'foto.png', contentType: 'image/png', sizeBytes: 2048,
+};
 const send = (clientMsgId = '1', content = 'hola', authorId = A, recipientId = B) =>
   sendDirectMessage({ authorId, recipientId, content, clientMsgId });
 beforeEach(() => {
@@ -169,7 +207,7 @@ beforeEach(() => {
   state.keys.clear(); state.reactions.clear(); state.executed = []; state.failInbox = false;
   state.outbox.clear(); state.failOutbox = false; state.failMessage = false;
   state.failReceipt = false; state.failRemoval = false;
-  state.blocks.clear(); state.failBlockCheck = false;
+  state.blocks.clear(); state.failBlockCheck = false; state.pins.clear();
 });
 
 describe('durable DM event delivery', () => {
@@ -354,6 +392,67 @@ describe('direct conversation persistence', () => {
     await send(); await send('1', 'respuesta', B, A); await send('1', 'otra', A, C);
     expect(state.messages.size).toBe(3);
   });
+  it('persists attachments and returns them in the message', async () => {
+    const sent = await sendDirectMessage({
+      authorId: A, recipientId: B, content: '', clientMsgId: 'att', attachments: [ATTACHMENT],
+    });
+    expect(sent.message.attachments).toEqual([ATTACHMENT]);
+    const replay = await sendDirectMessage({
+      authorId: A, recipientId: B, content: '', clientMsgId: 'att', attachments: [ATTACHMENT],
+    });
+    expect(replay.wasReplayed).toBe(true);
+    expect(replay.message.attachments).toEqual([ATTACHMENT]);
+  });
+  it('rejects a retry with different attachments', async () => {
+    await sendDirectMessage({ authorId: A, recipientId: B, content: '', clientMsgId: 'att', attachments: [ATTACHMENT] });
+    await expect(sendDirectMessage({ authorId: A, recipientId: B, content: '', clientMsgId: 'att' }))
+      .rejects.toMatchObject({ status: 409, code: 'idempotency_conflict' });
+  });
+  it('deleting a message hides its attachments and deletes their files', async () => {
+    const originalBase = config.mediaPublicBaseUrl;
+    config.mediaPublicBaseUrl = 'http://storage.test/discordia-media';
+    onTestFinished(() => { config.mediaPublicBaseUrl = originalBase; });
+    const sent = await sendDirectMessage({
+      authorId: A, recipientId: B, content: '', clientMsgId: 'att', attachments: [ATTACHMENT],
+    });
+    const deleted = await deleteDirectMessage(sent.message.conversationId, sent.message.messageId, A);
+    expect(deleted.attachments).toEqual([]);
+    expect(media.deleteMediaObjects).toHaveBeenCalledWith([
+      'attachment/0f8fad5b-d9cb-469f-a165-70867728950e.png',
+    ]);
+    expect((await getDirectMessage(sent.message.conversationId, sent.message.messageId)).attachments).toEqual([]);
+  });
+  it('a forward persists its mark and a retry keeps the stored copies', async () => {
+    const forwarded = { source: { channelId: C, messageId: '581d3c50-bccb-11f1-8de9-0242ac120002' } };
+    const sent = await sendDirectMessage({
+      authorId: A, recipientId: B, content: 'hola', clientMsgId: 'fwd', attachments: [ATTACHMENT], forwarded,
+    });
+    expect(sent.message.forwarded).toEqual(forwarded);
+    expect((await getDirectMessage(sent.message.conversationId, sent.message.messageId)).forwarded).toEqual(forwarded);
+    // El reintento trae otra copia del archivo (otra URL): no es un conflicto.
+    const retryCopy = { ...ATTACHMENT, url: ATTACHMENT.url.replace('0f8fad5b', '1f8fad5b') };
+    const replay = await sendDirectMessage({
+      authorId: A, recipientId: B, content: 'hola', clientMsgId: 'fwd', attachments: [retryCopy], forwarded,
+    });
+    expect(replay.wasReplayed).toBe(true);
+    expect(replay.message.attachments).toEqual([ATTACHMENT]);
+    expect(state.messages.size).toBe(1);
+  });
+  it('a plain send and a forward cannot share a clientMsgId', async () => {
+    await send('mix');
+    await expect(sendDirectMessage({
+      authorId: A, recipientId: B, content: 'hola', clientMsgId: 'mix', forwarded: { source: null },
+    })).rejects.toMatchObject({ status: 409, code: 'idempotency_conflict' });
+  });
+  it('a forwarded message cannot be edited and a deleted one drops the mark', async () => {
+    const { message } = await sendDirectMessage({
+      authorId: A, recipientId: B, content: 'hola', clientMsgId: 'fwd', forwarded: { source: null },
+    });
+    await expect(editDirectMessage(message.conversationId, message.messageId, A, 'otro'))
+      .rejects.toMatchObject({ status: 400, code: 'forwarded_message_not_editable' });
+    await deleteDirectMessage(message.conversationId, message.messageId, A);
+    expect(await getDirectMessage(message.conversationId, message.messageId)).not.toHaveProperty('forwarded');
+  });
   it('rejects conflicting content on a retry', async () => {
     await send();
     await expect(send('1', 'otro')).rejects.toMatchObject({ status: 409, code: 'idempotency_conflict' });
@@ -398,6 +497,23 @@ describe('direct conversation persistence', () => {
 });
 
 describe('private message operations', () => {
+  it('authorizes edits against persisted history after author checks and before writes', async () => {
+    const { message } = await send();
+    const authorize = vi.fn().mockRejectedValue(new Error('Premium unavailable'));
+    const executedBefore = state.executed.length;
+    await expect(editDirectMessage(message.conversationId, message.messageId, A, 'nuevo', authorize))
+      .rejects.toThrow('Premium unavailable');
+    expect(authorize).toHaveBeenCalledExactlyOnceWith('nuevo', 'hola');
+    expect(state.executed.slice(executedBefore).every((cql) => cql.startsWith('SELECT'))).toBe(true);
+    expect((await getDirectMessage(message.conversationId, message.messageId)).content).toBe('hola');
+    authorize.mockClear();
+    await expect(editDirectMessage(message.conversationId, message.messageId, B, 'nuevo', authorize))
+      .rejects.toMatchObject({ status: 403 });
+    expect(authorize).not.toHaveBeenCalled();
+    authorize.mockResolvedValue('autorizado');
+    expect((await editDirectMessage(message.conversationId, message.messageId, A, 'nuevo', authorize)).content)
+      .toBe('autorizado');
+  });
   it('only the author may edit or delete, even when the other user participates', async () => {
     const { message } = await send();
     await expect(editDirectMessage(message.conversationId, message.messageId, B, 'bad')).rejects.toMatchObject({ status: 403 });
@@ -450,5 +566,59 @@ describe('private message operations', () => {
     const { conversation } = await send();
     await expect(getDirectHistory({ conversation, direction: 'after', limit: 10 })).rejects.toThrow('requires a cursor');
     await expect(getDirectHistory({ conversation, direction: 'before', limit: 10, cursor: 'bad' })).rejects.toThrow('invalid cursor');
+  });
+});
+
+describe('direct pinned messages', () => {
+  it('either participant pins a message by the other one, idempotently, and history marks it', async () => {
+    const { conversation, message } = await send();
+    const first = await pinDirectMessage(conversation, message.messageId, B);
+    expect(first).toMatchObject({ created: true, pin: { messageId: message.messageId, pinnedBy: B } });
+    const again = await pinDirectMessage(conversation, message.messageId, A);
+    expect(again).toEqual({ created: false, pin: first.pin });
+    expect((await listDirectPins(conversation.conversationId)).map((pin) => pin.pinnedBy)).toEqual([B]);
+
+    const history = await getDirectHistory({ conversation, direction: 'before', limit: 10 });
+    expect(history.items[0]).toMatchObject({ messageId: message.messageId, pinned: true });
+
+    expect(await deleteDirectPin(conversation.conversationId, message.messageId)).toBe(true);
+    expect(await deleteDirectPin(conversation.conversationId, message.messageId)).toBe(false);
+  });
+
+  it('rejects deleted messages, blocked conversations and the pin limit', async () => {
+    const { conversation, message } = await send();
+    await setDirectBlock(B, A, true);
+    await expect(pinDirectMessage(conversation, message.messageId, A))
+      .rejects.toMatchObject({ status: 403, code: 'direct_message_blocked' });
+    await setDirectBlock(B, A, false);
+
+    for (let i = 0; i < 50; i += 1) {
+      state.pins.set(`${conversation.conversationId}:p${i}`, {
+        conversation_id: { toString: () => conversation.conversationId },
+        message_id: { toString: () => `p${i}` }, pinned_by: { toString: () => B },
+        pinned_at: new Date('2026-01-01T00:00:00Z'),
+      });
+    }
+    await expect(pinDirectMessage(conversation, message.messageId, A))
+      .rejects.toMatchObject({ status: 409, code: 'pin_limit_reached' });
+
+    state.pins.clear();
+    await deleteDirectMessage(conversation.conversationId, message.messageId, A);
+    await expect(pinDirectMessage(conversation, message.messageId, A)).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('the pin notice is a system message: in history, never editable nor pinnable', async () => {
+    const { conversation, message } = await send();
+    const notice = await createDirectSystemMessage(
+      conversation.conversationId, B, { type: 'pin', pinnedMessageId: message.messageId },
+    );
+    expect(notice).toMatchObject({ authorId: B, content: '', system: { type: 'pin', pinnedMessageId: message.messageId } });
+    const history = await getDirectHistory({ conversation, direction: 'before', limit: 10 });
+    expect(history.items.find((item) => item.messageId === notice.messageId))
+      .toMatchObject({ content: '', system: notice.system });
+    await expect(editDirectMessage(conversation.conversationId, notice.messageId, B, 'x'))
+      .rejects.toMatchObject({ status: 400, code: 'system_message_not_editable' });
+    await expect(pinDirectMessage(conversation, notice.messageId, A))
+      .rejects.toMatchObject({ status: 400, code: 'system_message_not_pinnable' });
   });
 });

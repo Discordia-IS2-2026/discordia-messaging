@@ -38,6 +38,10 @@ CREATE TABLE IF NOT EXISTS messages_by_channel (
     content      text,
     mentions     set<uuid>,    -- ids de usuarios mencionados, validados server-side
     mentioned_roles set<uuid>, -- ids de roles mencionados (CA2), validados server-side
+    mentions_everyone boolean,  -- @everyone validado server-side (CA3)
+    reply_to_message_id timeuuid, -- mensaje del mismo canal al que responde (null si no es respuesta)
+    attachments  text,         -- JSON [{url, name, contentType, sizeBytes}]: solo referencias,
+                               -- los archivos viven en discordia-media (migración 0004)
     edited       boolean,
     deleted      boolean,
     PRIMARY KEY ((channel_id, bucket), message_id)
@@ -137,6 +141,24 @@ servicio se rompió. Desde entonces:
   arranque.
 
 Reglas completas en `db/README.md`.
+
+### Índices de lectura por servidor (búsqueda y galería)
+
+`messages_by_channel` solo se lee por canal y mes. Las vistas que cruzan los
+canales de un servidor tienen tablas propias, particionadas también por canal y
+mes, que **solo ubican mensajes**: el contenido y el flag `deleted` se leen siempre
+de `messages_by_channel`, y los permisos se piden a Servers en cada página.
+
+- Búsqueda: `message_search_buckets` y `message_search_postings`
+  (`docs/contracts/message-search.contract.md`).
+- Galería multimedia: `media_by_channel ((channel_id, kind, bucket), message_id)` y
+  `media_buckets_by_channel ((channel_id, kind), bucket)`, una fila por mensaje y
+  pestaña (`image`, `video`, `file`; sin GIFs)
+  (`docs/contracts/media-gallery.contract.md`).
+
+Son tablas nuevas, así que las crea el baseline (`CREATE TABLE IF NOT EXISTS`), sin
+migración. Los datos anteriores se cargan con un job de backfill que corre una vez
+por base (`message_search_jobs`).
 
 ## Alternativas descartadas
 

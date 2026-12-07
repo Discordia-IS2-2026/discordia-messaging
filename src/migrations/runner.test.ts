@@ -285,7 +285,7 @@ describe('repository schema files', () => {
     const { schemaCql: schema, migrations } = await loadSchemaFiles();
 
     expect(keyspaceStatement(schema, 'discordia_messaging')).toMatch(/^CREATE KEYSPACE IF NOT EXISTS discordia_messaging/);
-    expect(migrations.map((item) => item.version)).toEqual(['0001', '0002']);
+    expect(migrations.map((item) => item.version)).toEqual(['0001', '0002', '0003', '0004', '0005', '0006', '0007', '0008', '0009', '0010']);
     expect(splitCqlStatements(migrations[0]!.cql)).toEqual([
       'ALTER TABLE messages_by_channel ADD mentions set<uuid>',
       'ALTER TABLE messages_by_channel ADD mentioned_roles set<uuid>',
@@ -294,8 +294,33 @@ describe('repository schema files', () => {
     expect(splitCqlStatements(migrations[1]!.cql)).toEqual([
       'ALTER TABLE direct_send_keys ADD event_published boolean',
     ]);
+    expect(splitCqlStatements(migrations[2]!.cql)).toEqual([
+      'ALTER TABLE messages_by_channel ADD reply_to_message_id timeuuid',
+    ]);
+    expect(splitCqlStatements(migrations[3]!.cql)).toEqual([
+      'ALTER TABLE messages_by_channel ADD attachments text',
+      'ALTER TABLE direct_messages ADD attachments text',
+      'ALTER TABLE direct_send_keys ADD attachments text',
+    ]);
+    expect(splitCqlStatements(migrations[4]!.cql)).toEqual([
+      'ALTER TABLE messages_by_channel ADD has_poll boolean',
+    ]);
+    expect(splitCqlStatements(migrations[5]!.cql)).toEqual([
+      'ALTER TABLE messages_by_channel ADD system_type text',
+      'ALTER TABLE messages_by_channel ADD system_ref timeuuid',
+      'ALTER TABLE direct_messages ADD system_type text',
+      'ALTER TABLE direct_messages ADD system_ref timeuuid',
+    ]);
     // Toda columna que agrega una migración también está en el schema completo.
-    for (const column of ['mentions ', 'mentioned_roles ', 'mentions_everyone ', 'event_published ']) {
+    for (const column of [
+      'mentions ',
+      'mentioned_roles ',
+      'mentions_everyone ',
+      'event_published ',
+      'reply_to_message_id ',
+      'attachments ',
+      'has_poll ',
+    ]) {
       expect(schema).toContain(column);
     }
   });

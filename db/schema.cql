@@ -19,8 +19,17 @@ CREATE TABLE IF NOT EXISTS messages_by_channel (
     mentions     set<uuid>,    -- ids de usuarios mencionados, validados server-side
     mentioned_roles set<uuid>, -- ids de roles mencionados (CA2), validados server-side
     mentions_everyone boolean,  -- @everyone validado server-side (CA3)
+    reply_to_message_id timeuuid, -- mensaje del mismo canal al que responde (null si no es respuesta)
+    has_poll     boolean,      -- el mensaje es una encuesta (ver polls_by_message)
+    system_type  text,         -- aviso del sistema ('pin'); null en los mensajes comunes
+    system_ref   timeuuid,     -- mensaje al que se refiere el aviso (el fijado)
+    attachments  text,         -- JSON [{url, name, contentType, sizeBytes}] (null si no tiene)
+    forwarded    text,         -- JSON {"source": {...} | null} si es un reenvío (null si no)
+    embeds       text,         -- JSON [{type, url, title, ...}]: vistas previas de links (null si no tiene)
+    components   text,         -- JSON [{type, id, label, emoji}]: botones que puso un bot (null si no tiene)
     edited       boolean,
     deleted      boolean,
+    deleted_by   uuid,         -- quién lo eliminó (autor o moderador); null si no está eliminado
     PRIMARY KEY ((channel_id, bucket), message_id)
 ) WITH CLUSTERING ORDER BY (message_id DESC);
 
@@ -52,6 +61,40 @@ CREATE TABLE IF NOT EXISTS reactions_by_message (
     added_at     timeuuid,
     PRIMARY KEY (message_id, emoji, user_id)
 );
+
+-- Encuesta de un mensaje (1:1 con messages_by_channel.has_poll = true).
+-- answers es JSON [{answerId, text, emoji}]: se escribe una vez y no se edita.
+-- ended_at solo se completa si el autor la termina antes de expires_at.
+CREATE TABLE IF NOT EXISTS polls_by_message (
+    message_id        timeuuid,
+    question          text,
+    answers           text,
+    allow_multiselect boolean,
+    expires_at        timestamp,
+    ended_at          timestamp,
+    PRIMARY KEY (message_id)
+);
+
+-- Votos de una encuesta. Partición por message_id: una lectura trae todos los
+-- votos; clustering (user_id, answer_id) permite cambiar el voto de un usuario.
+CREATE TABLE IF NOT EXISTS poll_votes_by_message (
+    message_id   timeuuid,
+    user_id      uuid,
+    answer_id    int,
+    PRIMARY KEY ((message_id), user_id, answer_id)
+);
+
+-- Mensajes fijados de un canal (como en Discord). Una partición por canal, con
+-- a lo sumo 50 filas (MAX_PINS_PER_CHANNEL en src/data/pins.ts): el historial la
+-- lee entera para marcar `pinned` y la lista se ordena por pinned_at en memoria.
+-- Desfijar o borrar el mensaje borra la fila; channel.deleted borra la partición.
+CREATE TABLE IF NOT EXISTS pins_by_channel (
+    channel_id   uuid,
+    message_id   timeuuid,
+    pinned_by    uuid,
+    pinned_at    timestamp,
+    PRIMARY KEY ((channel_id), message_id)
+) WITH CLUSTERING ORDER BY (message_id DESC);
 
 -- Idempotencia explícita para envíos (client_msg_id) y para eventos de RabbitMQ.
 -- Un solo store con TTL evita acumular filas de reintentos ya resueltos.
@@ -98,6 +141,11 @@ CREATE TABLE IF NOT EXISTS direct_messages (
     message_id timeuuid,
     author_id uuid,
     content text,
+    attachments text, -- JSON [{url, name, contentType, sizeBytes}] (null si no tiene)
+    system_type text, -- aviso del sistema ('pin'); null en los mensajes comunes
+    system_ref timeuuid, -- mensaje al que se refiere el aviso (el fijado)
+    forwarded text, -- JSON {"source": {...} | null} si es un reenvío (null si no)
+    embeds text, -- JSON [{type, url, title, ...}]: vistas previas de links (null si no tiene)
     edited boolean,
     deleted boolean,
     PRIMARY KEY ((conversation_id, bucket), message_id)
@@ -111,6 +159,8 @@ CREATE TABLE IF NOT EXISTS direct_send_keys (
     client_msg_id text,
     message_id timeuuid,
     content text,
+    attachments text, -- los del envío: el reintento tiene que traer los mismos
+    forwarded text, -- marca del reenvío (null si no es uno)
     persisted boolean,
     event_published boolean,
     PRIMARY KEY ((author_id, conversation_id), client_msg_id)
@@ -128,6 +178,15 @@ CREATE TABLE IF NOT EXISTS direct_event_outbox (
     client_msg_id text,
     PRIMARY KEY ((shard), message_id)
 ) WITH CLUSTERING ORDER BY (message_id ASC);
+
+-- Mensajes fijados de un chat privado: igual que pins_by_channel (a lo sumo 50).
+CREATE TABLE IF NOT EXISTS direct_pins_by_conversation (
+    conversation_id uuid,
+    message_id timeuuid,
+    pinned_by uuid,
+    pinned_at timestamp,
+    PRIMARY KEY ((conversation_id), message_id)
+) WITH CLUSTERING ORDER BY (message_id DESC);
 
 CREATE TABLE IF NOT EXISTS direct_reactions (
     message_id timeuuid,
@@ -159,6 +218,26 @@ CREATE TABLE IF NOT EXISTS message_search_postings (
     message_id text,
     PRIMARY KEY ((channel_id, bucket, search_key), created_at, message_id)
 ) WITH CLUSTERING ORDER BY (created_at DESC, message_id DESC);
+
+-- Galería multimedia del servidor (docs/contracts/media-gallery.contract.md).
+-- Una fila por mensaje y pestaña ('image' | 'video' | 'file'; los GIFs no van):
+-- solo ubica el mensaje, los adjuntos se leen de messages_by_channel. Partición
+-- por canal, pestaña y mes, como messages_by_channel.
+CREATE TABLE IF NOT EXISTS media_by_channel (
+    channel_id   uuid,
+    kind         text,
+    bucket       int,
+    message_id   timeuuid,
+    PRIMARY KEY ((channel_id, kind, bucket), message_id)
+) WITH CLUSTERING ORDER BY (message_id DESC);
+
+-- Meses con algo de cada pestaña: la galería no consulta particiones vacías.
+CREATE TABLE IF NOT EXISTS media_buckets_by_channel (
+    channel_id   uuid,
+    kind         text,
+    bucket       int,
+    PRIMARY KEY ((channel_id, kind), bucket)
+) WITH CLUSTERING ORDER BY (bucket DESC);
 
 -- Successful historical backfills survive container recreation and restarts.
 CREATE TABLE IF NOT EXISTS message_search_jobs (

@@ -4,6 +4,13 @@ import type { ConsumeMessage } from 'amqplib';
 import { types } from 'cassandra-driver';
 
 import { config } from '../config/index.js';
+import type { Poll } from '../data/polls.js';
+import type { ForwardedInfo } from '../data/forward.js';
+import type { MessageAttachment } from '../data/attachments.js';
+import type { MessageComponent } from '../data/components.js';
+import type { MessageEmbed } from '../data/embeds.js';
+import type { Message } from '../data/messages.js';
+import type { ReplyReference } from '../data/replies.js';
 import { loggerFor } from '../logging/logger.js';
 import { getCassandraClient } from './cassandra.js';
 import { RabbitMQConnection } from './rabbitmq-connection.js';
@@ -150,12 +157,24 @@ export interface MessageCreatedEventPayload {
   mentionedRoles: string[];
   /** `true` si `@everyone` fue aceptado server-side (CA3). */
   mentionsEveryone: boolean;
+  /** Cita del mensaje al que responde, o null (src/data/replies.ts). */
+  replyTo: ReplyReference | null;
+  /** Encuesta del mensaje, o null (src/data/polls.ts). */
+  poll: Poll | null;
+  /** Archivos adjuntos ([] si no tiene), validados contra discordia-media. */
+  attachments: MessageAttachment[];
+  /** Solo si es un reenvío (src/data/forward.ts). */
+  forwarded?: ForwardedInfo;
+  /** Botones del mensaje (solo si los puso un bot). */
+  components?: MessageComponent[];
   edited: boolean;
   deleted: boolean;
   createdAt: string;
   clientMsgId: string;
   /** Servidor del canal, si check-membership lo devolvió; si no, el campo no va. */
   serverId?: string;
+  /** Solo en hilos: el canal del que salió, si check-membership lo devolvió. */
+  parentChannelId?: string;
 }
 
 export interface MessageUpdatedEventPayload {
@@ -167,7 +186,33 @@ export interface MessageUpdatedEventPayload {
   edited: boolean;
   deleted: boolean;
   createdAt: string;
+  /**
+   * Vistas previas de los links, solo si cambiaron (las publica
+   * src/jobs/link-embeds.ts). Ausente: el cliente conserva las que tenía.
+   */
+  embeds?: MessageEmbed[];
+  /**
+   * Botones del mensaje, solo si cambiaron (PUT .../components; [] = se sacaron).
+   * Ausente: el cliente conserva los que tenía.
+   */
+  components?: MessageComponent[];
   /** Servidor del canal, si check-membership lo devolvió; si no, el campo no va. */
+  serverId?: string;
+}
+
+/**
+ * Alguien tocó un botón de un mensaje (`message.interaction`). No va a los
+ * clientes: lo consume el bot autor del mensaje (p. ej. discordia-music).
+ */
+export interface MessageInteractionEventPayload {
+  channelId: string;
+  messageId: string;
+  /** Autor del mensaje: el bot que tiene que responder. */
+  messageAuthorId: string;
+  componentId: string;
+  /** Quien tocó el botón. */
+  userId: string;
+  createdAt: string;
   serverId?: string;
 }
 
@@ -176,7 +221,12 @@ export interface MessageDeletedEventPayload {
   bucket: number;
   messageId: string;
   authorId: string;
-  content: string;
+  /** Quien lo eliminó: el autor o alguien con MANAGE_MESSAGES/ADMINISTRATOR. */
+  deletedBy: string;
+  /** true si quien lo eliminó no es el autor (`authorId`). */
+  byModerator: boolean;
+  /** Siempre vacío: el texto de un mensaje borrado no se publica. */
+  content: '';
   edited: boolean;
   deleted: boolean;
   createdAt: string;
@@ -189,6 +239,38 @@ export interface ReactionEventPayload {
   messageId: string;
   userId: string;
   emoji: string;
+}
+
+/** Votos o fin de una encuesta: lleva la encuesta completa, ya actualizada. */
+export interface PollUpdatedEventPayload {
+  channelId: string;
+  messageId: string;
+  /** Quién votó, quitó su voto o la terminó. */
+  userId: string;
+  poll: Poll;
+  serverId?: string;
+}
+
+/** Un mensaje del canal quedó fijado: lleva el mensaje para sumarlo a la lista sin recargarla. */
+export interface MessagePinnedEventPayload {
+  channelId: string;
+  messageId: string;
+  /** Quién lo fijó. */
+  userId: string;
+  pinnedAt: string;
+  message: Message;
+  /** Aviso "X fijó un mensaje" que quedó en el canal (null si no se pudo crear). */
+  systemMessage: Message | null;
+  serverId?: string;
+}
+
+/** Se desfijó un mensaje (a mano o porque se borró). */
+export interface MessageUnpinnedEventPayload {
+  channelId: string;
+  messageId: string;
+  /** Quién lo desfijó (o borró el mensaje). */
+  userId: string;
+  serverId?: string;
 }
 
 /** Ids del payload que se pueden loguear (nunca content). */

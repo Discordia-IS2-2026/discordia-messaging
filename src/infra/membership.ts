@@ -20,7 +20,60 @@ export interface MembershipCheckResult {
    * válido. Un servers sin actualizar no lo manda: el chequeo sigue igual.
    */
   serverId?: string;
+  /**
+   * Palabras prohibidas del servidor (filtro automático). Servers las manda en
+   * check-membership; un servers sin actualizar no las manda y queda `[]`.
+   */
+  blockedWords: string[];
+  /**
+   * Fin del aislamiento temporal vigente (ISO 8601), si servers lo informa. Solo
+   * viene mientras dura; en ese caso `permissions` ya llega sin SEND_MESSAGES.
+   * Messaging no compara fechas: la expiración y el levantamiento los resuelve
+   * servers en cada consulta (sin caché).
+   */
+  timedOutUntil?: string;
+  /**
+   * Nombres del servidor y del canal (solo si allowed). Se guardan al reenviar un
+   * mensaje mostrando su origen; un servers sin actualizar no los manda.
+   */
+  serverName?: string;
+  channelName?: string;
+  /**
+   * Solo en hilos: el canal del que salió, si servers lo devuelve como UUID válido.
+   * Se reenvía en message.created (notifications le aplica sus preferencias).
+   */
+  parentChannelId?: string;
 }
+
+const parseParentChannelId = (body: object): { parentChannelId?: string } =>
+  'parentChannelId' in body &&
+  typeof body.parentChannelId === 'string' &&
+  UUID_RE.test(body.parentChannelId)
+    ? { parentChannelId: body.parentChannelId }
+    : {};
+
+const parseTimedOutUntil = (body: object): { timedOutUntil?: string } =>
+  'timedOutUntil' in body &&
+  typeof body.timedOutUntil === 'string' &&
+  !Number.isNaN(Date.parse(body.timedOutUntil))
+    ? { timedOutUntil: body.timedOutUntil }
+    : {};
+
+const NAME_MAX_LENGTH = 100;
+
+/** serverName / channelName: solo strings no vacíos, recortados. */
+const nameField = (body: object, key: 'serverName' | 'channelName'): string | undefined => {
+  const value = (body as Record<string, unknown>)[key];
+  return typeof value === 'string' && value.trim().length > 0
+    ? value.trim().slice(0, NAME_MAX_LENGTH)
+    : undefined;
+};
+
+const parseNames = (body: object): { serverName?: string; channelName?: string } => {
+  const serverName = nameField(body, 'serverName');
+  const channelName = nameField(body, 'channelName');
+  return { ...(serverName ? { serverName } : {}), ...(channelName ? { channelName } : {}) };
+};
 
 /**
  * GET /internal/channels/{channelId}/membership?userId={userId} en
@@ -37,10 +90,15 @@ const checkMembership = async (userId: string, channelId: string): Promise<Membe
     `${config.serversServiceUrl}/internal/channels/${encodeURIComponent(channelId)}` +
     `/membership?userId=${encodeURIComponent(userId)}`;
 
-  const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
+  const response = await fetch(url, {
+    signal: AbortSignal.timeout(5000),
+    redirect: 'error',
+    headers: process.env.INTERNAL_SERVICE_TOKEN
+      ? { 'x-internal-token': process.env.INTERNAL_SERVICE_TOKEN } : {},
+  });
 
   if (response.status === 403) {
-    return { allowed: false, permissions: [] };
+    return { allowed: false, permissions: [], blockedWords: [] };
   }
   if (response.status !== 200) {
     throw new MembershipCheckError(`unexpected check-membership response: ${response.status}`);
@@ -62,9 +120,19 @@ const checkMembership = async (userId: string, channelId: string): Promise<Membe
       typeof permission === 'string' && permission.length > 0)
       ? [...new Set(body.permissions)]
       : [];
+  // Un array malformado o ausente se trata como lista vacía: no filtra nada.
+  const blockedWords =
+    'blockedWords' in body && Array.isArray(body.blockedWords)
+      ? body.blockedWords.filter((word): word is string =>
+        typeof word === 'string' && word.length > 0)
+      : [];
   return 'serverId' in body && typeof body.serverId === 'string' && UUID_RE.test(body.serverId)
-    ? { allowed, permissions, serverId: body.serverId }
-    : { allowed, permissions };
+    ? {
+      allowed, permissions, blockedWords, serverId: body.serverId,
+      ...parseTimedOutUntil(body), ...(allowed ? parseNames(body) : {}),
+      ...parseParentChannelId(body),
+    }
+    : { allowed, permissions, blockedWords, ...parseTimedOutUntil(body), ...parseParentChannelId(body) };
 };
 
 /**
@@ -81,7 +149,11 @@ export const checkChannelMembership = async (
   channelId: string,
 ): Promise<MembershipCheckResult> => {
   if (config.skipMembershipCheck) {
-    return { allowed: true, permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES'] };
+    return {
+      allowed: true,
+      permissions: ['VIEW_CHANNEL', 'SEND_MESSAGES', 'PIN_MESSAGES', 'MANAGE_MESSAGES'],
+      blockedWords: [],
+    };
   }
   if (!config.serversServiceUrl) {
     logger.error(
@@ -101,6 +173,27 @@ export const checkChannelMembership = async (
     throw new MembershipCheckError('membership check failed');
   }
 };
+
+/**
+ * Fin del aislamiento si es la causa de que falte SEND_MESSAGES; si no, undefined.
+ * Lo usan los caminos que suman contenido a un canal (enviar, editar, reaccionar)
+ * para responder 403 member_timed_out en vez del error genérico.
+ */
+export const timedOutUntilBlockingSend = (
+  membership: MembershipCheckResult,
+): string | undefined =>
+  membership.allowed && !membership.permissions.includes('SEND_MESSAGES')
+    ? membership.timedOutUntil
+    : undefined;
+
+/**
+ * Puede eliminar mensajes de cualquier miembro en ese canal. Servers ya resuelve rol,
+ * overrides y owner; ADMINISTRATOR lo incluye (por si servers no conoce MANAGE_MESSAGES).
+ */
+export const canManageMessages = (membership: MembershipCheckResult): boolean =>
+  membership.allowed &&
+  (membership.permissions.includes('MANAGE_MESSAGES') ||
+    membership.permissions.includes('ADMINISTRATOR'));
 
 /**
  * Misma puerta, solo el boolean: la usan el WebSocket (src/ws/server.ts), el

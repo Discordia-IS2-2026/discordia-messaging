@@ -1,6 +1,6 @@
 import jwt from 'jsonwebtoken';
 import request from 'supertest';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { config } from '../config/index.js';
 import { DirectError } from '../data/direct.js';
 import { InvalidCursorError } from '../data/history.js';
@@ -11,14 +11,19 @@ const mocks = vi.hoisted(() => ({
   getDirectHistory: vi.fn(), getDirectMessage: vi.fn(), editDirectMessage: vi.fn(),
   deleteDirectMessage: vi.fn(), getDirectReactions: vi.fn(), changeDirectReaction: vi.fn(),
   revoked: vi.fn(), fetch: vi.fn(), publishEvent: vi.fn(), directBlocked: vi.fn(), setBlock: vi.fn(),
+  pinDirectMessage: vi.fn(), createDirectSystemMessage: vi.fn(), listDirectPins: vi.fn(), deleteDirectPin: vi.fn(),
 }));
+const NOT_DIRECT = vi.hoisted(() => ['revoked', 'fetch', 'publishEvent', 'directBlocked', 'setBlock', 'listDirectPins', 'deleteDirectPin']);
 vi.mock('../data/direct.js', async (original) => ({
   ...await original<typeof DirectModule>(),
-  ...Object.fromEntries(Object.entries(mocks).filter(([name]) => !['revoked', 'fetch', 'publishEvent', 'directBlocked', 'setBlock'].includes(name))),
+  ...Object.fromEntries(Object.entries(mocks).filter(([name]) => !NOT_DIRECT.includes(name))),
 }));
+vi.mock('../data/direct-pins.js', () => ({ listDirectPins: mocks.listDirectPins, deleteDirectPin: mocks.deleteDirectPin }));
 vi.mock('../data/direct-blocks.js', () => ({ isDirectBlocked: mocks.directBlocked, setDirectBlock: mocks.setBlock }));
 vi.mock('../infra/revocation.js', () => ({ isTokenRevoked: mocks.revoked }));
 vi.mock('../infra/rabbitmq.js', () => ({ publishEvent: mocks.publishEvent }));
+const jobs = vi.hoisted(() => ({ scheduleDirectEmbeds: vi.fn() }));
+vi.mock('../jobs/link-embeds.js', () => jobs);
 import { createApp } from './server.js';
 
 const A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -33,6 +38,105 @@ const message = { conversationId: CONVERSATION, messageId: MESSAGE, authorId: A,
 const token = (user = A, type = 'access', secret = config.jwtSecret) =>
   `Bearer ${jwt.sign({ sub: user, type }, secret, { expiresIn: '1h' })}`;
 const app = createApp();
+
+describe('conditional Premium authorization in DMs', () => {
+  const original = { billing: config.billingServiceUrl, servers: config.serversServiceUrl, skip: config.skipMembershipCheck };
+  const ID = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+  const custom = `<:party_blob:${ID}>`;
+  beforeEach(() => {
+    vi.stubEnv('INTERNAL_SERVICE_TOKEN', 'test-shared-secret');
+    config.billingServiceUrl = 'http://billing:4060';
+    config.serversServiceUrl = 'http://servers:4020';
+    config.skipMembershipCheck = false;
+    mocks.editDirectMessage.mockImplementation(async (conversationId, messageId, authorId, content, authorizeContent) => ({
+      ...message, content: await authorizeContent(content, message.content),
+    }));
+  });
+  afterEach(() => {
+    config.billingServiceUrl = original.billing;
+    config.serversServiceUrl = original.servers;
+    config.skipMembershipCheck = original.skip;
+    vi.unstubAllEnvs();
+  });
+  const dependencies = (status: number) => {
+    mocks.fetch.mockImplementation(async (url) => {
+      if (String(url).startsWith('http://servers:')) {
+        return Response.json({ emojis: [{ id: ID, serverId: C, name: 'party_blob', animated: false }] });
+      }
+      if (String(url).startsWith('http://billing:')) {
+        if (status === 503) throw new Error('Billing offline');
+        return Response.json({ data: status === 403 ? { active: false, validUntil: null } :
+          { active: true, validUntil: new Date(Date.now() + 60000).toISOString() } });
+      }
+      return Response.json([{ id: B }]);
+    });
+  };
+  it.each([403, 503])('rejects all new custom emoji operations with %s and publishes nothing', async (status) => {
+    dependencies(status);
+    const responses = [
+      await request(app).post('/direct-messages').set('authorization', token())
+        .send({ recipientId: B, clientMsgId: 'new', content: custom, 'x-user-id': C }),
+      await request(app).post(`${base}/messages`).set('authorization', token())
+        .send({ clientMsgId: 'new', content: custom }),
+      await request(app).patch(messagePath).set('authorization', token()).send({ content: custom }),
+      await request(app).put(`${messagePath}/reactions/${encodeURIComponent(custom)}`).set('authorization', token()),
+    ];
+    for (const response of responses) {
+      expect(response.status).toBe(status);
+      expect(response.body.error.code).toBe(status === 403 ? 'premium_required' : 'premium_verification_unavailable');
+    }
+    expect(mocks.sendDirectMessage).not.toHaveBeenCalled();
+    expect(mocks.changeDirectReaction).not.toHaveBeenCalled();
+    expect(mocks.publishEvent).not.toHaveBeenCalled();
+    for (const [, options] of mocks.fetch.mock.calls.filter(([url]) => String(url).startsWith('http://billing:'))) {
+      expect(options.headers['x-user-id']).toBe(A);
+    }
+  });
+  it('allows Premium custom sends, edits and reactions through every DM entry', async () => {
+    dependencies(200);
+    expect((await request(app).post('/direct-messages').set('authorization', token())
+      .send({ recipientId: B, clientMsgId: 'new', content: custom })).status).toBe(201);
+    expect((await request(app).post(`${base}/messages`).set('authorization', token())
+      .send({ clientMsgId: 'new', content: custom })).status).toBe(201);
+    expect((await request(app).patch(messagePath).set('authorization', token()).send({ content: custom })).status).toBe(200);
+    expect((await request(app).put(`${messagePath}/reactions/${encodeURIComponent(custom)}`)
+      .set('authorization', token())).status).toBe(201);
+  });
+  it('keeps normal sends/edits, Unicode reactions and custom reaction removal working with Billing offline', async () => {
+    dependencies(503);
+    expect((await request(app).post('/direct-messages').set('authorization', token())
+      .send({ recipientId: B, clientMsgId: 'normal', content: 'hola 👍' })).status).toBe(201);
+    expect((await request(app).post(`${base}/messages`).set('authorization', token())
+      .send({ clientMsgId: 'normal', content: 'hola' })).status).toBe(201);
+    expect((await request(app).patch(messagePath).set('authorization', token()).send({ content: 'editado' })).status).toBe(200);
+    expect((await request(app).put(`${messagePath}/reactions/${encodeURIComponent('👍')}`)
+      .set('authorization', token())).status).toBe(201);
+    expect((await request(app).delete(`${messagePath}/reactions/${encodeURIComponent(custom)}`)
+      .set('authorization', token())).status).toBe(204);
+    expect(mocks.fetch.mock.calls.some(([url]) => String(url).startsWith('http://billing:'))).toBe(false);
+  });
+  it('preserves existing historical tokens but rejects extra uses when Premium expired', async () => {
+    dependencies(403);
+    mocks.editDirectMessage.mockImplementation(async (_conversationId, _messageId, _authorId, content, authorizeContent) => ({
+      ...message, content: await authorizeContent(content, custom),
+    }));
+    const preserved = await request(app).patch(messagePath).set('authorization', token()).send({ content: `hola ${custom}` });
+    expect(preserved.status).toBe(200);
+    expect(preserved.body.content).toBe(`hola ${custom}`);
+    expect(mocks.fetch).not.toHaveBeenCalled();
+    const duplicate = await request(app).patch(messagePath).set('authorization', token()).send({ content: `${custom} ${custom}` });
+    expect(duplicate.status).toBe(403);
+  });
+  it('does not repeat persistence on an HTTP retry after completed Premium send and expiry', async () => {
+    dependencies(200);
+    const send = () => request(app).post('/direct-messages').set('authorization', token())
+      .send({ recipientId: B, clientMsgId: 'same-key', content: custom });
+    expect((await send()).status).toBe(201);
+    dependencies(403);
+    expect((await send()).status).toBe(403);
+    expect(mocks.sendDirectMessage).toHaveBeenCalledTimes(1);
+  });
+});
 
 beforeEach(() => {
   vi.resetAllMocks();
@@ -51,6 +155,8 @@ beforeEach(() => {
   mocks.listDirectConversations.mockResolvedValue({ items: [conversation], nextCursor: null });
   mocks.getDirectReactions.mockResolvedValue({ conversationId: CONVERSATION, reactions: [] });
   mocks.changeDirectReaction.mockResolvedValue(true);
+  mocks.listDirectPins.mockResolvedValue([]);
+  mocks.deleteDirectPin.mockResolvedValue(false);
 });
 
 describe('direct message RabbitMQ events', () => {
@@ -58,7 +164,7 @@ describe('direct message RabbitMQ events', () => {
     expect((await request(app).post('/direct-messages').set('authorization', token())
       .send({ recipientId: B, content: 'hola', clientMsgId: 'send-1', participantIds: [C] })).status).toBe(201);
     expect(mocks.sendDirectMessage).toHaveBeenCalledWith({
-      authorId: A, recipientId: B, content: 'hola', clientMsgId: 'send-1',
+      authorId: A, recipientId: B, content: 'hola', clientMsgId: 'send-1', attachments: [], forwarded: null,
     });
     expect(mocks.publishEvent).not.toHaveBeenCalled();
   });
@@ -78,7 +184,7 @@ describe('direct message RabbitMQ events', () => {
     await request(app).post(`${base}/messages`).set('authorization', token())
       .send({ recipientId: C, senderId: C, content: 'hola', clientMsgId: 'send-1' });
     expect(mocks.sendDirectMessage).toHaveBeenCalledWith({
-      authorId: A, recipientId: B, content: 'hola', clientMsgId: 'send-1',
+      authorId: A, recipientId: B, content: 'hola', clientMsgId: 'send-1', attachments: [], forwarded: null,
     });
   });
   it.each(['/direct-messages', `${base}/messages`])('publishes nothing for a blocked send through %s', async (path) => {
@@ -197,7 +303,9 @@ describe('direct REST authentication and privacy', () => {
       .set('x-user-id', C).send({ recipientId: B, authorId: C, content: 'hola', clientMsgId: 'send-1' });
     expect(res.status).toBe(201);
     expect(res.body).toEqual(message);
-    expect(mocks.sendDirectMessage).toHaveBeenCalledWith({ authorId: A, recipientId: B, content: 'hola', clientMsgId: 'send-1' });
+    expect(mocks.sendDirectMessage).toHaveBeenCalledWith({
+      authorId: A, recipientId: B, content: 'hola', clientMsgId: 'send-1', attachments: [], forwarded: null,
+    });
     expect(String(mocks.fetch.mock.calls[0]![0])).toBe(`${config.usersServiceUrl}/users?ids=${B}`);
   });
   it.each([
@@ -280,7 +388,7 @@ describe('editing, deleting and reacting to direct messages', () => {
     const res = await request(app).patch(messagePath).set('authorization', token()).send({ content: 'editado' });
     expect(res.status).toBe(200);
     expect(res.body.edited).toBe(true);
-    expect(mocks.editDirectMessage).toHaveBeenCalledWith(CONVERSATION, MESSAGE, A, 'editado');
+    expect(mocks.editDirectMessage).toHaveBeenCalledWith(CONVERSATION, MESSAGE, A, 'editado', expect.any(Function));
     expect((await request(app).delete(messagePath).set('authorization', token())).status).toBe(204);
     expect(mocks.deleteDirectMessage).toHaveBeenCalledWith(CONVERSATION, MESSAGE, A);
   });
@@ -310,5 +418,119 @@ describe('editing, deleting and reacting to direct messages', () => {
     expect((await request(app).patch(messagePath).set('authorization', token()).send({ content: '' })).status).toBe(400);
     expect(mocks.getDirectMessage).not.toHaveBeenCalled();
     expect(mocks.editDirectMessage).not.toHaveBeenCalled();
+  });
+});
+
+describe('aislamiento temporal en un servidor', () => {
+  it('no afecta a los DMs: no consultan servers y no devuelven member_timed_out', async () => {
+    // Si algo consultara el check de canales, servers respondería "aislado".
+    mocks.fetch.mockImplementation(async (url: string) =>
+      String(url).includes('/internal/channels/')
+        ? {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              allowed: true,
+              permissions: ['VIEW_CHANNEL'],
+              timedOutUntil: '2026-11-14T12:10:00.000Z',
+            }),
+          }
+        : { ok: true, json: async () => [{ id: B }] },
+    );
+    const responses = [
+      await request(app).post('/direct-messages').set('authorization', token())
+        .send({ recipientId: B, content: 'hola', clientMsgId: 'send-1' }),
+      await request(app).post(`${base}/messages`).set('authorization', token())
+        .send({ content: 'hola', clientMsgId: 'send-2' }),
+      await request(app).patch(messagePath).set('authorization', token()).send({ content: 'editado' }),
+      await request(app).put(`${messagePath}/reactions/${encodeURIComponent('👍')}`)
+        .set('authorization', token()),
+      await request(app).delete(messagePath).set('authorization', token()),
+    ];
+    for (const response of responses) {
+      expect(response.status).toBeLessThan(300);
+      expect(response.body?.error?.code).not.toBe('member_timed_out');
+    }
+    expect(mocks.fetch.mock.calls.some(([url]) => String(url).includes('/internal/channels/')))
+      .toBe(false);
+  });
+});
+
+describe('direct pinned messages', () => {
+  const pin = { messageId: MESSAGE, pinnedBy: B, pinnedAt: '2026-10-02T00:00:00.000Z' };
+  const notice = { ...message, messageId: '681d3c50-bccb-11f1-8de9-0242ac120002', authorId: B, content: '',
+    clientMsgId: undefined, system: { type: 'pin', pinnedMessageId: MESSAGE } };
+  const pinPath = `${base}/pins/${MESSAGE}`;
+
+  it('lists pins with their messages, skipping deleted or missing ones', async () => {
+    const gone = '781d3c50-bccb-11f1-8de9-0242ac120002';
+    const removed = '881d3c50-bccb-11f1-8de9-0242ac120002';
+    mocks.listDirectPins.mockResolvedValue([pin, { ...pin, messageId: gone }, { ...pin, messageId: removed }]);
+    mocks.getDirectMessage.mockImplementation(async (_conversationId: string, messageId: string) => {
+      if (messageId === gone) throw new DirectError(404, 'not_found', 'message not found');
+      return messageId === removed ? { ...message, messageId, deleted: true } : { ...message, pinned: true };
+    });
+    const response = await request(app).get(`${base}/pins`).set('authorization', token(B));
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({ conversationId: CONVERSATION, items: [{ ...pin, message: { ...message, pinned: true } }] });
+  });
+
+  it('pins the other participant message, leaves a notice and publishes dm.pinned', async () => {
+    mocks.pinDirectMessage.mockResolvedValue({ pin, created: true });
+    mocks.createDirectSystemMessage.mockResolvedValue(notice);
+    const response = await request(app).put(pinPath).set('authorization', token(B));
+    expect(response.status).toBe(201);
+    expect(mocks.pinDirectMessage).toHaveBeenCalledWith(conversation, MESSAGE, B);
+    expect(mocks.createDirectSystemMessage).toHaveBeenCalledWith(CONVERSATION, B, { type: 'pin', pinnedMessageId: MESSAGE });
+    expect(response.body).toMatchObject({ conversationId: CONVERSATION, ...pin, systemMessage: { system: notice.system } });
+    expect(mocks.publishEvent).toHaveBeenCalledWith('dm.pinned', expect.objectContaining({
+      conversation, messageId: MESSAGE, userId: B, pinnedAt: pin.pinnedAt,
+    }));
+  });
+
+  it('an existing pin answers 200 without a new notice or event', async () => {
+    mocks.pinDirectMessage.mockResolvedValue({ pin, created: false });
+    expect((await request(app).put(pinPath).set('authorization', token())).status).toBe(200);
+    expect(mocks.createDirectSystemMessage).not.toHaveBeenCalled();
+    expect(mocks.publishEvent).not.toHaveBeenCalled();
+  });
+
+  it('maps pin errors and only lets participants in', async () => {
+    mocks.pinDirectMessage.mockRejectedValue(new DirectError(409, 'pin_limit_reached', 'too many'));
+    expect((await request(app).put(pinPath).set('authorization', token())).body.error.code).toBe('pin_limit_reached');
+    expect((await request(app).put(`${base}/pins/bad`).set('authorization', token())).status).toBe(400);
+    mocks.getDirectConversation.mockRejectedValue(new DirectError(403, 'forbidden', 'only participants'));
+    expect((await request(app).get(`${base}/pins`).set('authorization', token(C))).status).toBe(403);
+  });
+
+  it('unpins and publishes dm.unpinned only when it was pinned', async () => {
+    mocks.deleteDirectPin.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    expect((await request(app).delete(pinPath).set('authorization', token())).status).toBe(204);
+    expect((await request(app).delete(pinPath).set('authorization', token())).status).toBe(204);
+    expect(mocks.publishEvent).toHaveBeenCalledTimes(1);
+    expect(mocks.publishEvent).toHaveBeenCalledWith('dm.unpinned', { conversation, messageId: MESSAGE, userId: A });
+  });
+
+  it('deleting a pinned message also unpins it', async () => {
+    mocks.deleteDirectPin.mockResolvedValue(true);
+    expect((await request(app).delete(messagePath).set('authorization', token())).status).toBe(204);
+    expect(mocks.publishEvent).toHaveBeenCalledWith('dm.unpinned', { conversation, messageId: MESSAGE, userId: A });
+  });
+});
+
+describe('direct message link previews', () => {
+  it('schedules the previews after a new send and after an edit, not on a retry', async () => {
+    await request(app).post('/direct-messages').set('authorization', token())
+      .send({ recipientId: B, content: 'https://a.com', clientMsgId: 'send-1' });
+    expect(jobs.scheduleDirectEmbeds).toHaveBeenCalledWith(message);
+
+    jobs.scheduleDirectEmbeds.mockClear();
+    mocks.sendDirectMessage.mockResolvedValue({ conversation, message, wasReplayed: true, wasCreated: false });
+    await request(app).post('/direct-messages').set('authorization', token())
+      .send({ recipientId: B, content: 'https://a.com', clientMsgId: 'send-1' });
+    expect(jobs.scheduleDirectEmbeds).not.toHaveBeenCalled();
+
+    await request(app).patch(messagePath).set('authorization', token()).send({ content: 'editado' });
+    expect(jobs.scheduleDirectEmbeds).toHaveBeenCalledWith({ ...message, content: 'editado', edited: true });
   });
 });

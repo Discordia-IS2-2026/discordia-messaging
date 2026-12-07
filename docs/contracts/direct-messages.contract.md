@@ -45,6 +45,18 @@ Primer envío:
 ```
 
 En una conversación existente, el cuerpo es `{ "content": "Hola", "clientMsgId": "..." }`.
+
+Adjuntos: los dos envíos aceptan `attachments: [{ "url": "...", "name": "foto.png" }]`
+(hasta 10; imágenes, PDF, TXT, ZIP, DOCX, XLSX o videos de hasta 10 MB, o 50 MB con Premium), con las mismas reglas y errores que
+los mensajes de canal (ver [Adjuntos](mensajeria.contract.md#adjuntos)). Con al menos
+un adjunto, `content` puede ser `""`. Se validan después de comprobar al destinatario.
+GIFs: en lugar de `attachments`, `gif: { "id": "<id de GIPHY>" }` (ver
+[GIFs](mensajeria.contract.md#gifs)). Se guarda como adjunto con `kind: "gif"` y
+`content` también puede ser `""`.
+Reenviar: en lugar de `content`, `forward: { messageId, channelId | conversationId, showSource }`
+(ver [Reenviar](mensajeria.contract.md#reenviar)). El mensaje trae `forwarded`; si el
+original es de un chat privado, `forwarded.source` es siempre `null`. Un reenviado no
+se edita (`400 forwarded_message_not_editable`).
 El destinatario se obtiene de sus participantes; ningún campo adicional cambia
 los participantes. No se admite enviarse mensajes a uno mismo. Messaging consulta
 `GET /users?ids=<recipientId>` directamente a Users con el token del solicitante;
@@ -73,23 +85,47 @@ Respuesta de envío (201 nuevo; 200 reintento ya completado):
   "deleted": false,
   "createdAt": "2026-10-08T15:00:00.000Z",
   "reactionsCount": 0,
+  "attachments": [],
   "clientMsgId": "ID_UNICO_GENERADO_POR_EL_CLIENTE"
 }
 ```
 
 `clientMsgId` tiene de 1 a 200 caracteres y se deduplica por autor y conversación.
-Un reintento con contenido distinto devuelve 409 `idempotency_conflict`. La clave
+Un reintento con contenido o adjuntos distintos devuelve 409 `idempotency_conflict`. La clave
 no expira: un reintento tardío tampoco duplica el mensaje. Los reintentos reparan
 escrituras parciales sin sobrescribir mensajes ya editados o borrados.
 
 Edición: `{ "content": "Texto actualizado" }`; respuesta 200 con `edited: true`.
 Contenido de 1 a 2000 caracteres. El borrado responde 204; conserva posición e ID,
-pero toda consulta devuelve `content: ""` y `reactionsCount: 0`. No se puede editar
+pero toda consulta devuelve `content: ""`, `attachments: []` y `reactionsCount: 0`; los archivos de sus adjuntos se borran de media. No se puede editar
 ni agregar reacciones a un mensaje borrado. Las reacciones de un mensaje borrado
 se consultan como lista vacía.
 
 Agregar una reacción devuelve 201, o 200 si ya existía. Quitarla devuelve 204,
 incluso si no existía. Codificar `emoji` como componente de URL.
+
+### Mensajes fijados
+
+Como en Discord, cualquiera de los dos participantes fija y desfija mensajes de
+cualquiera de los dos (hasta 50 por chat, en `direct_pins_by_conversation`):
+
+- `GET /direct-conversations/{conversationId}/pins` → `200 { conversationId, items }`,
+  con `items: [{ messageId, pinnedBy, pinnedAt, message }]` del fijado más reciente al
+  más viejo; los mensajes borrados o inexistentes no aparecen.
+- `PUT /direct-conversations/{conversationId}/pins/{messageId}` → `201 { conversationId,
+  messageId, pinnedBy, pinnedAt, message, systemMessage }` y publica `dm.pinned`; si ya
+  estaba fijado, `200` con el fijado original, sin aviso ni evento. `403`
+  `direct_message_blocked` si hay un bloqueo en cualquier sentido, `404` si el mensaje
+  no existe o está borrado, `409` `pin_limit_reached`, `400`
+  `system_message_not_pinnable` para un aviso del sistema.
+- `DELETE /direct-conversations/{conversationId}/pins/{messageId}` → `204`; si estaba
+  fijado publica `dm.unpinned`. Se puede desfijar aunque haya un bloqueo.
+- Borrar un mensaje fijado lo desfija (y publica `dm.unpinned`).
+- El historial marca `pinned: true` en los fijados.
+- Fijar deja un **aviso del sistema** en el chat: un mensaje con `content: ''`,
+  `authorId` = quien fijó y `system: { type: 'pin', pinnedMessageId }` ("X fijó un
+  mensaje"). No pasa por `dm.created` (no notifica); su autor lo puede borrar; no se
+  edita (`400` `system_message_not_editable`). Un aviso borrado conserva `system`.
 
 ## Paginación
 
@@ -160,6 +196,9 @@ Messaging publica en el exchange existente `discordia.messaging` (topic):
 - `dm.reaction.added`, `dm.reaction.removed`:
   `{ eventId, type, conversation, messageId, userId, emoji, reactions }`, con el
   estado agrupado completo de las reacciones.
+- `dm.pinned`: `{ eventId, type, conversation, messageId, userId, pinnedAt, message,
+  systemMessage }` (`systemMessage` es el aviso que quedó en el chat, o `null`).
+- `dm.unpinned`: `{ eventId, type, conversation, messageId, userId }`.
 
 `conversation` contiene los dos participantes canónicos obtenidos de Cassandra;
 el cliente no puede elegir destinatarios del evento. Reintentos de envío y
@@ -202,6 +241,22 @@ Gateway verifica y quita el token del upgrade, y Messaging vuelve a validar
 el handshake del namespace. Hay una conexión privada por pestaña en Messages,
 compartida por la lista y el chat activo. No requiere nuevas variables ni rutas
 de Gateway/Infra.
+
+### "Está escribiendo…"
+
+Efímero, por el namespace `/direct` (sin persistencia ni RabbitMQ).
+
+| Dirección | Evento | Payload |
+|---|---|---|
+| cliente → server | `dm.typing.start` | `{ "conversationId": "uuid" }` |
+| server → el otro participante | `dm.typing` | `{ "conversationId": "uuid", "userId": "uuid" }` |
+
+- El destino sale de la conversación guardada (`getDirectConversation`), nunca
+  de un id del cliente: un tercero que no participa no puede avisar.
+- Con un bloqueo en cualquier sentido no se avisa (mismo criterio que enviar).
+- Participante y bloqueo se reutilizan 30 s por socket y conversación; avisos
+  de la misma conversación con menos de 2 s de diferencia se descartan.
+- Un `conversationId` que no es UUID se ignora sin respuesta.
 
 ### Entrega durable de nuevos MD
 
@@ -275,3 +330,30 @@ sesiones; los cambios deben aparecer en vivo. Desconectar B, enviar y editar
 desde A, y reconectar B: el historial debe recuperarse sin botones. Abrir una
 segunda pestaña de A: ambas reciben una copia. C no debe recibir ningún evento
 privado de A/B, aun intentando usar sus IDs en el handshake.
+
+## Emojis externos y Premium (ADR 0005)
+
+Todos los emojis personalizados utilizables en DMs requieren Premium vigente y
+pertenencia al servidor de origen. La política se aplica a ambos POST de envío,
+PATCH y PUT de reacciones; los reenvíos desde DMs o canales también son usos nuevos.
+El autor se obtiene del JWT validado, ignorando identidades del body/headers.
+La validación de Servers precede a una única consulta autenticada de beneficios
+a Billing, y esta precede a copias de adjuntos y persistencia.
+El token interno es opcional: ausente o vacío se omite el header, sin omitir la
+validación de Premium. Si Billing exige token, debe coincidir con el del emisor.
+
+Errores: `403 premium_required` si no hay cobertura;
+`503 premium_verification_unavailable` si Billing no permite verificarla;
+`503 emoji_lookup_unavailable` si falla Servers. No se guarda ni publica al rechazar.
+Servers excluye eliminados y orígenes inaccesibles: el texto nuevo usa `:nombre:`
+y una reacción nueva devuelve `422 unknown_emoji`.
+
+Una edición conserva hasta la cantidad de apariciones de cada token exacto del
+body persistido, sin requerir Premium actual para conservarlo; nuevas apariciones
+o tokens alterados se autorizan normalmente. Historial y DELETE de reacción se
+conservan. Texto normal, Unicode y GIFs del buscador no consultan Billing.
+
+Los reintentos HTTP vuelven a autorizarse y pueden recibir 403/503 después de un
+envío aceptado. Mantener el mismo `clientMsgId` ante respuestas ambiguas y consultar
+historial. El relay del ADR 0004 completa los intents ya aceptados sin consultar
+Billing ni volver a autorizar; este cambio no modifica su recuperación.

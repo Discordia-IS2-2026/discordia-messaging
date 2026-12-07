@@ -27,6 +27,9 @@ vi.mock('../infra/cassandra.js', () => ({
   }),
 }));
 
+const purgeChannelMedia = vi.hoisted(() => vi.fn(async () => undefined));
+vi.mock('./media-gallery-index.js', () => ({ purgeChannelMedia }));
+
 import { config } from '../config/index.js';
 import { bucketsBetween, firstBucketToPurge, purgeChannel, purgeMessage } from './purge.js';
 
@@ -75,13 +78,20 @@ describe('purgeChannel', () => {
     const selects = state.executed.filter(({ cql }) => cql.includes('SELECT'));
     expect(selects.map(({ params }) => params[1])).toEqual([202609, 202610, 202610, 202611]);
     expect(selects[2]!.pageState).toBe('1');
+    // La galería del canal también se purga.
+    expect(purgeChannelMedia).toHaveBeenCalledWith(CHANNEL);
 
     const reactionDeletes = deletes().filter(({ cql }) => cql.includes('reactions_by_message'));
     const indexDeletes = deletes().filter(({ cql }) => cql.includes('messages_by_id'));
     expect(reactionDeletes.map(({ params }) => params[0])).toEqual(['m1', 'm2', 'm3', 'm4']);
     expect(indexDeletes.map(({ params }) => params[0])).toEqual(['m1', 'm2', 'm3', 'm4']);
+    const pollDeletes = deletes().filter(({ cql }) => cql.includes('polls_by_message'));
+    expect(pollDeletes.map(({ params }) => params[0])).toEqual(['m1', 'm2', 'm3', 'm4']);
 
     const partitionDeletes = deletes().filter(({ cql }) => cql.includes('messages_by_channel'));
+    // Los fijados se borran al final, con toda la partición del canal.
+    expect(state.executed.at(-1)!.cql).toContain('pins_by_channel');
+    expect(state.executed.at(-1)!.params).toEqual([CHANNEL]);
     expect(partitionDeletes.map(({ params }) => params)).toEqual([
       [CHANNEL, 202609],
       [CHANNEL, 202610],
@@ -107,7 +117,11 @@ describe('purgeChannel', () => {
   it('es idempotente: un canal ya purgado solo vuelve a borrar particiones vacías', async () => {
     const result = await purgeChannel(CHANNEL, new Date('2026-11-10T00:00:00.000Z'));
     expect(result).toEqual({ buckets: 1, messages: 0 });
-    expect(deletes().every(({ cql }) => cql.includes('messages_by_channel'))).toBe(true);
+    expect(
+      deletes().every(
+        ({ cql }) => cql.includes('messages_by_channel') || cql.includes('pins_by_channel'),
+      ),
+    ).toBe(true);
   });
 });
 
@@ -116,11 +130,14 @@ describe('purgeMessage', () => {
     state.executed = [];
   });
 
-  it('borra las reacciones, el índice y la fila del mensaje', async () => {
+  it('borra las reacciones, la encuesta, el fijado, el índice y la fila del mensaje', async () => {
     await purgeMessage(CHANNEL, 202610, 'm1');
     expect(state.executed.map(({ cql, params }) => [cql.trim().split(/\s+/)[2], params])).toEqual(
       [
         [expect.stringContaining('reactions_by_message'), ['m1']],
+        [expect.stringContaining('poll_votes_by_message'), ['m1']],
+        [expect.stringContaining('polls_by_message'), ['m1']],
+        [expect.stringContaining('pins_by_channel'), [CHANNEL, 'm1']],
         [expect.stringContaining('messages_by_id'), ['m1']],
         [expect.stringContaining('messages_by_channel'), [CHANNEL, 202610, 'm1']],
       ],

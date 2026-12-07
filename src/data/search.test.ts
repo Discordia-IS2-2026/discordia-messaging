@@ -38,7 +38,7 @@ const serversResponse = async (url: URL) => {
       JSON.stringify({
         allowed: effective.includes("VIEW_CHANNEL"),
         serverId: SERVER,
-        channelType: "TEXT",
+        channelType: match[1] === "voice" ? "VOICE" : "TEXT",
         permissions: effective,
       }),
     );
@@ -254,7 +254,8 @@ describe("server message search", () => {
     const internalCalls = mocks.fetch.mock.calls.filter(([url]) =>
       (url as URL).pathname.startsWith("/internal/"),
     );
-    expect(internalCalls).toHaveLength(2);
+    // Los dos canales de texto y el de voz (su chat también se busca).
+    expect(internalCalls).toHaveLength(3);
     for (const [url, options] of internalCalls) {
       expect((url as URL).searchParams.get("userId")).toBe(userId);
       expect(options.headers["x-internal-token"]).toBe(
@@ -271,6 +272,26 @@ describe("server message search", () => {
     expect(page.items.map((item) => item.messageId)).toEqual(["two", "one"]);
     expect(page.nextCursor).toBeNull();
     expect(mocks.fetch.mock.calls[0]![1].headers["x-user-id"]).toBe(AUTHOR);
+  });
+  it("also searches the text chat of voice channels the user can view", async () => {
+    permissions.set("voice", [
+      "VIEW_CHANNEL",
+      "CONNECT_VOICE",
+      "SEND_MESSAGES",
+    ]);
+    add("text", "2026-10-16T10:00:00.000Z", "entrega en texto");
+    add(
+      "in-voice",
+      "2026-10-16T11:00:00.000Z",
+      "entrega en voz",
+      AUTHOR,
+      "voice",
+    );
+    const page = await searchMessages(input, AUTHOR);
+    expect(page.items.map((item) => item.messageId)).toEqual([
+      "in-voice",
+      "text",
+    ]);
   });
   it("allows author-only queries and returns normal empty pages for no match", async () => {
     add("one", "2026-10-16T10:00:00.000Z");
